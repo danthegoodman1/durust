@@ -31,6 +31,14 @@ covers pending deliveries and independent owners. Rust `removed_receive` and
 the TypeScript coordination suite check rejection of a missing receive
 before publication.
 
+## Replay before commit (0020)
+
+Rust `blocked_replay_cannot_skip_a_recorded_command` and
+`caught_signal_drift_cannot_commit_a_fallback` in `tests/replay_core.rs`
+and the TypeScript `replay drift` cases in `coordination.test.ts` verify
+that a parked workflow and a handler that catches a renamed receive both
+leave history intact. The original handler completes after retry backoff.
+
 ## Persisted worker handoff (0020)
 
 `sqlite_worker_handoff` and `postgres_worker_handoff` in

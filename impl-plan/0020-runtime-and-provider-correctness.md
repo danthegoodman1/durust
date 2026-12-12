@@ -213,9 +213,10 @@ replay renamed or removed receives alongside unrelated timers and activities.
 | Complete | Probe | 3A. Inbox lifetime | `inbox_scope` on memory and SQLite returned `Duplicate` in another namespace. After continuation the original delivery remained readable only on the old run. A retry returned `Duplicate`. |
 | Complete | Probe | 3B. Skipped receive | `removed_receive` replaced a two-receive handler with an immediate return under the same identity. Memory committed `WorkflowCompleted` after an unmatched `SignalConsumed`. |
 | Complete | Decision | 3C. Delivery and deduplication scope | `MemoryState::inbox_owner`, SQLite `init_inbox` and Postgres schema 7 bind rows to namespace and workflow. The upgrade refuses unresolved legacy owners. Both SDK guides include rollout steps. |
-| Complete | Work | 3D. Match every recorded receive | `RuntimeContext::check_received_signals` and `WorkflowRuntimeContext.toCommit` reject unmatched receives. Rust `removed_receive` and its TypeScript equivalent pass. |
+| Complete | Work | 3D. Match every recorded receive | `RuntimeContext::check_received_signals` and `WorkflowRuntimeContext.assertReplayConsumed` reject unmatched receives. Rust `removed_receive` and its TypeScript equivalent pass. |
 | Complete | Test | 3E. Continuation races | `consumed_signal_dedup_survives_continue_as_new` covers send under claim, ordered pending delivery, retry and isolation. SQLite rollback, double reopen and Postgres v6 upgrades passed. [Inbox costs](evidence/0020-performance.md) cover 0–256 unrelated names. |
 | Complete | Gate | 3F. No silently lost delivery | The shared provider and worker suites pass after migration. The removed-receive tests retain the original two events without a terminal commit. |
+| Complete | Gate | 3G. Reject replay drift before every commit | Rust `blocked_replay_cannot_skip_a_recorded_command` and `caught_signal_drift_cannot_commit_a_fallback` and TypeScript `replay drift` reproduced accepted invalid commits. Both workers reject them, leave history unchanged and let the original code finish after the 25 ms virtual delay. |
 
 ## Phase 4. Confine every commit to its claim
 

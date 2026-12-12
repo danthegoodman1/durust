@@ -487,7 +487,7 @@ export class HotWorkflowExecution {
         // What they prevent: a workflow that swallows the disposal and returns
         // would otherwise leave `#terminalCommitPending === true` and a
         // terminal event appended on a dead context, and
-        // `completeWorkflow`'s `#assertTerminalReplayConsumed` can throw from
+        // `completeWorkflow`'s `assertReplayConsumed` can throw from
         // inside this `.then` — a rejection that lands in the `.catch` below,
         // which would then append a *second* terminal event to the same dead
         // context. An abandoned execution records nothing at all.
@@ -598,6 +598,9 @@ export class HotWorkflowExecution {
         this.#assertLive();
         continue;
       }
+      // A blocked workflow may have skipped a recorded command. Check
+      // before fetching live signals, even on tasks that append no events.
+      this.#context.assertReplayConsumed("workflow task");
       if (this.#context.hasSignalRequests()) {
         await this.#context.loadRequestedSignals();
         this.#assertLive();
@@ -1195,10 +1198,6 @@ class WorkflowRuntimeContext {
   // Frames parked at a durable API because the window ran low. Settled by
   // `appendReplayHistory`, rejected by `disposeHot`; never left unowned.
   #replayHistoryWaiters: Deferred<void>[] = [];
-  // Set when a terminal event was appended before the whole recorded history
-  // was loaded, so "did the workflow leave a recorded command unconsumed?"
-  // could not be answered yet. `toCommit()` answers it once loading finishes.
-  #pendingTerminalReplayCheck: string | null = null;
   // Per-command indexes over the ready events (completions, failures, timer
   // fires, child lifecycle) loaded so far. They are the single consumption path
   // for ready events: the replay cursor skips over ready events and never hands
@@ -1484,8 +1483,8 @@ class WorkflowRuntimeContext {
   /**
    * Consumes an indexed ready event exactly once.
    *
-   * The single removal path for {@link #activityCompletions} and its ten
-   * siblings, mirroring Rust's `take_indexed`. Callers must only reach here
+   * Removes events that need no further identity checks, mirroring
+   * Rust's `take_indexed`. Callers must only reach here
    * when they are about to hand the value to the workflow: a probe that may
    * discard the result — `spawn()`, which allocates the command and drops the
    * resolution — must not consume, or the handle awaited later would find
@@ -2742,7 +2741,7 @@ class WorkflowRuntimeContext {
     output: Output,
     workflowDefinition: WorkflowDefinition<any, Output, any, string>
   ): void {
-    this.#assertTerminalReplayConsumed("WorkflowCompleted");
+    this.assertReplayConsumed("WorkflowCompleted");
     // No command seq is allocated here, so a durable call from the output's
     // `toJSON` cannot invert a pair. It would instead append its event after
     // the terminal-replay-consumed check already passed and ahead of the
@@ -2766,7 +2765,7 @@ class WorkflowRuntimeContext {
   }
 
   failWorkflow(failure: DurableFailure): void {
-    this.#assertTerminalReplayConsumed("WorkflowFailed");
+    this.assertReplayConsumed("WorkflowFailed");
     this.#appendEvents.push({
       data: {
         kind: "WorkflowFailed",
@@ -2794,7 +2793,7 @@ class WorkflowRuntimeContext {
 
   continueAsNew<Input extends object>(input: Input): never {
     this.#assertDurableApiAllowed("continueAsNew()");
-    this.#assertTerminalReplayConsumed("WorkflowContinuedAsNew");
+    this.assertReplayConsumed("WorkflowContinuedAsNew");
     assertDurableInputValue(input, "continueAsNew input");
     let payload: PayloadRef<Input>;
     this.#beginUserCodeFrame("continueAsNew()", null);
@@ -2824,30 +2823,6 @@ class WorkflowRuntimeContext {
     // at all, so the invariant is enforced where it is defined.
     if (this.#disposalError !== null) {
       throw this.#disposalError;
-    }
-    // The divergence check a terminal event could not perform when it was
-    // appended, because history was still loading. The pump only calls this
-    // once loading has finished, so "recorded command left unconsumed" is now
-    // decidable and the run does not commit a terminal event that history
-    // contradicts.
-    if (this.#signalConsumptions.size > 0) {
-      const first = this.#signalConsumptions.values().next().value;
-      throw new Error(`nondeterminism: SignalConsumed at event ${first?.eventId} was not replayed`);
-    }
-    const pendingTerminal = this.#pendingTerminalReplayCheck;
-    if (pendingTerminal !== null) {
-      this.#pendingTerminalReplayCheck = null;
-      if (!this.replayHistoryComplete()) {
-        throw new Error(
-          `nondeterminism: ${pendingTerminal} reached before replay history was fully loaded`
-        );
-      }
-      const leftover = this.#peekReplayEvent();
-      if (leftover !== undefined) {
-        throw new Error(
-          `nondeterminism: ${pendingTerminal} reached with unconsumed recorded command ${leftover.eventType}`
-        );
-      }
     }
     return {
       appendEvents: [...this.#appendEvents],
@@ -3072,25 +3047,24 @@ class WorkflowRuntimeContext {
     return this.#replayEvents[this.#replayCursor];
   }
 
-  #assertTerminalReplayConsumed(terminalKind: string): void {
+  assertReplayConsumed(stage: string): void {
     if (!this.replayHistoryComplete()) {
-      if (this.#loadReplayHistory !== null) {
-        // Chunked replay: whether a recorded command is left over cannot be
-        // decided until the rest of history is loaded, and the pump only
-        // finishes loading after this frame returns. Latch it for
-        // `toCommit()`, which runs once loading is done.
-        this.#pendingTerminalReplayCheck = terminalKind;
-        return;
-      }
+      // A handler can finish while replay is loading. The pump checks
+      // again at quiescence after the last chunk, before any commit.
+      if (this.#loadReplayHistory !== null) return;
       throw new Error(
-        `nondeterminism: ${terminalKind} reached before replay history was fully loaded`
+        `nondeterminism: ${stage} reached before replay history was fully loaded`
       );
     }
     const leftover = this.#peekReplayEvent();
     if (leftover !== undefined) {
       throw new Error(
-        `nondeterminism: ${terminalKind} reached with unconsumed recorded command ${leftover.eventType}`
+        `nondeterminism: ${stage} reached with unconsumed recorded command ${leftover.eventType}`
       );
+    }
+    if (this.#signalConsumptions.size > 0) {
+      const first = this.#signalConsumptions.values().next().value;
+      throw new Error(`nondeterminism: SignalConsumed at event ${first?.eventId} was not replayed`);
     }
   }
 
@@ -3124,7 +3098,8 @@ class WorkflowRuntimeContext {
     id: CommandId,
     fingerprint: CommandFingerprint
   ): { readonly payload: PayloadRef; readonly eventId: EventId } | undefined {
-    const event = this.#takeReadyEvent(this.#signalConsumptions, commandKey(id));
+    const key = commandKey(id);
+    const event = this.#signalConsumptions.get(key);
     if (event?.data.kind !== "SignalConsumed") {
       return undefined;
     }
@@ -3132,6 +3107,8 @@ class WorkflowRuntimeContext {
     if (!sameFingerprint(consumed.fingerprint, fingerprint)) {
       throw new Error("nondeterminism: signal command fingerprint changed");
     }
+    // A caught mismatch must still prevent the task from committing.
+    this.#signalConsumptions.delete(key);
     return { payload: consumed.payload, eventId: event.eventId };
   }
 

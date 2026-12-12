@@ -132,6 +132,74 @@ it("refuses to drop a recorded signal when replay removes a receive", async () =
   backend.close();
 });
 
+for (const drift of ["blocked", "caught"]) {
+  for (const chunk of [1, 128]) {
+    it(`rejects ${drift} replay drift with ${chunk}-event chunks and retries the original code`, async () => {
+      const original = workflow({
+        name: "test.replay", version: 1,
+        handler: async (_: {}) => {
+          if (drift === "blocked") {
+            return await callActivity(quote, { n: 1 }, { taskQueue: "activities" });
+          }
+          await signal<{ n: number }>("first");
+          return await signal<{ n: number }>("second");
+        }
+      });
+      const changed = workflow({
+        name: "test.replay", version: 1,
+        handler: async (_: {}) => {
+          try {
+            await signal<{ n: number }>("inserted");
+            return await signal<{ n: number }>("later");
+          } catch {
+            return { n: 0 };
+          }
+        }
+      });
+      let now = 0;
+      const backend = NativeBackend.memory({ nowMs: () => now });
+      const build = (definition: typeof original) => new Worker({
+        backend, workerId: "replay", workflowTaskQueue: "workflows", historyFetchMaxEvents: chunk,
+        nondeterminismRetryBackoffMs: 25, registry: new Registry().registerWorkflow(definition)
+      });
+      const send = (name: string) => backend.signalWorkflow({
+        namespace: namespace(), workflowId: workflowId("replay"), signalId: signalId(name),
+        signalName: name, payload: encodePayload({ n: 42 })
+      });
+      try {
+        const run = await startTestWorkflow(backend, {
+          workflowId: workflowId("replay"), workflowType: original.workflowType, input: encodePayload({})
+        });
+        if (drift === "caught") await send("first");
+        await build(original).runWorkflowTaskOnce();
+        if (drift === "blocked") {
+          const task = await claimActivity(backend, "a", { activityNames: ["test.quote"] });
+          await backend.completeActivity({ claim: task.claim, result: encodePayload({ n: 42 }) });
+          await send("inserted");
+        } else {
+          await send("second");
+        }
+        const before = await readHistory(backend, run.runId, 8);
+        const commit = vi.spyOn(backend, "commitWorkflowTask");
+        const read = vi.spyOn(backend, "readSignalInbox");
+        await expect(build(changed).runWorkflowTaskOnce()).rejects.toThrow("nondeterminism");
+        expect(commit).not.toHaveBeenCalled();
+        expect(read).not.toHaveBeenCalled();
+        expect(await readHistory(backend, run.runId, 8)).toEqual(before);
+        const fixed = build(original);
+        await expect(fixed.runWorkflowTaskOnce()).resolves.toEqual({ kind: "NoTask" });
+        now += 25;
+        await fixed.runWorkflowTaskOnce();
+        const last = (await readHistory(backend, run.runId, 8)).events.at(-1)?.data;
+        if (last?.kind !== "WorkflowCompleted") throw new Error("missing completion");
+        expect(decodePayload(last.result)).toEqual({ n: 42 });
+      } finally {
+        backend.close();
+      }
+    });
+  }
+}
+
 describe("demand-driven native claims", () => {
   const receive = workflow({
     name: "test.request", version: 1,
