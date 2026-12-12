@@ -73,8 +73,8 @@
       "workflowExecutionCacheHits": 4,
       "workflowExecutionCacheMisses": 4,
       "workflowExecutionCacheEvictions": 0,
-      "historyStreamChunks": 0,
-      "historyStreamEvents": 0,
+      "historyStreamChunks": 8,
+      "historyStreamEvents": 8,
       "timersFired": 0,
       "activitiesTimedOut": 0,
       "childWorkflowStartsDispatched": 0

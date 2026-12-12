@@ -1,8 +1,9 @@
 use crate::map_engine::{
     ACTIVITY_MAP_LABEL, CHILD_WORKFLOW_MAP_LABEL, ItemAttemptFailureKind, ItemRetryDecision,
-    MapEffect, MapEvent, MapKind, MapReject, MapState, activity_outcome_counts,
-    map_command_cancelled_reason, outcome_counts, validate_map_slot_bound,
+    MapEffect, MapEvent, MapKind, MapReject, MapState, map_command_cancelled_reason,
+    validate_map_slot_bound,
 };
+use crate::map_pages::{self, Output, Page, Refill};
 use crate::payload::{ManifestKind, ManifestWalk, PayloadSlot};
 use crate::provider_util::{
     ActivityFailureDecision, TerminalCleanup, activity_claim_implicit_heartbeat_ms,
@@ -36,8 +37,7 @@ use crate::{
     WaitKind, WorkerId, WorkflowChangeMarkerKind, WorkflowChangeVersionRecord,
     WorkflowChangeVersionStatus, WorkflowChangeVersionsOutcome, WorkflowChangeVersionsRequest,
     WorkflowId, WorkflowTaskClaim, WorkflowTaskCommit, WorkflowTaskReason, WorkflowType,
-    activity_map_input_at, digest_bytes, encode_activity_map_result_manifest_with_codec,
-    encode_child_workflow_map_result_manifest_with_codec, event_payload_len, is_terminal,
+    digest_bytes, event_payload_len, is_terminal,
 };
 use deadpool_postgres::{
     Manager, ManagerConfig, Object as PooledPostgresClient, Pool, RecyclingMethod, Runtime,
@@ -183,6 +183,7 @@ pub struct PostgresBackendConfig {
     physical_partitions: u32,
     statement_timeout: Duration,
     lock_timeout: Duration,
+    claim_history_prefetch: bool,
     clock: crate::ProviderClock,
 }
 
@@ -197,6 +198,7 @@ impl PostgresBackendConfig {
             physical_partitions: DEFAULT_PHYSICAL_PARTITIONS,
             statement_timeout: DEFAULT_STATEMENT_TIMEOUT,
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            claim_history_prefetch: true,
             clock: crate::ProviderClock::System,
         }
     }
@@ -205,6 +207,14 @@ impl PostgresBackendConfig {
     /// clock unless a caller drives one.
     pub fn clock(mut self, clock: crate::ProviderClock) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Include a bounded history hint on task claims (enabled by default).
+    /// Disable this for workers that always stream their own replay range.
+    /// The task lease and replay watermark are identical in either mode.
+    pub fn claim_history_prefetch(mut self, enabled: bool) -> Self {
+        self.claim_history_prefetch = enabled;
         self
     }
 
@@ -253,6 +263,7 @@ pub struct PostgresBackend {
     physical_partitions: u32,
     statement_timeout: Duration,
     lock_timeout: Duration,
+    claim_history_prefetch: bool,
     clock: crate::ProviderClock,
 }
 
@@ -304,6 +315,7 @@ impl PostgresBackend {
             physical_partitions: config.physical_partitions.max(1),
             statement_timeout: config.statement_timeout,
             lock_timeout: config.lock_timeout,
+            claim_history_prefetch: config.claim_history_prefetch,
             clock: config.clock,
         };
         let empty_map_repair_done = backend.migrate().await?;
@@ -629,6 +641,14 @@ impl PostgresBackend {
                     item_ordinal bigint not null,
                     outcome bytea not null,
                     primary key(map_command_id, item_ordinal)
+                );
+
+                create table if not exists {schema}.map_input_pages (
+                    map_command_id text not null,
+                    first_ordinal bigint not null,
+                    end_ordinal bigint not null,
+                    page_ref bytea not null,
+                    primary key(map_command_id, first_ordinal)
                 );
 
                 create table if not exists {schema}.active_waits (
@@ -1986,7 +2006,7 @@ impl PostgresBackend {
         schema: &str,
         targets: &[(RunId, EventId)],
     ) -> Result<BTreeMap<RunId, Vec<HistoryEvent>>> {
-        if targets.is_empty() {
+        if !self.claim_history_prefetch || targets.is_empty() {
             return Ok(BTreeMap::new());
         }
 
@@ -5310,6 +5330,8 @@ impl PostgresBackend {
                     unreachable!();
                 };
                 let blob = self.load_payload_blob(&payload, false).await?;
+                #[cfg(test)]
+                crate::map_pages::record_load(blob.bytes.len());
                 Ok(PayloadRef::Inline {
                     codec: *codec,
                     schema_fingerprint: schema_fingerprint.clone(),
@@ -5341,6 +5363,8 @@ impl PostgresBackend {
                     unreachable!();
                 };
                 let blob = self.load_payload_blob_tx(tx, &payload, false).await?;
+                #[cfg(test)]
+                crate::map_pages::record_load(blob.bytes.len());
                 Ok(PayloadRef::Inline {
                     codec: *codec,
                     schema_fingerprint: schema_fingerprint.clone(),
@@ -6036,6 +6060,12 @@ async fn cleanup_runs_operational_state_tx(
     )
     .await
     .map_err(postgres_error)?;
+    tx.execute(
+        &format!("delete from {schema}.map_input_pages where map_command_id in (
+            select map_command_id from {schema}.activity_maps where run_id = any($1::text[])
+            union all select map_command_id from {schema}.child_workflow_maps where run_id = any($1::text[]))"),
+        &[&run_id_values],
+    ).await.map_err(postgres_error)?;
     tx.execute(
         &format!(
             "delete from {schema}.activity_map_results
@@ -7461,7 +7491,7 @@ async fn insert_activity_map_tx(
 ) -> Result<()> {
     validate_map_slot_bound(ACTIVITY_MAP_LABEL, map_task.max_in_flight)?;
     let manifest_payload = backend
-        .hydrate_activity_map_input_manifest_from_storage_tx(tx, map_task.input_manifest.clone())
+        .hydrate_payload_from_storage_tx(tx, map_task.input_manifest.clone())
         .await?;
     let manifest: ActivityMapInputManifest = crate::decode_payload(&manifest_payload)?;
     let task_blob =
@@ -7508,6 +7538,9 @@ async fn insert_activity_map_tx(
 /// decoded task the effect appliers need. The row is locked `for update`, so
 /// every transition against one descriptor serializes. `None` when the row is
 /// gone, which means the run's terminal cleanup deleted it.
+/// Active maps derive the outcome count from the admitted and in-flight
+/// counters. Fully admitted legacy descriptors without a page index can
+/// have a stale slot count, so only those require the old result scan.
 async fn activity_map_state_tx(
     tx: &Transaction<'_>,
     schema: &str,
@@ -7519,8 +7552,10 @@ async fn activity_map_state_tx(
             &format!(
                 "select m.namespace, m.task, m.item_count, m.next_ordinal, m.in_flight,
                         m.completed,
-                        (select count(*) from {schema}.activity_map_results r
-                          where r.map_command_id = m.map_command_id)
+                        case when m.next_ordinal = m.item_count and not exists (
+                       select 1 from {schema}.map_input_pages p where p.map_command_id=m.map_command_id)
+                       then (select count(*) from {schema}.activity_map_results r where r.map_command_id=m.map_command_id)
+                       else m.next_ordinal - m.in_flight end
                  from {schema}.activity_maps m
                  where m.map_command_id = $1
                  for update"
@@ -7545,7 +7580,8 @@ async fn activity_map_state_tx(
         next_ordinal: u64::try_from(row.get::<_, i64>(3)).unwrap_or(u64::MAX),
         in_flight: u64::try_from(row.get::<_, i64>(4)).unwrap_or(u64::MAX),
         max_in_flight: task.max_in_flight,
-        recorded_outcomes: u64::try_from(row.get::<_, i64>(6)).unwrap_or(u64::MAX),
+        recorded_outcomes: u64::try_from(row.get::<_, i64>(6))
+            .map_err(|_| Error::Backend("invalid map counters".into()))?,
         completed: row.get(5),
     };
     Ok(Some((state, namespace, task)))
@@ -7563,8 +7599,10 @@ async fn child_workflow_map_state_tx(
             &format!(
                 "select m.namespace, m.task, m.item_count, m.next_ordinal, m.in_flight,
                         m.completed,
-                        (select count(*) from {schema}.child_workflow_map_results r
-                          where r.map_command_id = m.map_command_id)
+                        case when m.next_ordinal = m.item_count and not exists (
+                       select 1 from {schema}.map_input_pages p where p.map_command_id=m.map_command_id)
+                       then (select count(*) from {schema}.child_workflow_map_results r where r.map_command_id=m.map_command_id)
+                       else m.next_ordinal - m.in_flight end
                  from {schema}.child_workflow_maps m
                  where m.map_command_id = $1
                  for update"
@@ -7588,7 +7626,8 @@ async fn child_workflow_map_state_tx(
         next_ordinal: u64::try_from(row.get::<_, i64>(3)).unwrap_or(u64::MAX),
         in_flight: u64::try_from(row.get::<_, i64>(4)).unwrap_or(u64::MAX),
         max_in_flight: task.max_in_flight,
-        recorded_outcomes: u64::try_from(row.get::<_, i64>(6)).unwrap_or(u64::MAX),
+        recorded_outcomes: u64::try_from(row.get::<_, i64>(6))
+            .map_err(|_| Error::Backend("invalid map counters".into()))?,
         completed: row.get(5),
     };
     Ok(Some((state, namespace, task)))
@@ -7775,6 +7814,12 @@ async fn apply_map_effects_tx(
                 cancel_child_workflow_map_children_tx(tx, schema, map_command_id, &reason).await?;
             }
             MapEffect::MarkDescriptorTerminal => {
+                tx.execute(
+                    &format!("delete from {schema}.map_input_pages where map_command_id=$1"),
+                    &[&key],
+                )
+                .await
+                .map_err(postgres_error)?;
                 let table = task.table();
                 tx.execute(
                     &format!(
@@ -7826,18 +7871,69 @@ async fn insert_map_item_batch_tx(
     first_ordinal: u64,
     count: u64,
 ) -> Result<Vec<(u64, DurableFailure)>> {
-    let manifest_payload = backend
-        .hydrate_activity_map_input_manifest_from_storage_tx(tx, task.input_manifest().clone())
-        .await?;
-    let manifest: ActivityMapInputManifest = crate::decode_payload(&manifest_payload)?;
-    let ordinals = first_ordinal..first_ordinal.saturating_add(count);
+    let key = map_command_key(map_command_id);
+    let range = map_pages::requested(first_ordinal, count)?;
+    // A predecessor lookup plus a bounded forward scan. The descriptor lock
+    // serializes rebuild after upgrade or loss of this derived index.
+    let mut pages = Vec::new();
+    if first_ordinal != 0 {
+        let rows = tx
+            .query(
+                &format!(
+                    "select first_ordinal, end_ordinal, page_ref from {schema}.map_input_pages
+             where map_command_id=$1 and first_ordinal >= (
+                select max(first_ordinal) from {schema}.map_input_pages
+                where map_command_id=$1 and first_ordinal <= $2)
+             and first_ordinal < $3 order by first_ordinal"
+                ),
+                &[&key, &range.start, &range.end],
+            )
+            .await
+            .map_err(postgres_error)?;
+        pages.extend(rows.into_iter().map(|row| Page {
+            first: row.get(0),
+            end: row.get(1),
+            encoded: row.get(2),
+        }));
+    }
+    if pages.is_empty() {
+        let root = backend
+            .hydrate_payload_from_storage_tx(tx, task.input_manifest().clone())
+            .await?;
+        let index = map_pages::index(crate::decode_payload(&root)?)?.pages;
+        let starts: Vec<_> = index.iter().map(|p| p.first).collect();
+        let ends: Vec<_> = index.iter().map(|p| p.end).collect();
+        let refs: Vec<_> = index.iter().map(|p| p.encoded.as_slice()).collect();
+        tx.execute(
+            &format!(
+                "insert into {schema}.map_input_pages
+            (map_command_id,first_ordinal,end_ordinal,page_ref)
+            select $1, * from unnest($2::bigint[], $3::bigint[], $4::bytea[])"
+            ),
+            &[&key, &starts, &ends, &refs],
+        )
+        .await
+        .map_err(postgres_error)?;
+        pages.extend(
+            index
+                .into_iter()
+                .filter(|p| p.end > range.start && p.first < range.end),
+        );
+    }
+    let mut refill = Refill::new(range);
+    for page in pages {
+        let payload = backend
+            .hydrate_payload_from_storage_tx(tx, page.payload()?)
+            .await?;
+        refill.push(&page, payload)?;
+    }
+    let inputs = refill.finish()?;
 
     match task {
         MapTask::Activity(map_task) => {
             let mut activity_ids: Vec<String> = Vec::new();
             let mut task_blobs: Vec<Vec<u8>> = Vec::new();
-            for item_ordinal in ordinals {
-                let input = activity_map_input_at(&manifest, item_ordinal)?;
+            for (item_ordinal, input) in inputs {
                 let activity_id = ActivityId::map_item(map_command_id, item_ordinal);
                 let item_task = ActivityTask {
                     activity_id: activity_id.clone(),
@@ -7894,8 +7990,7 @@ async fn insert_map_item_batch_tx(
         }
         MapTask::ChildWorkflow(map_task) => {
             let mut conflicts = Vec::new();
-            for item_ordinal in ordinals {
-                let input = activity_map_input_at(&manifest, item_ordinal)?;
+            for (item_ordinal, input) in inputs {
                 let message = ChildStartOutboxMessage {
                     command_id: map_command_id.clone(),
                     workflow_type: map_task.workflow_type.clone(),
@@ -8041,7 +8136,7 @@ async fn insert_child_workflow_map_tx(
 ) -> Result<()> {
     validate_map_slot_bound(CHILD_WORKFLOW_MAP_LABEL, map_task.max_in_flight)?;
     let manifest_payload = backend
-        .hydrate_activity_map_input_manifest_from_storage_tx(tx, map_task.input_manifest.clone())
+        .hydrate_payload_from_storage_tx(tx, map_task.input_manifest.clone())
         .await?;
     let manifest: ActivityMapInputManifest = crate::decode_payload(&manifest_payload)?;
     let task_blob =
@@ -8190,44 +8285,49 @@ async fn complete_map_tx(
     item_count: u64,
 ) -> Result<EventId> {
     let key = map_command_key(map_command_id);
-    let input_manifest_payload = backend
-        .hydrate_activity_map_input_manifest_from_storage_tx(tx, task.input_manifest().clone())
+    let root = backend
+        .hydrate_payload_from_storage_tx(tx, task.input_manifest().clone())
         .await?;
-    let input_manifest: ActivityMapInputManifest = crate::decode_payload(&input_manifest_payload)?;
+    let ActivityMapInputManifest { page_lengths, .. } = crate::decode_payload(&root)?;
     let item_count = usize::try_from(item_count).unwrap_or(usize::MAX);
-    let (result_manifest, counts) = match task {
-        MapTask::Activity(map_task) => {
-            let result_refs = activity_map_results_tx(tx, schema, &key).await?;
-            let manifest = encode_activity_map_result_manifest_with_codec(
-                map_task.result_manifest_name.clone(),
-                result_refs,
-                &input_manifest.page_lengths,
-                backend.payload_config.codec,
-            )?;
-            (
-                backend
-                    .normalize_activity_map_result_manifest_for_storage_tx(tx, manifest)
-                    .await?,
-                activity_outcome_counts(item_count),
-            )
-        }
-        MapTask::ChildWorkflow(map_task) => {
-            let outcomes = child_workflow_map_outcomes_tx(tx, schema, &key).await?;
-            let counts = outcome_counts(&outcomes);
-            let manifest = encode_child_workflow_map_result_manifest_with_codec(
-                map_task.result_manifest_name.clone(),
-                outcomes,
-                &input_manifest.page_lengths,
-                backend.payload_config.codec,
-            )?;
-            (
-                backend
-                    .normalize_child_workflow_map_result_manifest_for_storage_tx(tx, manifest)
-                    .await?,
-                counts,
-            )
-        }
+    let (name, field, table) = match task {
+        MapTask::Activity(map) => (&map.result_manifest_name, "result", "activity_map_results"),
+        MapTask::ChildWorkflow(map) => (
+            &map.result_manifest_name,
+            "outcome",
+            "child_workflow_map_results",
+        ),
     };
+    let query = format!(
+        "select {field} from {schema}.{table}
+        where map_command_id=$1 and item_ordinal >= $2 and item_ordinal < $3 order by item_ordinal"
+    );
+    let query = tx.prepare(&query).await.map_err(postgres_error)?;
+    let mut output = Output::new(task.kind(), backend.payload_config.codec);
+    let mut first = 0i64;
+    for &len in &page_lengths {
+        let end = first
+            .checked_add(i64::try_from(len).unwrap_or(i64::MAX))
+            .ok_or_else(|| Error::PayloadDecode("map ordinal overflow".into()))?;
+        let rows = tx
+            .query(&query, &[&key, &first, &end])
+            .await
+            .map_err(postgres_error)?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        let encoded = output.encode(rows, len)?;
+        output.push(
+            backend
+                .normalize_payload_for_storage_tx(tx, encoded)
+                .await?,
+        );
+        first = end;
+    }
+    let (manifest, counts) = output.finish(name.clone(), item_count, page_lengths)?;
+    let result_manifest = backend
+        .normalize_payload_for_storage_tx(tx, manifest)
+        .await?;
     let (data, reason) = match task.kind() {
         MapKind::Activity => (
             HistoryEventData::ActivityMapCompleted(crate::ActivityMapCompleted {
@@ -8398,31 +8498,6 @@ async fn cancel_child_workflow_map_children_tx(
         }
     }
     Ok(())
-}
-
-async fn child_workflow_map_outcomes_tx(
-    tx: &Transaction<'_>,
-    schema: &str,
-    map_command_key: &str,
-) -> Result<Vec<ChildWorkflowMapItemOutcome>> {
-    let rows = tx
-        .query(
-            &format!(
-                "select outcome
-                 from {schema}.child_workflow_map_results
-                 where map_command_id = $1
-                 order by item_ordinal asc"
-            ),
-            &[&map_command_key],
-        )
-        .await
-        .map_err(postgres_error)?;
-    rows.into_iter()
-        .map(|row| {
-            let blob: Vec<u8> = row.get(0);
-            rmp_serde::from_slice(&blob).map_err(|err| Error::PayloadDecode(err.to_string()))
-        })
-        .collect()
 }
 
 async fn complete_map_item_tx(
@@ -8610,31 +8685,6 @@ async fn fail_map_item_tx(
         }
         (ItemRetryDecision::Exhausted, None) => Ok(FailActivityOutcome::AlreadyCompleted),
     }
-}
-
-async fn activity_map_results_tx(
-    tx: &Transaction<'_>,
-    schema: &str,
-    map_command_key: &str,
-) -> Result<Vec<PayloadRef>> {
-    let rows = tx
-        .query(
-            &format!(
-                "select result
-                 from {schema}.activity_map_results
-                 where map_command_id = $1
-                 order by item_ordinal asc"
-            ),
-            &[&map_command_key],
-        )
-        .await
-        .map_err(postgres_error)?;
-    rows.into_iter()
-        .map(|row| {
-            let blob: Vec<u8> = row.get(0);
-            rmp_serde::from_slice(&blob).map_err(|err| Error::PayloadDecode(err.to_string()))
-        })
-        .collect()
 }
 
 async fn fire_due_timers_tx(

@@ -7,7 +7,7 @@
     "os": "Darwin mac.lan 25.5.0 Darwin Kernel Version 25.5.0: Mon Apr 27 20:39:42 PDT 2026; root:xnu-12377.121.6~2/RELEASE_ARM64_T6031 arm64",
     "node": "v24.15.0",
     "postgres": "PostgreSQL 16.11 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
-    "notes": "Measured locally from /tmp/durust-ts-final-benchmarks.json. CPU/RAM unavailable from sandboxed sysctl; Postgres ran from tests/fixtures/postgres.compose.yml with pg_stat_statements."
+    "notes": "Measured locally from /tmp/durust-ts-final-benchmarks.json. CPU/RAM unavailable from sandboxed sysctl; The original run lacked statement statistics. Only statementStats was filled from 6955a5f on 2026-12-12 with Node 24.18.0 on Linux x64 and postgres:16-alpine preloading pg_stat_statements. See impl-plan/evidence/0020-performance.md."
   },
   "profile": {
     "backend": "postgres",
@@ -252,8 +252,11 @@
       "activeTimeMs": 0,
       "sessionTimeMs": 0,
       "activeConnectionsAfter": 11,
-      "statementStats": null,
-      "statementStatsUnavailable": "pg_stat_statements snapshot failed (55000: pg_stat_statements must be loaded via \"shared_preload_libraries\"). pg_stat_statements has to be loaded at server start, which `create extension` cannot do on its own: run the server with `-c shared_preload_libraries=pg_stat_statements`. The checked-in fixture does exactly that \u2014 `docker compose -f tests/fixtures/postgres.compose.yml up -d --wait`, then DURUST_POSTGRES_URL=postgres://durable:durable@127.0.0.1:55432/durable"
+      "statementStats": {
+        "calls": 90619,
+        "callsPerMixedAction": 11.327
+      },
+      "statementStatsUnavailable": null
     },
     "resource_samples": null,
     "postgres_schema": "durust_ts_benchmark_835687_1789522864371",

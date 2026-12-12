@@ -2552,7 +2552,73 @@ pub struct ActivityMapHandle {
     command_id: CommandId,
 }
 
+/// Stable address of a successful map result in the append history. Pass
+/// this to an activity to avoid expanding the results during workflow replay.
+/// It is valid for the retention lifetime of the original run.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapResultLocation {
+    pub run_id: RunId,
+    pub event_id: crate::EventId,
+}
+
+impl MapResultLocation {
+    /// Read only the root in activity or client code. Decode the root as
+    /// `ActivityMapResultManifest` or `ChildWorkflowMapResultManifest` and
+    /// call `DurableBackend::hydrate_payload` on each page and item in turn.
+    pub async fn read_manifest<B: crate::DurableBackend>(&self, backend: &B) -> Result<PayloadRef> {
+        let chunk = backend
+            .stream_history_for_replay(crate::StreamHistoryRequest {
+                run_id: self.run_id.clone(),
+                after_event_id: crate::EventId(self.event_id.0.saturating_sub(1)),
+                up_to_event_id: self.event_id,
+                max_events: 1,
+                max_bytes: usize::MAX,
+            })
+            .await?;
+        let root = match chunk
+            .events
+            .into_iter()
+            .next()
+            .filter(|e| e.event_id == self.event_id)
+            .map(|e| e.data)
+        {
+            Some(HistoryEventData::ActivityMapCompleted(done)) => done.result_manifest,
+            Some(HistoryEventData::ChildWorkflowMapCompleted(done)) => done.result_manifest,
+            _ => {
+                return Err(Error::PayloadDecode(
+                    "map completion missing at result location".into(),
+                ));
+            }
+        };
+        backend.hydrate_payload(root).await
+    }
+}
+
 impl ActivityMapHandle {
+    /// Await the same outcome as `result_manifest`, leaving the results in
+    /// storage for a reducer. Observe the handle once, through either method.
+    pub async fn result_location(&self) -> Result<MapResultLocation> {
+        std::future::poll_fn(|_| {
+            with_context(|runtime| {
+                let id = &self.command_id;
+                if let Some((event_id, _)) = runtime.indexes.map_completions.remove(&id.seq) {
+                    runtime.record_ready_event_id(event_id);
+                    return Poll::Ready(Ok(MapResultLocation {
+                        run_id: id.run_id.clone(),
+                        event_id,
+                    }));
+                }
+                if let Some(failure) = runtime.take_map_failure(id) {
+                    return Poll::Ready(Err(Error::ActivityFailed(failure)));
+                }
+                runtime.request_more_history_if_available();
+                Poll::Pending
+            })
+        })
+        .await
+    }
+
     pub fn result_manifest(&self) -> ActivityMapResultFuture {
         ActivityMapResultFuture {
             command_id: self.command_id.clone(),
@@ -2851,6 +2917,29 @@ pub struct ChildWorkflowMapHandle {
 }
 
 impl ChildWorkflowMapHandle {
+    /// Await the same outcome as `result_manifest`, leaving the results in
+    /// storage for a reducer. Observe the handle once, through either method.
+    pub async fn result_location(&self) -> Result<MapResultLocation> {
+        std::future::poll_fn(|_| {
+            with_context(|runtime| {
+                let id = &self.command_id;
+                if let Some((event_id, _)) = runtime.indexes.child_map_completions.remove(&id.seq) {
+                    runtime.record_ready_event_id(event_id);
+                    return Poll::Ready(Ok(MapResultLocation {
+                        run_id: id.run_id.clone(),
+                        event_id,
+                    }));
+                }
+                if let Some(failure) = runtime.take_child_map_failure(id) {
+                    return Poll::Ready(Err(Error::ChildWorkflowMapFailed(failure)));
+                }
+                runtime.request_more_history_if_available();
+                Poll::Pending
+            })
+        })
+        .await
+    }
+
     pub fn result_manifest(&self) -> ChildWorkflowMapResultFuture {
         ChildWorkflowMapResultFuture {
             command_id: self.command_id.clone(),

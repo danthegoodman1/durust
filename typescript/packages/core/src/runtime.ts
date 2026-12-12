@@ -114,6 +114,8 @@ export interface PrepareWorkflowTaskOptions {
   readonly payloadCodec?: CodecId;
   readonly nowMs?: number;
   readonly liveSignals?: readonly SignalInboxRecord[];
+  /** Non-consuming reads made by the worker after replay reaches its target. */
+  readonly loadSignals?: (names: readonly string[]) => Promise<readonly (SignalInboxRecord | null)[]>;
   /**
    * Installs the process-global determinism guards when this execution is
    * constructed.
@@ -232,7 +234,7 @@ const NO_PREFETCHED_HISTORY: readonly HistoryEvent[] = [];
  * chunking, all of it — in a field nothing reads it from.
  */
 function withoutPrefetchedHistory(claimed: ClaimedWorkflowTask): ClaimedWorkflowTask {
-  return { ...claimed, prefetchedHistory: NO_PREFETCHED_HISTORY };
+  return { ...claimed, prefetchedHistory: NO_PREFETCHED_HISTORY, liveSignals: [] };
 }
 
 type HotWorkflowTaskOptions = PrepareWorkflowTaskOptions;
@@ -596,8 +598,19 @@ export class HotWorkflowExecution {
         this.#assertLive();
         continue;
       }
+      if (this.#context.hasSignalRequests()) {
+        await this.#context.loadRequestedSignals();
+        this.#assertLive();
+        continue;
+      }
       return this.#context.toCommit();
     }
+  }
+
+  /** Stage a validated ready-only chunk. No workflow waiter runs until advance. */
+  stageHotWake(events: readonly HistoryEvent[]): void {
+    this.#assertLive();
+    this.#context.stageHotWake(events);
   }
 
   async advance(
@@ -1156,6 +1169,9 @@ class WorkflowRuntimeContext {
   readonly #queryStateSchema: SchemaAdapter<unknown> | undefined;
   #nowMs: number;
   #liveSignals: SignalInboxRecord[];
+  readonly #loadSignals: PrepareWorkflowTaskOptions["loadSignals"];
+  readonly #requestedSignals = new Set<string>();
+  readonly #attemptedSignals = new Set<string>();
   // The replay window: the recorded *command* events loaded so far that the
   // workflow has not matched yet, plus the ones it already has, which are
   // dropped on the next refill.
@@ -1288,6 +1304,7 @@ class WorkflowRuntimeContext {
     this.#queryStateSchema = queryStateSchema;
     this.#nowMs = options.nowMs ?? 0;
     this.#liveSignals = [...(options.liveSignals ?? [])];
+    this.#loadSignals = options.loadSignals;
     this.#loadReplayHistory = options.loadReplayHistory ?? null;
     this.#lastLoadedEventId = eventId(0);
     this.#ingestReplayChunk(
@@ -1624,6 +1641,11 @@ class WorkflowRuntimeContext {
     return deferred.promise;
   }
 
+  stageHotWake(events: readonly HistoryEvent[]): void {
+    this.#ingestHistory(events);
+    this.#advanceLoadedWatermark(events.at(-1)?.eventId ?? this.#lastLoadedEventId);
+  }
+
   advanceHotClaim(
     claimed: ClaimedWorkflowTask,
     options: HotWorkflowTaskOptions
@@ -1631,22 +1653,10 @@ class WorkflowRuntimeContext {
     this.#claimed = withoutPrefetchedHistory(claimed);
     this.#nowMs = options.nowMs ?? this.#nowMs;
     this.#liveSignals = [...(options.liveSignals ?? [])];
-    // A hot wake carries the delta from what this execution has already
-    // ingested through the new replay target, contiguous and complete — the
-    // worker's `#claimWithHotWakeHistory` asserts exactly that, and admits a
-    // wake only when every event in it is a ready event. Chunking the cold
-    // path changed neither the delta the worker computes nor how it is
-    // applied: the delta is derived from the committed tail, not from the
-    // claim's prefetched array.
-    //
-    // Ready events only, deliberately. A hot execution produced its own
-    // command events and must never re-match them, so unlike a cold chunk this
-    // feeds the indexes and the loaded watermark but not the replay window.
+    this.#requestedSignals.clear();
+    this.#attemptedSignals.clear();
     this.#dropMatchedReplayEvents();
-    this.#ingestHistory(claimed.prefetchedHistory);
-    this.#advanceLoadedWatermark(
-      claimed.prefetchedHistory.at(-1)?.eventId ?? this.#lastLoadedEventId
-    );
+    this.stageHotWake(claimed.prefetchedHistory);
     if (this.#tryResolveHotWaiters() === 0) {
       // A wake that settles nothing still has to produce a commit.
       //
@@ -1674,6 +1684,11 @@ class WorkflowRuntimeContext {
     if (Number(newTailEventId) > Number(this.#lastLoadedEventId)) {
       this.#lastLoadedEventId = newTailEventId;
     }
+    // A losing branch may have fetched a large payload. Inbox snapshots
+    // expire with this claim and must never be reused by a cached frame.
+    this.#liveSignals.length = 0;
+    this.#requestedSignals.clear();
+    this.#attemptedSignals.clear();
     this.#appendEvents.length = 0;
     this.#upsertWaits.length = 0;
     this.#deleteWaits.length = 0;
@@ -2095,6 +2110,7 @@ class WorkflowRuntimeContext {
     }
     if (reserve) {
       if (!this.#liveSignals.some(signal => String(signal.signalName) === name)) {
+        this.#requestSignal(name);
         return { kind: "Pending" };
       }
       const observe = () => {
@@ -3116,9 +3132,47 @@ class WorkflowRuntimeContext {
     return { payload: consumed.payload, eventId: event.eventId };
   }
 
+  #requestSignal(name: string): void {
+    // Every chunk probes the parked waiters again. A later chunk may
+    // supply the recorded consumption and remove the need for a live read.
+    if (this.replayHistoryComplete() && this.#claimed.demandDriven &&
+        this.#loadSignals && !this.#attemptedSignals.has(name)) {
+      this.#requestedSignals.add(name);
+    }
+  }
+
+  hasSignalRequests(): boolean {
+    return this.#requestedSignals.size > 0 && this.#hotWaiters.size > 0;
+  }
+
+  async loadRequestedSignals(): Promise<void> {
+    const load = this.#loadSignals;
+    if (!load) throw new Error("missing workflow signal loader");
+    // A read is non-consuming. Reading the same name twice before commit
+    // would offer the same signal to two receivers. Preserve registration
+    // order and publish the complete set to the waiters in one pass.
+    const names = [...this.#requestedSignals];
+    for (let i = 0; i < names.length; i += 32) {
+      const batch = names.slice(i, i + 32);
+      const records = await load(batch);
+      if (this.#disposalError !== null) throw this.#disposalError;
+      if (records.length !== batch.length) throw new Error("incomplete signal inbox response");
+      for (const [index, name] of batch.entries()) {
+        this.#attemptedSignals.add(name);
+        const signal = records[index];
+        if (signal === null) continue;
+        if (!signal || String(signal.signalName) !== name) throw new Error("signal inbox returned a different name");
+        this.#liveSignals.push(signal);
+      }
+    }
+    this.#requestedSignals.clear();
+    if (this.#tryResolveHotWaiters() === 0) this.notifyHotProgress();
+  }
+
   #takeLiveSignal(name: string): SignalInboxRecord | undefined {
     const index = this.#liveSignals.findIndex((signal) => String(signal.signalName) === name);
     if (index < 0) {
+      this.#requestSignal(name);
       return undefined;
     }
     const [signal] = this.#liveSignals.splice(index, 1);

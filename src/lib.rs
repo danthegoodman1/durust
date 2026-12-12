@@ -16,6 +16,7 @@ mod manifest;
 /// the shared transition table; not part of the supported API.
 #[doc(hidden)]
 pub mod map_engine;
+mod map_pages;
 mod memory;
 mod options;
 mod payload;

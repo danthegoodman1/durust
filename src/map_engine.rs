@@ -560,6 +560,14 @@ fn item_terminal(
 /// contiguous batch.
 fn materialize(state: &MapState, in_flight: u64) -> Vec<MapEffect> {
     let Some((first_ordinal, count)) = state.materialization_batch(in_flight) else {
+        // Even after the last admission, releasing a slot changes the
+        // descriptor. Duplicates and retries never reach this path.
+        if state.in_flight != in_flight {
+            return vec![MapEffect::AdvanceDescriptor {
+                next_ordinal: state.next_ordinal,
+                in_flight,
+            }];
+        }
         return Vec::new();
     };
     vec![
@@ -1091,9 +1099,8 @@ mod tests {
             ],
         );
 
-        // The same boundary held from a saturated map, where materialization
-        // produces nothing and an early completion would be the *only* effect.
-        // This is the shape that would otherwise hide behind an empty list.
+        // A fully admitted map still releases the completed slot. This keeps
+        // next_ordinal - in_flight equal to the number of recorded outcomes.
         let saturated = MapState {
             next_ordinal: 5,
             in_flight: 2,
@@ -1102,7 +1109,10 @@ mod tests {
         };
         assert_eq!(
             step(&saturated, completed(3, success())),
-            Ok(Vec::new()),
+            Ok(vec![MapEffect::AdvanceDescriptor {
+                next_ordinal: 5,
+                in_flight: 1
+            }]),
             "a fully admitted map with one item still in flight is not terminal",
         );
 
@@ -1780,8 +1790,11 @@ mod tests {
         for ordinal in 0..7 {
             let effects = step(&state, completed(ordinal, success())).unwrap();
             state.recorded_outcomes += 1;
-            state.in_flight = state.in_flight.saturating_sub(1);
             apply(&mut state, effects);
+            assert_eq!(
+                state.next_ordinal - state.in_flight,
+                state.recorded_outcomes
+            );
         }
         assert!(state.completed);
         assert_eq!(admitted, (0..7).collect::<Vec<_>>());

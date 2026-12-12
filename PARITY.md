@@ -41,6 +41,20 @@ timeout settings, a two-page activity map and a timer under JSON and MessagePack
 corpus compares literal wait keys, retry fields, option digests and
 select shapes. See SPEC §12.1 for legacy-worker restrictions.
 
+## Map and inbox reads (0020)
+
+The shared map transition fixture includes slot releases after the last
+admission. All three storage engines use the same ordinal ranges and seal
+ordered result pages. Rust `map_location_survives_page_index_rebuild_and_cold_replay`
+checks the compact reducer input for both map types. The location API is
+Rust-only. TypeScript continues to read hydrated result manifests.
+
+TypeScript `coordination.test.ts` exercises demand-driven claims, including
+unreadable unrelated blobs, multiple batches, short leases and FIFO receives.
+The old eager claim remains available for inspection and older adapters.
+The native replay stream hydrates ready values per chunk. Rust can defer
+that hydration to the individual observation.
+
 ## How to read this
 
 - **Both** means a named test exists in each language and asserts that

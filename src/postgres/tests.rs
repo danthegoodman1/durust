@@ -223,7 +223,7 @@ async fn start_inline_child_for_tests(
     )
 }
 
-async fn start_and_claim_for_terminal_guard(
+async fn start_and_claim_for_test(
     backend: &PostgresBackend,
     workflow_id: &str,
     queue: &str,
@@ -287,7 +287,7 @@ fn postgres_terminal_run_with_live_claim_rejects_every_mutating_commit_kind_when
         .await
         .unwrap();
 
-        let claimed = start_and_claim_for_terminal_guard(
+        let claimed = start_and_claim_for_test(
             &backend,
             "wf/postgres-terminal-guard",
             "postgres-terminal-guard",
@@ -322,13 +322,13 @@ fn postgres_terminal_run_with_live_claim_rejects_every_mutating_commit_kind_when
         // Batch path: two simple-eligible mutating commits on two forged
         // terminal runs route through the set-based batch apply and must both
         // be rejected per item.
-        let first = start_and_claim_for_terminal_guard(
+        let first = start_and_claim_for_test(
             &backend,
             "wf/postgres-terminal-guard-batch-1",
             "postgres-terminal-guard-batch",
         )
         .await;
-        let second = start_and_claim_for_terminal_guard(
+        let second = start_and_claim_for_test(
             &backend,
             "wf/postgres-terminal-guard-batch-2",
             "postgres-terminal-guard-batch",
@@ -371,6 +371,100 @@ fn postgres_terminal_run_with_live_claim_rejects_every_mutating_commit_kind_when
 }
 
 #[test]
+fn postgres_claim_prefetch_changes_only_the_hint() {
+    block_on_tokio(async {
+        let Some(url) = postgres_url_or_skip("Postgres claim history prefetch") else {
+            return;
+        };
+        let schema = test_schema("prefetch");
+        let config = PostgresBackendConfig::new(url).schema(schema);
+        let default = PostgresBackend::connect_with_config(config.clone())
+            .await
+            .unwrap();
+        let streamed = PostgresBackend::connect_with_config(config.claim_history_prefetch(false))
+            .await
+            .unwrap();
+        let original = start_and_claim_for_test(&default, "history", "history").await;
+        assert_eq!(original.prefetched_history.len(), 1);
+        let options = ClaimWorkflowTaskOptions {
+            namespace: Namespace::default(),
+            task_queue: crate::TaskQueue::new("history"),
+            registered_workflow_types: vec![original.workflow_type.clone()],
+            lease_duration: Duration::from_secs(30),
+            shard_filter: None,
+        };
+        default
+            .release_workflow_task(original.claim, crate::WorkflowTaskRelease::immediate())
+            .await
+            .unwrap();
+        for batch in [false, true] {
+            let worker = WorkerId::new("streamed");
+            let task = if batch {
+                streamed
+                    .claim_workflow_tasks(
+                        worker,
+                        ClaimWorkflowTasksOptions {
+                            claim: options.clone(),
+                            limit: 2,
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+            } else {
+                streamed
+                    .claim_workflow_task(worker, options.clone())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            assert!(task.prefetched_history.is_empty());
+            assert_eq!(task.replay_target_event_id, original.replay_target_event_id);
+            let chunk = streamed
+                .stream_history_for_replay(crate::StreamHistoryRequest {
+                    run_id: task.run_id,
+                    after_event_id: EventId::ZERO,
+                    up_to_event_id: task.replay_target_event_id,
+                    max_events: 1,
+                    max_bytes: 1024,
+                })
+                .await
+                .unwrap();
+            assert_eq!(chunk.events, original.prefetched_history);
+            streamed
+                .release_workflow_task(task.claim, crate::WorkflowTaskRelease::immediate())
+                .await
+                .unwrap();
+        }
+        default.drop_schema().await.unwrap();
+    });
+}
+
+#[test]
+fn postgres_map_blob_io_is_linear_when_configured() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let Some(url) = postgres_url_or_skip("Postgres paged map IO") else {
+                return;
+            };
+            let schema = format!("durust_map_io_{}", std::process::id());
+            let backend = PostgresBackend::connect_with_config(
+                PostgresBackendConfig::new(url)
+                    .schema(schema)
+                    .payload_storage(crate::PayloadStorageConfig::new().inline_threshold_bytes(1)),
+            )
+            .await
+            .unwrap();
+            crate::map_pages::assert_map_load_budget(&backend, 1).await;
+            backend.drop_schema().await.unwrap();
+        });
+}
+
+#[test]
 fn postgres_schema_migration_runs_when_configured() {
     block_on_tokio(async {
         let Some(url) = postgres_url_or_skip("Postgres schema migration test") else {
@@ -384,7 +478,7 @@ fn postgres_schema_migration_runs_when_configured() {
         .unwrap();
         assert_eq!(backend.schema(), schema);
         assert_eq!(backend.schema_version().await.unwrap(), 7);
-        let run = start_and_claim_for_terminal_guard(&backend, "migration", "migration").await;
+        let run = start_and_claim_for_test(&backend, "migration", "migration").await;
         backend
             .signal_workflow(crate::SignalWorkflowRequest {
                 namespace: Namespace::default(),

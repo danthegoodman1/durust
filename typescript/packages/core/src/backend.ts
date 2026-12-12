@@ -88,6 +88,8 @@ export interface DurableBackend {
   fireDueTimers(req: FireDueTimersRequest): Promise<FireDueTimersOutcome>;
   timeoutDueActivities(req: TimeoutDueActivitiesRequest): Promise<TimeoutDueActivitiesOutcome>;
   signalWorkflow(req: SignalWorkflowRequest): Promise<SignalWorkflowOutcome>;
+  /** One non-consuming FIFO head per requested name, in request order. */
+  readSignalInboxes?(requests: readonly ReadSignalInboxRequest[]): Promise<readonly (SignalInboxRecord | null)[]>;
   readSignalInbox(req: ReadSignalInboxRequest): Promise<SignalInboxRecord | null>;
   queryWorkflow(req: QueryWorkflowRequest): Promise<QueryWorkflowOutcome>;
   payloadRoots(): Promise<readonly unknown[]>;
@@ -106,6 +108,9 @@ export type StartWorkflowOutcome =
   | { readonly kind: "AlreadyStarted"; readonly runId: RunId };
 
 export interface ClaimWorkflowTaskOptions {
+  /** Workers can load history and requested inbox names after claiming.
+   * Adapters that support this echo the flag on the resulting claim. */
+  readonly demandDriven?: boolean;
   readonly namespace: Namespace | string;
   readonly taskQueue: TaskQueue | string;
   readonly registeredWorkflowTypes: readonly WorkflowType[];
@@ -140,6 +145,8 @@ export interface WorkflowTaskClaim {
 }
 
 export interface ClaimedWorkflowTask {
+  /** A compact claim requires explicit history and signal reads. */
+  readonly demandDriven?: boolean;
   readonly runId: RunId;
   readonly workflowId: WorkflowId | string;
   readonly workflowType: WorkflowType;
@@ -148,7 +155,7 @@ export interface ClaimedWorkflowTask {
   readonly reason: WorkflowTaskReason;
   readonly prefetchedHistory: readonly HistoryEvent[];
   /**
-   * The first unconsumed inbox record of every signal name the run holds at
+   * Empty for demand-driven claims. Otherwise the first unconsumed inbox record of every signal name the run holds at
    * claim time, in received order. The runtime takes the names it waits on
    * and ignores the rest, so a worker needs no registered-signal list.
    */
@@ -156,6 +163,8 @@ export interface ClaimedWorkflowTask {
 }
 
 export interface StreamHistoryRequest {
+  /** Worker replay may leave inputs of already recorded commands as blob refs. */
+  readonly forReplay?: boolean;
   readonly runId: RunId;
   readonly afterEventId: EventId;
   readonly upToEventId: EventId;

@@ -390,7 +390,13 @@
       },
       "expect": {
         "kind": "Effects",
-        "effects": []
+        "effects": [
+          {
+            "kind": "AdvanceDescriptor",
+            "nextOrdinal": 3,
+            "inFlight": 1
+          }
+        ]
       }
     },
     {

@@ -542,3 +542,309 @@ fn postgres_worker_handoff() {
             }
         });
 }
+
+#[durust::workflow(name = "review.child-result", version = 1)]
+async fn child_result(item: Input) -> Result<String> {
+    Ok("x".repeat(item.n as usize))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MapRun {
+    child: bool,
+    slots: usize,
+}
+
+#[durust::workflow(name = "review.map-location", version = 1)]
+async fn map_location(input: MapRun) -> Result<MapResultLocation> {
+    let items = (1..=17)
+        .map(|n| encode_payload(&number(n)))
+        .collect::<Result<Vec<_>>>()?;
+    let root = encode_activity_map_input_manifest(items, 8)?;
+    let location = if !input.child {
+        durust::activity_map(value)
+            .input_manifest(root)
+            .max_in_flight(input.slots)
+            .spawn()
+            .await?
+            .result_location()
+            .await?
+    } else {
+        durust::child_workflow_map::<child_result>()
+            .workflow_id_prefix("locations")
+            .input_manifest(root)
+            .max_in_flight(input.slots)
+            .spawn()
+            .await?
+            .result_location()
+            .await?
+    };
+    durust::signal::<String>("resume").await?;
+    Ok(location)
+}
+
+#[test]
+fn map_location_survives_page_index_rebuild_and_cold_replay() {
+    block_on(async {
+        for child in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pages.db");
+            let open = || {
+                SqliteBackend::open_with_payload_storage(
+                    &path,
+                    PayloadStorageConfig::new().inline_threshold_bytes(1),
+                )
+                .unwrap()
+            };
+            let run = Client::new(open())
+                .start_workflow::<map_location>("location", "default", MapRun { child, slots: 1 })
+                .await
+                .unwrap();
+            let build = || {
+                Worker::builder(open())
+                    .history_chunk_events(1)
+                    .register_workflow(map_location)
+                    .register_workflow(child_result)
+                    .register_activity(value)
+                    .build()
+            };
+            assert!(build().run_workflow_once().await.unwrap());
+            {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                assert_eq!(conn.execute("delete from map_input_pages", []).unwrap(), 3);
+            }
+            build().run_until_idle().await.unwrap();
+            let backend = open();
+            Client::new(backend.clone())
+                .signal_workflow("location", "resume", "id", "continue")
+                .await
+                .unwrap();
+            assert!(build().run_workflow_once().await.unwrap());
+            let events = history(&backend, &run).await;
+            assert_eq!(events.len(), 5);
+            let HistoryEventData::WorkflowCompleted { result } = &events.last().unwrap().data
+            else {
+                panic!("{events:?}");
+            };
+            let location: MapResultLocation = decode_payload(result).unwrap();
+            assert_eq!(location.run_id, run);
+            assert_eq!(location.event_id, EventId(3));
+            let root = location.read_manifest(&backend).await.unwrap();
+            let pages = if child {
+                decode_payload::<ChildWorkflowMapResultManifest>(&root)
+                    .unwrap()
+                    .pages
+            } else {
+                decode_payload::<ActivityMapResultManifest>(&root)
+                    .unwrap()
+                    .pages
+            };
+            assert_eq!(pages.len(), 3);
+            let mut n = 0;
+            for page in pages {
+                assert!(matches!(page, PayloadRef::Blob { .. }));
+                let page = backend.hydrate_payload(page).await.unwrap();
+                let items = if child {
+                    decode_payload::<ChildWorkflowMapResultPage>(&page)
+                        .unwrap()
+                        .outcomes
+                        .into_iter()
+                        .map(|outcome| {
+                            let ChildWorkflowMapItemOutcome::Succeeded { result } = outcome else {
+                                panic!()
+                            };
+                            result
+                        })
+                        .collect()
+                } else {
+                    decode_payload::<ActivityMapResultPage>(&page)
+                        .unwrap()
+                        .results
+                };
+                for item in items {
+                    n += 1;
+                    let item = backend.hydrate_payload(item).await.unwrap();
+                    assert_eq!(decode_payload::<String>(&item).unwrap(), "x".repeat(n));
+                }
+            }
+            assert_eq!(n, 17);
+            assert!(
+                MapResultLocation {
+                    run_id: run,
+                    event_id: EventId(2)
+                }
+                .read_manifest(&backend)
+                .await
+                .is_err()
+            );
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(
+                conn.query_row("select count(*) from map_input_pages", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    });
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn seeded_orders_survive_duplicate_results_and_replay() {
+    use durust::testing::SeededScheduler;
+    block_on(async {
+        for seed in 1..=8 {
+            for dynamic in [0, 1] {
+                for join in [false, true] {
+                    let backend = MemoryBackend::with_payload_storage(
+                        PayloadStorageConfig::new().inline_threshold_bytes(64),
+                    );
+                    let client = Client::new(backend.clone());
+                    let run = if join {
+                        client
+                            .start_workflow::<two_failures>("test", "default", number(dynamic))
+                            .await
+                    } else {
+                        client
+                            .start_workflow::<race>("test", "default", number(dynamic))
+                            .await
+                    }
+                    .unwrap();
+                    let mut active = worker(&backend, 1);
+                    assert!(active.run_workflow_once().await.unwrap());
+                    let mut tasks = [take(&backend).await, take(&backend).await];
+                    tasks.sort_by_key(|item| item.task.command_id.seq);
+                    let mut order = SeededScheduler::new(seed);
+                    order.spawn("0");
+                    order.spawn("1");
+                    let mut trace = Vec::new();
+                    while let Some(step) = order.next_step() {
+                        let index = step.label.parse::<usize>().unwrap();
+                        trace.push(index);
+                        let item = tasks[index].clone();
+                        if join {
+                            fail(&backend, item).await;
+                        } else {
+                            let response = CompleteActivityRequest {
+                                claim: item.claim,
+                                result: encode_payload(&"x".repeat(if index == 0 {
+                                    2048
+                                } else {
+                                    1
+                                }))
+                                .unwrap(),
+                            };
+                            backend.complete_activity(response.clone()).await.unwrap();
+                            assert_eq!(
+                                backend.complete_activity(response).await.unwrap(),
+                                CompleteActivityOutcome::AlreadyCompleted,
+                                "seed={seed} {trace:?}"
+                            );
+                        }
+                    }
+                    if seed & 2 != 0 {
+                        active = worker(&backend, 256);
+                    }
+                    assert!(active.run_workflow_once().await.unwrap());
+                    drop(active);
+                    client
+                        .signal_workflow("test", "resume", "finish", "ok")
+                        .await
+                        .unwrap();
+                    assert!(worker(&backend, 1).run_workflow_once().await.unwrap());
+                    let events = history(&backend, &run).await;
+                    let HistoryEventData::WorkflowCompleted { result } =
+                        &events.last().unwrap().data
+                    else {
+                        panic!("seed={seed} trace={trace:?}: {events:?}")
+                    };
+                    let expected = if join {
+                        format!("failed-{}", trace[0] + 1)
+                    } else {
+                        "x".repeat(if trace[0] == 0 { 2048 } else { 1 })
+                    };
+                    assert_eq!(
+                        decode_payload::<String>(result).unwrap(),
+                        expected,
+                        "seed={seed} trace={trace:?} dynamic={dynamic} join={join}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn shuffled_map_completions_release_one_slot_and_preserve_ordinal_order() {
+    use durust::testing::SeededScheduler;
+    block_on(async {
+        for seed in 1..=8 {
+            let backend = MemoryBackend::with_payload_storage(
+                PayloadStorageConfig::new().inline_threshold_bytes(1),
+            );
+            let client = Client::new(backend.clone());
+            let run = client
+                .start_workflow::<map_location>(
+                    "test",
+                    "default",
+                    MapRun {
+                        child: false,
+                        slots: 4,
+                    },
+                )
+                .await
+                .unwrap();
+            let build = || {
+                Worker::builder(backend.clone())
+                    .history_chunk_events(1)
+                    .register_workflow(map_location)
+                    .register_activity(value)
+                    .build()
+            };
+            assert!(build().run_workflow_once().await.unwrap());
+            let mut scheduler = SeededScheduler::new(seed);
+            let mut pending = std::collections::BTreeMap::new();
+            let mut trace = Vec::new();
+            while trace.len() < 17 {
+                while pending.len() < (17 - trace.len()).min(4) {
+                    let item = take(&backend).await;
+                    let ordinal = item.task.map_item.as_ref().unwrap().item_ordinal;
+                    let id = scheduler.spawn(ordinal.to_string()).as_u64();
+                    pending.insert(id, item);
+                }
+                let step = scheduler.next_step().unwrap();
+                let item = pending.remove(&step.task_id.as_u64()).unwrap();
+                let ordinal = item.task.map_item.unwrap().item_ordinal;
+                trace.push(ordinal);
+                let decoded = decode_payload::<Input>(&item.task.input).unwrap();
+                assert_eq!(decoded.n, ordinal + 1, "seed={seed} trace={trace:?}");
+                let completed = CompleteActivityRequest {
+                    claim: item.claim,
+                    result: encode_payload(&ordinal).unwrap(),
+                };
+                backend.advance_time(Duration::from_millis(ordinal + 1));
+                backend.complete_activity(completed.clone()).await.unwrap();
+                assert_eq!(
+                    backend.complete_activity(completed).await.unwrap(),
+                    CompleteActivityOutcome::AlreadyCompleted,
+                    "seed={seed} trace={trace:?}"
+                );
+            }
+            let events = history(&backend, &run).await;
+            assert_eq!(events.len(), 3, "seed={seed} trace={trace:?}");
+            let HistoryEventData::ActivityMapCompleted(done) = &events[2].data else {
+                panic!("seed={seed} trace={trace:?}");
+            };
+            let results = decode_activity_map_result_refs(&done.result_manifest).unwrap();
+            let actual: Vec<_> = results
+                .iter()
+                .map(|r| decode_payload::<u64>(r).unwrap())
+                .collect();
+            assert_eq!(
+                actual,
+                (0..17).collect::<Vec<_>>(),
+                "seed={seed} trace={trace:?}"
+            );
+        }
+    });
+}

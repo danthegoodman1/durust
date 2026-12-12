@@ -1401,7 +1401,8 @@ let mapped = durust::activity_map(map_chunk)
     .spawn()
     .await?;
 
-let output = durust::call_activity!(reduce_manifest(mapped.result_manifest().await?))
+let location = mapped.result_location().await?;
+let output = durust::call_activity!(reduce_manifest(location))
     .task_queue("reducers")
     .await?;
 ```
@@ -1473,6 +1474,28 @@ otherwise materialized item tasks are claimed by remote activity workers on the
 selected task queue.
 
 Provider implementations must enforce manifest page limits, `max_in_flight`, retry policy, cancellation, and result manifest writes without loading all inputs or results into workflow memory or a single durable row.
+
+Both kinds of map index the normalized input pages by first ordinal. A refill
+reads each intersecting page once and passes through the requested item
+references. The index is derived state. A missing index is rebuilt from the
+descriptor's input manifest. A hole in a requested range fails the transaction.
+Each admitted slot is released once, including after the last admission, so
+the recorded count of a live map is the admitted count less the in-flight
+count. A legacy fully admitted descriptor can recover its count from durable
+outcome rows.
+
+The transaction that publishes the result seals one page of outcomes at a
+time in ordinal order using the input page lengths. Finalization still does
+linear work. The root holds one reference per page. The inline threshold
+determines which pages and items are stored as blobs.
+
+A Rust handle can observe a successful result as a `MapResultLocation`
+through `result_location()`. This returns the original run ID and completion
+event ID and observes the same failure as `result_manifest()`. It adds no
+history and keeps storage URIs out of workflow commands. A reducer reads
+the root from that event in retained history and resolves each page and
+item outside the workflow through `hydrate_payload`. The eager observation
+still resolves the entire manifest for consumers that need it.
 
 ## 6.5 Child workflow map scheduling
 
@@ -3037,6 +3060,24 @@ manifest is inline: each manifest level offloads independently by size, so an
 inline root can still hold blob-backed pages or item results. Only plain
 payloads short-circuit hydration when inline. Workflow polling must not perform
 hidden object-store or database I/O.
+
+The TypeScript worker requests a compact claim with `demandDriven`. A
+provider accepting this mode echoes the flag and omits eager history and
+inbox entries. A provider omitting the flag retains the legacy claim
+contract. The native Postgres adapter disables provider claim prefetch
+because the worker streams its own range. Rust Postgres clients retain
+prefetch by default. This setting cannot change the lease or replay target.
+The native replay stream preserves command inputs as references
+and hydrates workflow-visible result, failure, marker and consumption
+values by chunk. Hydrated values awaiting observation may remain in ready
+indexes. A cached execution validates each contiguous chunk and defers
+resuming waiters until the whole suffix reaches the target. Any failed
+stream discards the staged execution.
+
+After replay, the worker requests only distinct pending signal names, in
+registration order, in groups of at most 32. A name yields at most one
+FIFO head per task. Reads leave the inbox unchanged. Only the accepted
+commit consumes a signal. Discard unused heads at that boundary.
 
 Providers should expose generic payload garbage collection for provider-owned
 blob stores. GC treats workflow history, activity tasks, activity map manifests

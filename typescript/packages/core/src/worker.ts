@@ -688,6 +688,7 @@ export class Worker {
     const claimed = await this.#backend.claimWorkflowTask(this.#workerId, {
       namespace: this.#namespace,
       taskQueue: this.#workflowTaskQueue,
+      demandDriven: true,
       registeredWorkflowTypes: this.#registeredWorkflowTypes(),
       leaseDurationMs: this.#leaseDurationMs
     });
@@ -703,6 +704,7 @@ export class Worker {
     const claimed = await this.#backend.claimWorkflowTasks?.(this.#workerId, {
       namespace: this.#namespace,
       taskQueue: this.#workflowTaskQueue,
+      demandDriven: true,
       registeredWorkflowTypes: this.#registeredWorkflowTypes(),
       leaseDurationMs: this.#leaseDurationMs,
       limit: Math.max(1, Math.trunc(limit))
@@ -973,8 +975,16 @@ export class Worker {
       Number(cached.tailEventId) <= Number(claimed.replayTargetEventId)
     ) {
       this.#touchWorkflowExecutionCacheEntry(cacheKey, cached);
-      const hotClaim = await this.#claimWithHotWakeHistory(cached, claimed);
-      if (hotClaim.prefetchedHistory.every(isHotWorkflowWakeEvent)) {
+      let readyOnly: boolean;
+      try {
+        readyOnly = await this.#stageHotWake(cached, claimed);
+      } catch (error) {
+        this.#workflowExecutionCache.delete(cacheKey);
+        cached.execution.dispose("failed to stage hot wake");
+        throw error;
+      }
+      if (readyOnly) {
+        const hotClaim = claimWithoutHistory(claimed);
         this.#metrics.workflowExecutionCacheHits += 1;
         let commit: WorkflowTaskCommit;
         try {
@@ -1042,45 +1052,37 @@ export class Worker {
     };
   }
 
-  async #claimWithHotWakeHistory(
+  async #stageHotWake(
     cached: WorkflowExecutionCacheEntry,
     claimed: ClaimedWorkflowTask
-  ): Promise<ClaimedWorkflowTask> {
-    const target = Number(claimed.replayTargetEventId);
-    let afterEventId = cached.ingestedEventId;
-    const wakeHistory = contiguousHistoryRange(
-      claimed.prefetchedHistory,
-      afterEventId,
-      claimed.replayTargetEventId
-    );
-    afterEventId = wakeHistory.at(-1)?.eventId ?? afterEventId;
-
-    while (Number(afterEventId) < target) {
+  ): Promise<boolean> {
+    // Validate each range before indexing it. A non-ready command forces
+    // cold replay. A failed stream discards the partially staged execution.
+    let after = cached.ingestedEventId;
+    const target = claimed.replayTargetEventId;
+    const prefix = contiguousHistoryRange(claimed.prefetchedHistory, after, target);
+    if (!prefix.every(isHotWorkflowWakeEvent)) return false;
+    cached.execution.stageHotWake(prefix);
+    after = prefix.at(-1)?.eventId ?? after;
+    while (Number(after) < Number(target)) {
       const chunk = await this.#backend.streamHistory({
-        runId: claimed.runId,
-        afterEventId,
-        upToEventId: claimed.replayTargetEventId,
-        maxEvents: this.#historyFetchMaxEvents,
-        maxBytes: this.#historyFetchMaxBytes
+        runId: claimed.runId, afterEventId: after, upToEventId: target,
+        maxEvents: this.#historyFetchMaxEvents, maxBytes: this.#historyFetchMaxBytes,
+        forReplay: true
       });
       this.#recordHistoryChunk(chunk);
       if (chunk.events.length === 0) {
-        throw new Error(
-          `streamHistory returned no events for hot ${claimed.runId} after ${afterEventId} before replay target ${claimed.replayTargetEventId}`
-        );
+        throw new Error(`streamHistory returned no events for hot ${claimed.runId} after ${after} before replay target ${target}`);
       }
-      wakeHistory.push(...chunk.events);
-      const nextAfterEventId = chunk.lastEventId;
-      if (Number(nextAfterEventId) <= Number(afterEventId)) {
-        throw new Error(
-          `streamHistory did not advance for hot ${claimed.runId}: still at ${nextAfterEventId}`
-        );
+      if (Number(chunk.lastEventId) <= Number(after) || Number(chunk.lastEventId) > Number(target)) {
+        throw new Error(`streamHistory did not advance for hot ${claimed.runId}: still at ${chunk.lastEventId}`);
       }
-      afterEventId = nextAfterEventId;
+      assertContiguousHistoryRange(chunk.events, after, chunk.lastEventId);
+      if (!chunk.events.every(isHotWorkflowWakeEvent)) return false;
+      cached.execution.stageHotWake(chunk.events);
+      after = chunk.lastEventId;
     }
-
-    assertContiguousHistoryRange(wakeHistory, cached.ingestedEventId, claimed.replayTargetEventId);
-    return { ...claimed, prefetchedHistory: wakeHistory };
+    return true;
   }
 
   #buildColdExecution(
@@ -1114,6 +1116,13 @@ export class Worker {
       // from the epoch rather than from now.
       nowMs,
       liveSignals,
+      loadSignals: (names) => {
+        const requests = names.map(signalName => ({ runId: replayRunId, signalName }));
+        if (names.length > 1 && this.#backend.readSignalInboxes !== undefined) {
+          return this.#backend.readSignalInboxes(requests);
+        }
+        return Promise.all(requests.map(request => this.#backend.readSignalInbox(request)));
+      },
       // The pull side of chunked replay. The runtime calls this when its replay
       // window runs low, so the whole history is never in memory at once, and
       // the claim above carries only the head.
@@ -1209,6 +1218,7 @@ export class Worker {
       return cached;
     }
     const chunk = await this.#backend.streamHistory({
+      forReplay: true,
       runId: runIdValue,
       afterEventId,
       upToEventId: replayTargetEventId,

@@ -81,8 +81,8 @@
       "workflowExecutionCacheHits": 3599,
       "workflowExecutionCacheMisses": 4401,
       "workflowExecutionCacheEvictions": 0,
-      "historyStreamChunks": 0,
-      "historyStreamEvents": 0,
+      "historyStreamChunks": 8332,
+      "historyStreamEvents": 18580,
       "timersFired": 1000,
       "activitiesTimedOut": 0,
       "childWorkflowStartsDispatched": 0
@@ -248,10 +248,12 @@
     ],
     "require_exact_worker_stats": [
       "workflowHistoryCacheEvictions",
-      "workflowExecutionCacheEvictions",
-      "historyStreamChunks",
-      "historyStreamEvents"
+      "workflowExecutionCacheEvictions"
     ],
+    "max_worker_stats": {
+      "historyStreamChunks": 12000,
+      "historyStreamEvents": 32000
+    },
     "required_operation_names": [
       "claimActivityTask",
       "claimWorkflowTask",

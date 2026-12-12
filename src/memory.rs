@@ -1,8 +1,9 @@
 use crate::map_engine::{
     ACTIVITY_MAP_LABEL, CHILD_WORKFLOW_MAP_LABEL, ItemAttemptFailureKind, ItemRetryDecision,
-    MapEffect, MapEvent, MapKind, MapReject, MapState, activity_outcome_counts,
-    map_command_cancelled_reason, outcome_counts, validate_map_slot_bound,
+    MapEffect, MapEvent, MapKind, MapReject, MapState, map_command_cancelled_reason,
+    validate_map_slot_bound,
 };
+use crate::map_pages::{self, Output, Refill};
 use crate::payload::ManifestKind;
 use crate::provider_util::hydrate;
 use crate::provider_util::{
@@ -28,9 +29,7 @@ use crate::{
     TimeoutDueActivitiesRequest, TimestampMs, WaitId, WaitKind, WaitRecord,
     WorkflowChangeMarkerKind, WorkflowChangeVersionRecord, WorkflowChangeVersionStatus,
     WorkflowChangeVersionsOutcome, WorkflowChangeVersionsRequest, WorkflowId, WorkflowTaskClaim,
-    WorkflowTaskCommit, WorkflowTaskReason, activity_map_input_at, digest_bytes,
-    encode_activity_map_result_manifest_with_codec,
-    encode_child_workflow_map_result_manifest_with_codec, event_payload_len, is_terminal,
+    WorkflowTaskCommit, WorkflowTaskReason, digest_bytes, event_payload_len, is_terminal,
 };
 use futures::future::{BoxFuture, ready};
 use std::borrow::Borrow;
@@ -321,6 +320,9 @@ struct MemoryState {
     child_outbox: Table<String, ChildOutboxRecord>,
     waits: Table<WaitId, WaitRecord>,
     signals: Table<(Namespace, WorkflowId, SignalId), SignalRecord>,
+    // Pending indexes mirror the SQL inbox order. Dedup records remain in
+    // signals after delivery but never lengthen the search for a live head.
+    pending_signals: im::OrdMap<(Namespace, WorkflowId, String, u64), SignalId>,
     query_projections: Table<(Namespace, WorkflowId), QueryProjectionRecord>,
     workflow_change_versions: Table<(RunId, String), WorkflowChangeVersionRecord>,
     payload_blobs: Table<String, StoredPayloadBlob>,
@@ -359,6 +361,21 @@ struct RunRecord {
 }
 
 impl MemoryState {
+    fn first_pending_signal(
+        &self,
+        ns: &Namespace,
+        workflow: &WorkflowId,
+        name: &str,
+    ) -> Option<&SignalId> {
+        if self.pending_signals.is_empty() {
+            return None;
+        }
+        let ((owner, id, key, _), signal) =
+            self.pending_signals
+                .get_next(&(ns.clone(), workflow.clone(), name.to_owned(), 0))?;
+        (owner == ns && id == workflow && key == name).then_some(signal)
+    }
+
     fn inbox_owner(&self, id: &RunId) -> Option<(&Namespace, &WorkflowId)> {
         let run = self.runs.get(id)?;
         // Closed runs retain their inbox except where continuation transferred
@@ -455,7 +472,7 @@ struct ActivityRecord {
 #[derive(Clone)]
 struct ActivityMapRecord {
     task: Arc<ActivityMapTask>,
-    input_manifest: Arc<ActivityMapInputManifest>,
+    input_manifest: Arc<map_pages::Index>,
     results: Table<u64, crate::PayloadRef>,
     next_ordinal: u64,
     in_flight: usize,
@@ -465,7 +482,7 @@ struct ActivityMapRecord {
 #[derive(Clone)]
 struct ChildWorkflowMapRecord {
     task: Arc<ChildWorkflowMapTask>,
-    input_manifest: Arc<ActivityMapInputManifest>,
+    input_manifest: Arc<map_pages::Index>,
     outcomes: Table<u64, ChildWorkflowMapItemOutcome>,
     next_ordinal: u64,
     in_flight: usize,
@@ -811,14 +828,12 @@ impl DurableBackend for MemoryBackend {
                     Ok(map_task) => map_task,
                     Err(err) => return Box::pin(ready(Err(err))),
                 };
-            let manifest_payload = match hydrate_activity_map_input_manifest_from_storage(
-                &state,
-                map_task.input_manifest.clone(),
-            ) {
-                Ok(payload) => payload,
-                Err(err) => return Box::pin(ready(Err(err))),
-            };
-            let manifest: ActivityMapInputManifest = match crate::decode_payload(&manifest_payload)
+            let manifest_payload =
+                match hydrate_payload_from_storage(&state, map_task.input_manifest.clone()) {
+                    Ok(payload) => payload,
+                    Err(err) => return Box::pin(ready(Err(err))),
+                };
+            let manifest = match crate::decode_payload(&manifest_payload).and_then(map_pages::index)
             {
                 Ok(manifest) => manifest,
                 Err(err) => return Box::pin(ready(Err(err))),
@@ -833,14 +848,12 @@ impl DurableBackend for MemoryBackend {
                 Ok(map_task) => map_task,
                 Err(err) => return Box::pin(ready(Err(err))),
             };
-            let manifest_payload = match hydrate_activity_map_input_manifest_from_storage(
-                &state,
-                map_task.input_manifest.clone(),
-            ) {
-                Ok(payload) => payload,
-                Err(err) => return Box::pin(ready(Err(err))),
-            };
-            let manifest: ActivityMapInputManifest = match crate::decode_payload(&manifest_payload)
+            let manifest_payload =
+                match hydrate_payload_from_storage(&state, map_task.input_manifest.clone()) {
+                    Ok(payload) => payload,
+                    Err(err) => return Box::pin(ready(Err(err))),
+                };
+            let manifest = match crate::decode_payload(&manifest_payload).and_then(map_pages::index)
             {
                 Ok(manifest) => manifest,
                 Err(err) => return Box::pin(ready(Err(err))),
@@ -1049,6 +1062,13 @@ impl DurableBackend for MemoryBackend {
                 let key = (run.namespace.clone(), run.workflow_id.clone(), signal_id);
                 if let Some(signal) = state.signals.get_mut(&key) {
                     signal.consumed = true;
+                    let entry = (
+                        key.0,
+                        key.1,
+                        signal.signal_name.0.clone(),
+                        signal.received_sequence,
+                    );
+                    state.pending_signals.remove(&entry);
                 }
             }
         }
@@ -1089,12 +1109,9 @@ impl DurableBackend for MemoryBackend {
                 && state
                     .inbox_owner(&wait.run_id)
                     .is_some_and(|(ns, workflow)| {
-                        state.signals.iter().any(|((n, w, _), signal)| {
-                            n == ns
-                                && w == workflow
-                                && signal.signal_name.0 == wait.key
-                                && !signal.consumed
-                        })
+                        state
+                            .first_pending_signal(ns, workflow, &wait.key)
+                            .is_some()
                     })
         });
         let terminal_after_commit = state.runs.get(&claim.run_id).is_none_or(|run| run.terminal);
@@ -1208,6 +1225,15 @@ impl DurableBackend for MemoryBackend {
             };
         state.next_signal_sequence += 1;
         let received_sequence = state.next_signal_sequence;
+        state.pending_signals.insert(
+            (
+                req.namespace,
+                req.workflow_id,
+                req.signal_name.0.clone(),
+                received_sequence,
+            ),
+            req.signal_id,
+        );
         state.signals.insert(
             key,
             SignalRecord {
@@ -1242,16 +1268,12 @@ impl DurableBackend for MemoryBackend {
             return Box::pin(ready(Ok(None)));
         };
         let signal = state
-            .signals
-            .iter()
-            .filter(|((n, w, _), signal)| {
-                n == ns
-                    && w == workflow
-                    && signal.signal_name == req.signal_name
-                    && !signal.consumed
-            })
-            .min_by_key(|(_, signal)| signal.received_sequence)
-            .map(|((_, _, signal_id), signal)| {
+            .first_pending_signal(ns, workflow, &req.signal_name.0)
+            .map(|signal_id| {
+                let signal = state
+                    .signals
+                    .get(&(ns.clone(), workflow.clone(), signal_id.clone()))
+                    .ok_or_else(|| Error::Backend("pending signal row is missing".into()))?;
                 let payload = hydrate_payload_from_storage(&state, signal.payload.clone())?;
                 Ok(SignalInboxRecord {
                     signal_id: signal_id.clone(),
@@ -1838,6 +1860,26 @@ impl DurableBackend for MemoryBackend {
     }
 }
 
+// The in-memory index is derived from the same normalized root that GC
+// walks. A refill borrows the index only until it has the active item refs.
+fn map_inputs(
+    state: &MemoryState,
+    index: &map_pages::Index,
+    first: u64,
+    count: u64,
+) -> Result<impl Iterator<Item = (u64, PayloadRef)> + use<>> {
+    let range = map_pages::requested(first, count)?;
+    let start = index.pages.partition_point(|p| p.end <= range.start);
+    let mut refill = Refill::new(range.clone());
+    for page in index.pages[start..]
+        .iter()
+        .take_while(|p| p.first < range.end)
+    {
+        refill.push(page, hydrate_payload_from_storage(state, page.payload()?)?)?;
+    }
+    refill.finish()
+}
+
 /// Storage primitive behind [`MapEffect::MaterializeItems`] for an activity
 /// map: read the manifest entries for `[first_ordinal, first_ordinal + count)`
 /// and insert one item activity task per ordinal. *How many* ordinals to admit
@@ -1854,8 +1896,7 @@ fn insert_activity_map_item_batch(
         let Some(map) = state.activity_maps.get(map_command_id) else {
             return Ok(());
         };
-        for item_ordinal in first_ordinal..first_ordinal.saturating_add(count) {
-            let input = activity_map_input_at(&map.input_manifest, item_ordinal)?;
+        for (item_ordinal, input) in map_inputs(state, &map.input_manifest, first_ordinal, count)? {
             let activity_id = ActivityId::map_item(map_command_id, item_ordinal);
             tasks.push((
                 activity_id.clone(),
@@ -2678,16 +2719,11 @@ fn insert_child_workflow_map_item_batch(
     first_ordinal: u64,
     count: u64,
 ) -> Result<()> {
-    for item_ordinal in first_ordinal..first_ordinal.saturating_add(count) {
-        let Some((task, input)) = ({
-            let Some(map) = state.child_workflow_maps.get(map_command_id) else {
-                return Ok(());
-            };
-            let input = activity_map_input_at(&map.input_manifest, item_ordinal)?;
-            Some((map.task.clone(), input))
-        }) else {
-            return Ok(());
-        };
+    let Some(map) = state.child_workflow_maps.get(map_command_id) else {
+        return Ok(());
+    };
+    let task = map.task.clone();
+    for (item_ordinal, input) in map_inputs(state, &map.input_manifest, first_ordinal, count)? {
         let message = ChildStartOutboxMessage {
             command_id: map_command_id.clone(),
             workflow_type: task.workflow_type.clone(),
@@ -2775,60 +2811,56 @@ fn complete_map(
     item_count: u64,
 ) -> Result<EventId> {
     let item_count = usize::try_from(item_count).unwrap_or(usize::MAX);
-    let (result_manifest, counts) = match kind {
+    let mut output = Output::new(kind, config.codec);
+    let mut first = 0u64;
+    let (name, index) = match kind {
         MapKind::Activity => {
-            let Some(map) = state.activity_maps.get(map_command_id) else {
-                return Err(Error::Backend(format!(
-                    "activity map `{}`:{} not found",
-                    map_command_id.run_id, map_command_id.seq.0
-                )));
-            };
-            let results = (0..item_count)
-                .map(|ordinal| {
-                    map.results
-                        .get(&(ordinal as u64))
-                        .cloned()
-                        .ok_or_else(|| Error::Backend(format!("missing result for item {ordinal}")))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let manifest = encode_activity_map_result_manifest_with_codec(
-                map.task.result_manifest_name.clone(),
-                results,
-                &map.input_manifest.page_lengths,
-                config.codec,
-            )?;
-            let manifest =
-                normalize_activity_map_result_manifest_for_storage(state, config, manifest)?;
-            (manifest, activity_outcome_counts(item_count))
+            let map = state
+                .activity_maps
+                .get(map_command_id)
+                .cloned()
+                .ok_or_else(|| Error::Backend("missing activity map".into()))?;
+            for &len in &map.input_manifest.page_lengths {
+                let end = first + len as u64;
+                let results = (first..end)
+                    .map(|ordinal| {
+                        map.results.get(&ordinal).cloned().ok_or_else(|| {
+                            Error::Backend(format!("missing result for item {ordinal}"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let page = output.activities(results)?;
+                output.push(normalize_payload_for_storage(state, config, page)?);
+                first = end;
+            }
+            (map.task.result_manifest_name.clone(), map.input_manifest)
         }
         MapKind::ChildWorkflow => {
-            let Some(map) = state.child_workflow_maps.get(map_command_id) else {
-                return Err(Error::Backend(format!(
-                    "child workflow map `{}`:{} not found",
-                    map_command_id.run_id, map_command_id.seq.0
-                )));
-            };
-            let outcomes = (0..item_count)
-                .map(|ordinal| {
-                    map.outcomes.get(&(ordinal as u64)).cloned().ok_or_else(|| {
-                        Error::Backend(format!(
-                            "missing child workflow map outcome for item {ordinal}"
-                        ))
+            let map = state
+                .child_workflow_maps
+                .get(map_command_id)
+                .cloned()
+                .ok_or_else(|| Error::Backend("missing child workflow map".into()))?;
+            for &len in &map.input_manifest.page_lengths {
+                let end = first + len as u64;
+                let outcomes = (first..end)
+                    .map(|ordinal| {
+                        map.outcomes.get(&ordinal).cloned().ok_or_else(|| {
+                            Error::Backend(format!(
+                                "missing child workflow map outcome for item {ordinal}"
+                            ))
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let counts = outcome_counts(&outcomes);
-            let manifest = encode_child_workflow_map_result_manifest_with_codec(
-                map.task.result_manifest_name.clone(),
-                outcomes,
-                &map.input_manifest.page_lengths,
-                config.codec,
-            )?;
-            let manifest =
-                normalize_child_workflow_map_result_manifest_for_storage(state, config, manifest)?;
-            (manifest, counts)
+                    .collect::<Result<Vec<_>>>()?;
+                let page = output.children(outcomes)?;
+                output.push(normalize_payload_for_storage(state, config, page)?);
+                first = end;
+            }
+            (map.task.result_manifest_name.clone(), map.input_manifest)
         }
     };
+    let (manifest, counts) = output.finish(name, item_count, index.page_lengths.clone())?;
+    let result_manifest = normalize_payload_for_storage(state, config, manifest)?;
 
     let (data, reason) = match kind {
         MapKind::Activity => (
@@ -3238,9 +3270,6 @@ fn collect_reachable_payload_blobs(
         )? {
             mark(&payload)?;
         }
-        for payload in crate::payload::input_manifest_page_refs(&map.input_manifest, &mut load)? {
-            mark(&payload)?;
-        }
         for result in map.results.values() {
             mark(result)?;
         }
@@ -3251,9 +3280,6 @@ fn collect_reachable_payload_blobs(
             &map.task.input_manifest,
             &mut load,
         )? {
-            mark(&payload)?;
-        }
-        for payload in crate::payload::input_manifest_page_refs(&map.input_manifest, &mut load)? {
             mark(&payload)?;
         }
         for outcome in map.outcomes.values() {
@@ -3726,6 +3752,8 @@ fn hydrate_payload_from_storage(state: &MemoryState, payload: PayloadRef) -> Res
                 unreachable!();
             };
             let blob = verify_payload_blob(state, &payload, false)?;
+            #[cfg(test)]
+            map_pages::record_load(blob.bytes.len());
             Ok(PayloadRef::Inline {
                 codec: *codec,
                 schema_fingerprint: schema_fingerprint.clone(),

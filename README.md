@@ -572,7 +572,7 @@ pub async fn word_count(input: WordCountInput) -> durust::Result<WordCountOutput
         .spawn()
         .await?;
 
-    let partials = mapped.result_manifest().await?;
+    let partials = mapped.result_location().await?;
 
     let output = durust::call_activity!(reduce_manifest(partials))
         .task_queue("reducers")
@@ -592,6 +592,16 @@ per-item leases, retries, and results stay in provider-owned map state.
 Input and result manifest refs point to small root manifests whose pages are
 separate payload refs, so providers do not need one large row for every map item
 or result.
+
+Use `result_location()` on either kind of map when an activity will reduce the
+results. The workflow passes a run ID and event ID. The activity opens the
+same provider, calls `location.read_manifest(&backend).await?`, and hydrates
+pages and items one at a time. See the [map reducer](examples/map_reduce.rs).
+Keep the source run's history for the lifetime of that reference. Use
+`result_manifest()` to read the full result tree into the workflow.
+
+SQLite and Postgres create `map_input_pages` on open. Existing active maps
+populate the index from the durable input manifest on the next refill.
 
 `do_work` is the activity Durust runs once per manifest item:
 
@@ -936,7 +946,9 @@ durust = { version = "0.1", default-features = false }    # memory only
 
 - `sqlite` (default) gates `SqliteBackend` and the `cargo-durable` CLI binary.
 - `postgres` gates `PostgresBackend` and its `tokio-postgres`/`deadpool-postgres`
-  dependencies.
+  dependencies. The default includes a bounded history hint on workflow
+  claims. Consumers that stream their own history can set
+  `PostgresBackendConfig::claim_history_prefetch(false)`.
 - `s3` gates `S3BlobStore`; the `PayloadBackend` decorator and the SQLite
   local-directory blob store are always available.
 - `testing` gates `durust::testing`, the deterministic simulation harness
@@ -949,6 +961,9 @@ unpublished `durust-benchtools` workspace crate
 consumers never compile them.
 
 ## Benchmarks
+
+See the [runtime and provider comparison](impl-plan/evidence/0020-performance.md)
+for map refill costs, native claim sizes and replay measurements against 0.2.3.
 
 These numbers are local medians from three runs on a shared Darwin 25.5.0
 machine. They are useful for close comparisons on the same machine, not as

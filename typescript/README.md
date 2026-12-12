@@ -382,7 +382,7 @@ activity maps, child workflow maps, and signal inboxes, and the shared
 conformance cases cover every root.
 
 Offload is a provider option. Payloads over the inline threshold go to the
-blob store and come back inline on every read:
+blob store and come back inline on inspection reads:
 
 ```ts
 import { NativeBackend } from "@durust/native";
@@ -415,6 +415,20 @@ item payload through the optional schema adapter while keeping manifest
 container payloads in the default nested-payload-safe codec. Result helpers such
 as `decodeActivityMapResults(...)` and `decodeChildWorkflowMapSuccesses(...)`
 also accept an optional output schema for schema-transformed result refs.
+
+### Worker reads
+
+The worker asks for `demandDriven: true`. The native adapter echoes the
+flag and returns a compact claim. Postgres skips history prefetch in the
+claim transaction. The worker streams the needed history range,
+keeps scheduled arguments as refs and fetches only the inbox names the
+workflow requests after replay. The optional `readSignalInboxes` operation
+returns one FIFO head or `null` per request in input order. The worker
+requests up to 32 names at a time and falls back to `readSignalInbox`.
+
+Custom adapters can keep returning eager claims by omitting the response
+flag. Inspection calls without `forReplay` still return hydrated history.
+Map result helpers in TypeScript materialize the complete result tree.
 
 ## Providers
 
@@ -508,6 +522,12 @@ Benchmark threshold coverage:
 ```bash
 npm run test:benchmark-thresholds
 ```
+
+A single worker has exact history read counts. The four-worker mixed profiles
+cap history reads at 12 chunks and 32 events per started parent across all
+workers. Each parent and child pair takes eight activations. A worker may
+receive a stale cached frame, read its suffix and restart from a cold prefix
+when another worker has already produced commands.
 
 The threshold suite includes smoke baselines for memory `mixed`,
 `activity-heartbeat`, `child-map`, and `write-ceiling`, plus local

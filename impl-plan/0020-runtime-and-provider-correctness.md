@@ -165,7 +165,7 @@ IDs, cancellations, follow-up waits, final output and worker fault counts.
 | Complete | Test | 2E. Restore the default replay test target first | Default `replay_core` passed all 139 tests on the ungated imports. CI now runs the target alongside the default library. |
 | Complete | Work | 2F. Resolve selects before observation | `__DurustSelect` probes indexed facts and observes the chosen payload. `coordinate` shares both TypeScript paths. The worker stops on Ready. |
 | Complete | Decision | 2G. Join failure order and compatibility | §20.1 and both README upgrade sections specify earliest failure and draining ambiguous old histories. `join_error` checks a later failure after a durable marker. |
-| In Progress | Test | 2H. Replay and scheduler matrix | `tests/coordination.rs` passes both chunk sizes for fixed and dynamic branches. Ten TypeScript cases cover cold and hot readers. The seeded worker suite passed. Additional per-branch fault injection and performance comparisons remain. |
+| Complete | Test | 2H. Replay and scheduler matrix | `tests/coordination.rs` covers eight seeded schedules, duplicate results, both chunk sizes, fixed and dynamic branches and cold restart. TypeScript checks both cache modes and losing offers. See the [select timing](evidence/0020-performance.md). |
 | Complete | Gate | 2I. Stable decision and continuation | `select_blob`, `join_error` and `losing_signal` passed on the corrected Rust execution, alongside 217 existing TypeScript tests and 10 matching coordination cases. |
 
 ## Phase 3. Give signals a stable owner across runs
@@ -214,7 +214,7 @@ replay renamed or removed receives alongside unrelated timers and activities.
 | Complete | Probe | 3B. Skipped receive | `removed_receive` replaced a two-receive handler with an immediate return under the same identity. Memory committed `WorkflowCompleted` after an unmatched `SignalConsumed`. |
 | Complete | Decision | 3C. Delivery and deduplication scope | `MemoryState::inbox_owner`, SQLite `init_inbox` and Postgres schema 7 bind rows to namespace and workflow. The upgrade refuses unresolved legacy owners. Both SDK guides include rollout steps. |
 | Complete | Work | 3D. Match every recorded receive | `RuntimeContext::check_received_signals` and `WorkflowRuntimeContext.toCommit` reject unmatched receives. Rust `removed_receive` and its TypeScript equivalent pass. |
-| In Progress | Test | 3E. Continuation races | Shared `consumed_signal_dedup_survives_continue_as_new` covers a send under claim, ordered pending delivery, retry and isolation. SQLite rollback and double reopen, and Postgres v6 upgrades passed. Backlog measurements follow in phase 8. |
+| Complete | Test | 3E. Continuation races | `consumed_signal_dedup_survives_continue_as_new` covers send under claim, ordered pending delivery, retry and isolation. SQLite rollback, double reopen and Postgres v6 upgrades passed. [Inbox costs](evidence/0020-performance.md) cover 0–256 unrelated names. |
 | Complete | Gate | 3F. No silently lost delivery | The shared provider and worker suites pass after migration. The removed-receive tests retain the original two events without a terminal commit. |
 
 ## Phase 4. Confine every commit to its claim
@@ -258,7 +258,7 @@ single-item, mixed batch, native and decorated calls.
 | Complete | Probe | 4A. Cross-run cancellation | `foreign_cancellation` submits B's command under A's valid claim. Single and batch commits succeed, B's actual holder gets `AlreadyCompleted` and B has no completion. Reproduced on memory, SQLite and separately Postgres. |
 | Complete | Work | 4B. Common validation and commit construction | `WorkflowTaskCommit::validate_owner` runs after lease fencing in all providers including Postgres batches. Rust builds the final commit once in the runtime. |
 | Complete | Work | 4C. Existing wait ownership | Guarded single and bulk wait upserts reject a foreign owner before replacement. Conformance exercises conflicting and local IDs. |
-| In Progress | Test | 4D. Conformance and cost | Extended shared ownership conformance and native cancellation regression pass. Measure append latency on the final stack. |
+| Complete | Test | 4D. Conformance and cost | Shared ownership tests and the native cancellation regression pass, including wrapped providers. [Append costs](evidence/0020-performance.md) cover memory and SQLite. |
 | Complete | Gate | 4E. Isolation | All 90 provider tests passed with Postgres enabled. The mixed batch preserves the healthy sibling and the real activity holder can complete once. |
 
 ## Phase 5. Apply parent close policy at every level
@@ -300,7 +300,7 @@ restart during closure. Verify one terminal per run and no duplicate parent wake
 | --- | --- | --- | --- |
 | Complete | Probe | 5A. Grandchild survives | `parent_close` cancels a three-level default-policy tree. The child rejects a signal as terminal and the grandchild accepts one. Observed on memory, SQLite and separately Postgres. |
 | Complete | Work | 5B. One closure policy | All three providers close descendants on terminal transitions and continuation. Traversal uses parent links in memory and SQLite and a bounded batch plus transactional overflow in Postgres. |
-| In Progress | Test | 5C. Recovery, races and cost | `recursive_parent_close` covers nested maps, Abandon, stale activity holders and continuation. `sqlite_descendant_fencing_survives_reopen` checks recovery. Measure child fanout on the final stack. |
+| Complete | Test | 5C. Recovery, races and cost | `recursive_parent_close` covers nested maps, Abandon, stale activity holders and continuation. `sqlite_descendant_fencing_survives_reopen` checks recovery. [Fanout timing](evidence/0020-performance.md) validates the actual parent result. |
 | Complete | Gate | 5D. Durable closure | Provider tests pass across memory, reopened SQLite and Postgres including 129 children, preserved abandoned edges and stale descendants. |
 
 ## Phase 6. Prove durable identity with actual worker handoffs
@@ -344,7 +344,7 @@ Include old releases, changed choices and separator-containing names.
 | Complete | Probe | 6A. Incompatible winner identity | `handoff` records a Rust two-signal select, closes SQLite and resumes in Node. Rust writes `select:2`. TypeScript hashes branch keys and rejects the run with `select branches changed`. |
 | Complete | Probe | 6B. Ambiguous child options | `ambiguous_child_identity` gives identical [fingerprints](../src/history.rs#L565) for ID and queue pairs `(x:task_queue=y, z)` and `(x, y:task_queue=z)`. |
 | Complete | Work | 6C. Encoding and rollout | The corpus compares full retry and option fields, select shapes, literal wait IDs and map digests. Both SQL migrations convert exact legacy waits. SPEC §12.1 records the old-reader restrictions. |
-| In Progress | Test | 6D. Handoff and drift | Both SQLite and Postgres handoff tests passed all 16 combinations including paged map, retry options, clock wake, two codecs and fixed/dynamic selects. Drift and compatibility tests added. Measure command overhead in the final layer. |
+| Complete | Test | 6D. Handoff and drift | SQLite and Postgres passed all 16 handoffs including a two-page map, retry options, timer wake, JSON and MessagePack, fixed and dynamic selects. Drift and legacy tests passed. [Activity scheduling and replay measurements](evidence/0020-performance.md) cover the combined stack. |
 | Complete | Gate | 6E. Enforce §1.2 | Cold replay from either writer produces alpha/xxx/x,xx,xxx/beta with one scheduled activity. SQLite has zero residual waits after reopen. Old key hashes stay on TypeScript, old named MessagePack on Rust. |
 
 ## Phase 7. Bound map reads by page
@@ -372,11 +372,19 @@ workflow only forwards it to a reducer.
 
 **API budget**
 
-First test forwarding the existing compact `PayloadRef`
-through the reducer activity. The eager decoder requires inline pages.
-If the current interface forces full expansion, specify an explicit bounded
-page read at the activity boundary with generic provider hydration. Require
-replay, provider, example and memory benchmarks before adding public API.
+The ordinary `result_manifest()` future hydrates the root, every page and
+every result before returning. Passing that value to an activity copies the
+entire tree through the workflow. Returning underlying storage URIs instead
+would leak a provider's storage choices into future command fingerprints.
+
+Both map handles therefore offer `result_location()` as an alternative
+observation of the same terminal event. A serializable `MapResultLocation`
+carries only its run and event ID. A reducer reads that one event with
+`stream_history_for_replay` and resolves the root, pages and individual
+items using the existing `hydrate_payload` contract. The root retains O(pages)
+metadata, with one active page and one item in the reducer. Preserve the
+eager API, journal encoding and history reachability. Exercise hot and cold
+replay, reopen, the map-reduce example and paged refill benchmarks.
 
 **Completion gate**
 
@@ -397,10 +405,10 @@ completion, retry, restart, GC and both map kinds. Benchmark slot limits
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
 | Complete | Probe | 7A. Quadratic refill cost | `map_loads` uses eight items per page, one slot and a one-byte threshold. At 16, 32, 64 and 128 items, SQLite made 300, 1,178, 4,662 and 18,542 blob loads. Counted calls from `hydrate_payload_from_storage` to `load_payload_blob` between `REFILL` and `LAST` in an instrumented copy. History stayed at four events. |
-| Incomplete | Work | 7B. Bounded refill | Missing range-based reads, stable cursor recovery and load counters on both SQL providers. |
-| Incomplete | Work | 7C. Bounded output | Missing incremental sealing, compact reducer example and a decision on page reads with legacy decoder compatibility. |
-| Incomplete | Test | 7D. Scale and recovery | Missing deterministic allocation and I/O budgets, map conformance, seeded faults and Criterion slopes. |
-| Incomplete | Gate | 7E. Linear work with bounded memory | Missing evidence across both map types, including the last completion and cold replay. |
+| Complete | Work | 7B. Bounded refill | `src/map_pages.rs` validates the page index and moves only the active range. `map_blob_io_is_linear` passed for memory, SQLite and Postgres. The SQLite reopen test deletes the derived rows before refill. |
+| Complete | Work | 7C. Bounded output | `Output` encodes one page per ordinal range in the terminal transaction. `result_location()` and `examples/map_reduce.rs` pass a stable run/event pair and use the existing lazy hydration API. The eager result format is unchanged. |
+| Complete | Test | 7D. Scale and recovery | Shared conformance, seeded out-of-order duplicate completions, both map types across reopen and the differential allocation test passed. [Read counts and Criterion slopes](evidence/0020-performance.md) cover one and 64 slots. |
+| Complete | Gate | 7E. Linear work with bounded memory | At 128 items with one slot, 127 replacement pages and one item per claim. SQL publication reads one root. Forwarding 17 offloaded results allocated less than one extra item of growth on cold and hot replay. The root retains O(pages) references. Publication remains one linear transaction. |
 
 ## Phase 8. Read only what a TypeScript task needs
 
@@ -426,6 +434,14 @@ hydration operations through the native boundary. Keep public inspection
 reads hydrated. Retire redundant provider scans after migrating TypeScript
 adapters. A fixed inbox limit would silently hide a requested name.
 
+Discarding a Postgres claim's history at the binding still incurs a SQL
+query and deserialization while holding the claim transaction. In the
+1,000-workflow mixed profile this implementation reached 1,300 actions/s
+against 1,398 on main. Allow `PostgresBackendConfig::claim_history_prefetch(false)`
+for consumers that stream their own history window. Preserve the Rust default,
+lease, target and the provider contract. Test single and batch claims against
+the same stream and rerun conformance and the mixed profile.
+
 **Completion gate**
 
 Unrequested signals cause zero payload reads. Claim
@@ -445,7 +461,7 @@ and throughput on the native binding.
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
 | Complete | Probe | 8A. Claim amplification | Node probe on native memory with 16 KiB offloaded signals and a 32-byte threshold. Re-encoded MessagePack claims for 1, 64 and 256 unrelated names measured 17,055, 1,062,839 and 4,250,351 bytes. |
-| Incomplete | Work | 8B. Requested names only | Missing bounded inbox reads, adapter migration and removal of eager `live_signals` scans. |
-| Incomplete | Work | 8C. Incremental replay | Missing compact claim history, raw native streaming and chunk-wise hot advancement without exposing partial decisions. |
-| Incomplete | Test | 8D. Native cost and liveness | Missing backlog slopes, retained-memory tests, native conformance and seeded read-failure and lease-expiry cases. |
-| Incomplete | Gate | 8E. Bounded reads | Missing zero unrelated fetches, stable claim-size evidence, unchanged outcomes and measured cached-wake cost. |
+| Complete | Work | 8B. Requested names only | Worker claims opt into requested-name reads. The 65-name test reaches the last slot in batches of 32, 32 and 1. Existing eager inspection and unmodified adapters retain their contract. The native worker path skips the all-name scan. |
+| Complete | Work | 8C. Incremental replay | The native stream leaves scheduled arguments as refs. `postgres_claim_prefetch_changes_only_the_hint` checks both claim modes. `coordination.test.ts` removes an argument blob and interrupts a staged suffix at the second chunk. Cold replay and safe retry passed. Ready indexes retain unobserved values. |
+| Complete | Test | 8D. Native cost and liveness | Unreadable unrelated and requested reads, batch draining, stale lease, FIFO, cache retention, 17 long simulation cases and 170 Postgres-enabled native and database guard cases passed. [Wire sizes and cached wake latency](evidence/0020-performance.md) cover 0–256 names. |
+| Complete | Gate | 8E. Bounded reads | The measured native claim stayed at 195 bytes. Only the requested name was read across 45 cache hits. At 256 unrelated names the median fell from 3,740 to 117 µs. The bound applies to claims and stream buffers. Outstanding results and eager map observation have separate costs. |

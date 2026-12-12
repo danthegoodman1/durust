@@ -72,6 +72,7 @@ interface NativeHandle {
   fireDueTimers(req: Uint8Array): Promise<Uint8Array>;
   timeoutDueActivities(req: Uint8Array): Promise<Uint8Array>;
   signalWorkflow(req: Uint8Array): Promise<Uint8Array>;
+  readSignalInboxes(req: Uint8Array): Promise<Uint8Array>;
   readSignalInbox(req: Uint8Array): Promise<Uint8Array>;
   queryWorkflow(req: Uint8Array): Promise<Uint8Array>;
   gcPayloadBlobs(req: Uint8Array): Promise<Uint8Array>;
@@ -422,6 +423,10 @@ export class NativeBackend implements DurableBackend {
 
   async signalWorkflow(req: SignalWorkflowRequest): Promise<SignalWorkflowOutcome> {
     return unpack(await this.#invoke((handle) => handle.signalWorkflow(pack(req))));
+  }
+
+  async readSignalInboxes(requests: readonly ReadSignalInboxRequest[]): Promise<readonly (SignalInboxRecord | null)[]> {
+    return unpack(await this.#invoke((handle) => handle.readSignalInboxes(pack(requests))));
   }
 
   async readSignalInbox(req: ReadSignalInboxRequest): Promise<SignalInboxRecord | null> {
