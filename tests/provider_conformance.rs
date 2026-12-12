@@ -1130,6 +1130,13 @@ fn payload_backend_over_sqlite_passes_s3_conformance_when_configured() {
         payload_offload_child_workflow_round_trip(backend.clone(), "payload-backend-s3").await;
         payload_offload_child_workflow_map_round_trip(backend.clone(), "payload-backend-s3").await;
         payload_offload_activity_map_round_trip(backend.clone(), "payload-backend-s3").await;
+        let other = PayloadBackend::with_payload_storage(
+            SqliteBackend::open(dir.path().join("other.db")).unwrap(),
+            blob_store.clone(),
+            config.clone(),
+        );
+        refuse_unverified_store(&other).await;
+        drop(other);
         let (gc_workflow_id, gc_projection) =
             payload_gc_removes_unreachable_projection_blob(backend, "payload-backend-s3").await;
         let external_blobs = durust::provider::PayloadBlobStore::list_payload_blobs(&blob_store)
@@ -1512,6 +1519,7 @@ where
     let outcome = backend
         .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: false,
             min_age: Duration::ZERO,
         })
@@ -1687,6 +1695,7 @@ fn custom_scheme_blob_store_works_over_sqlite_provider() {
         let outcome = reopened
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -1755,6 +1764,7 @@ fn payload_backend_gc_grace_period_protects_in_flight_uploads() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -1772,6 +1782,7 @@ fn payload_backend_gc_grace_period_protects_in_flight_uploads() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -1802,6 +1813,7 @@ fn payload_backend_gc_grace_period_protects_in_flight_uploads() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -1924,6 +1936,7 @@ fn memory_gc_grace_period_follows_virtual_clock() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -1936,6 +1949,7 @@ fn memory_gc_grace_period_follows_virtual_clock() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -1952,6 +1966,7 @@ fn memory_gc_grace_period_follows_virtual_clock() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -1965,6 +1980,7 @@ fn memory_gc_grace_period_follows_virtual_clock() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -1977,6 +1993,7 @@ fn memory_gc_grace_period_follows_virtual_clock() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -2051,6 +2068,7 @@ fn sqlite_local_blob_gc_grace_period_and_dedup_mtime_refresh() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -2070,6 +2088,7 @@ fn sqlite_local_blob_gc_grace_period_and_dedup_mtime_refresh() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -2090,6 +2109,7 @@ fn sqlite_local_blob_gc_grace_period_and_dedup_mtime_refresh() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -2100,6 +2120,7 @@ fn sqlite_local_blob_gc_grace_period_and_dedup_mtime_refresh() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -2147,6 +2168,7 @@ fn sqlite_local_blob_gc_grace_period_and_dedup_mtime_refresh() {
         let outcome = reopened
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -2177,6 +2199,7 @@ fn sqlite_local_blob_gc_grace_period_and_dedup_mtime_refresh() {
 struct PoisonedDeleteBlobStore {
     inner: durust::provider::MemoryBlobStore,
     poisoned_digest: String,
+    fail_listing: bool,
 }
 
 impl durust::provider::PayloadBlobStore for PoisonedDeleteBlobStore {
@@ -2199,6 +2222,9 @@ impl durust::provider::PayloadBlobStore for PoisonedDeleteBlobStore {
     fn list_payload_blobs(
         &self,
     ) -> BoxFuture<'static, durust::Result<BTreeMap<String, durust::TimestampMs>>> {
+        if self.fail_listing {
+            return Box::pin(ready(Err(Error::Backend("listing interrupted".into()))));
+        }
         self.inner.list_payload_blobs()
     }
 
@@ -2230,6 +2256,7 @@ fn payload_backend_gc_records_delete_failures_and_continues() {
         let blob_store = PoisonedDeleteBlobStore {
             inner: durust::provider::MemoryBlobStore::new(),
             poisoned_digest: poisoned_digest.clone(),
+            fail_listing: false,
         };
         let backend = PayloadBackend::with_payload_storage(
             MemoryBackend::new(),
@@ -2245,10 +2272,29 @@ fn payload_backend_gc_records_delete_failures_and_continues() {
             .await
             .unwrap();
 
-        // Dry run reports both as would-delete without attempting deletes.
+        let incomplete = PayloadBackend::new(
+            MemoryBackend::new(),
+            PoisonedDeleteBlobStore {
+                fail_listing: true,
+                ..blob_store.clone()
+            },
+        );
+        let err = incomplete
+            .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
+                writers_quiescent: true,
+                exclusive_store: true,
+                dry_run: false,
+                min_age: Duration::ZERO,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("listing interrupted"));
+
+        // The failed inventory must have left both objects intact.
         let dry_run = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: true,
                 min_age: Duration::ZERO,
             })
@@ -2260,6 +2306,7 @@ fn payload_backend_gc_records_delete_failures_and_continues() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -2304,10 +2351,26 @@ fn sqlite_provider_offloads_large_payloads_to_local_blob_store_and_gc_collects_o
         assert!(object_count >= 4);
         assert_eq!(backend.payload_blob_count().unwrap(), object_count);
 
-        fs::write(object_dir.path().join("payloads").join("orphan"), b"orphan").unwrap();
+        let files = object_dir.path().join("payloads");
+        let orphan = files.join(durust::digest_bytes(b"orphan"));
+        fs::write(&orphan, b"orphan").unwrap();
+        for name in [
+            "unrelated.txt",
+            "sha256:orphan",
+            &format!("sha256:{}", "A".repeat(64)),
+        ] {
+            fs::write(files.join(name), b"keep").unwrap();
+        }
+        let other =
+            SqliteBackend::open_with_payload_storage(dir.path().join("other.db"), config.clone())
+                .unwrap();
+        refuse_unverified_store(&other).await;
+        drop(other);
+        assert!(orphan.exists());
         let dry_run = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: true,
                 min_age: Duration::ZERO,
             })
@@ -2317,13 +2380,21 @@ fn sqlite_provider_offloads_large_payloads_to_local_blob_store_and_gc_collects_o
         let collected = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
             .await
             .unwrap();
         assert_eq!(collected.deleted_blobs, dry_run.deleted_blobs);
-        assert!(!object_dir.path().join("payloads").join("orphan").exists());
+        assert!(!orphan.exists());
+        for name in [
+            "unrelated.txt",
+            "sha256:orphan",
+            &format!("sha256:{}", "A".repeat(64)),
+        ] {
+            assert_eq!(fs::read(files.join(name)).unwrap(), b"keep");
+        }
         drop(backend);
 
         let reopened = SqliteBackend::open_with_payload_storage(&path, config).unwrap();
@@ -3143,6 +3214,7 @@ where
     let dry_run = backend
         .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: true,
             min_age: Duration::ZERO,
         })
@@ -3166,6 +3238,7 @@ where
     let collected = backend
         .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: false,
             min_age: Duration::ZERO,
         })
@@ -3176,6 +3249,7 @@ where
     let after = backend
         .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: true,
             min_age: Duration::ZERO,
         })
@@ -3503,6 +3577,7 @@ where
     backend
         .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: false,
             min_age: Duration::ZERO,
         })
@@ -3739,6 +3814,7 @@ where
     backend
         .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: false,
             min_age: Duration::ZERO,
         })
@@ -12557,11 +12633,12 @@ fn sqlite_gc_measures_blob_age_on_the_wall_clock() {
         )
         .unwrap();
         fs::create_dir_all(&blobs).unwrap();
-        let orphan = blobs.join("sha256:orphan");
+        let orphan = blobs.join(durust::digest_bytes(b"orphan"));
         fs::write(&orphan, b"orphan").unwrap();
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::from_secs(60 * 60),
             })
@@ -13969,4 +14046,60 @@ async fn destructive_gc_requires_quiescence<B: DurableBackend>(backend: B) {
         })
         .await
         .unwrap();
+}
+
+async fn refuse_unverified_store<B: DurableBackend>(backend: &B) {
+    let request = durust::provider::PayloadGarbageCollectionRequest {
+        writers_quiescent: true,
+        min_age: Duration::ZERO,
+        ..Default::default()
+    };
+    let report = backend
+        .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
+            dry_run: true,
+            ..request.clone()
+        })
+        .await
+        .unwrap();
+    assert!(
+        report.deleted_blobs > 0,
+        "other database has no roots for these objects"
+    );
+    let error = backend.gc_payload_blobs(request).await.unwrap_err();
+    assert!(error.to_string().contains("exclusive store"));
+}
+
+#[test]
+fn shared_directory_gc_preserves_other_database_after_reopen() {
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let store = durust::provider::LocalDirectoryBlobStore::new(dir.path(), "blobs");
+        let db = |name: &str| {
+            PayloadBackend::with_payload_storage(
+                SqliteBackend::open(dir.path().join(name)).unwrap(),
+                store.clone(),
+                durust::PayloadStorageConfig::new().inline_threshold_bytes(1),
+            )
+        };
+        let run_id = payload_offload_public_api_round_trip(
+            db("owner.db"),
+            "wf/gc-owner",
+            "gc-owner-workflows",
+            "gc-owner-activities",
+        )
+        .await;
+        let before = store.list_sync().unwrap();
+        fs::write(store.directory().join("unrelated.txt"), b"keep").unwrap();
+        refuse_unverified_store(&db("other.db")).await;
+        assert_eq!(store.list_sync().unwrap(), before);
+        assert!(store.directory().join("unrelated.txt").exists());
+        let history = stream_history(&db("owner.db"), run_id).await;
+        let HistoryEventData::WorkflowStarted { input, .. } = &history[0].data else {
+            panic!()
+        };
+        assert_eq!(
+            durust::decode_payload::<String>(input).unwrap(),
+            large_payload("workflow-input")
+        );
+    });
 }

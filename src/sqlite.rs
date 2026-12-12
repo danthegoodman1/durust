@@ -1885,7 +1885,11 @@ impl DurableBackend for SqliteBackend {
         req: crate::PayloadGarbageCollectionRequest,
     ) -> BoxFuture<'static, Result<crate::PayloadGarbageCollectionOutcome>> {
         let result = (|| {
-            req.validate()?;
+            if self.payload_config.blob_store.is_some() {
+                req.validate_external()?;
+            } else {
+                req.validate()?;
+            }
             let mut conn = self.connection()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)

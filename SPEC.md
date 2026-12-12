@@ -2990,6 +2990,16 @@ retained and deleted blob counts without mutating storage. Counts are for blobs
 owned by the GC target: concrete providers count provider-owned blobs, while
 wrapper GC counts wrapper-owned object-store blobs.
 
+External blob collection requires a dedicated directory, prefix or store.
+Before deleting, verify that this database alone owns **every** digest in it,
+including objects from older deployments and any backups that still need them.
+Set `exclusive_store: true` (TypeScript `exclusiveStore: true`) only after
+verifying this operationally. Durust cannot discover other databases. Shared
+and unverified stores support dry runs only. Migrate a legacy deployment by
+copying its objects into a private prefix and verifying all references there
+before enabling collection. Never infer ownership from age or writer inactivity.
+Local and S3 sweeps consider only canonical lowercase SHA-256 digest names.
+
 Destructive payload GC is an offline operation. The caller must stop and drain
 all writers that can publish references into the target provider or shared blob
 store, keep them stopped through the sweep, and set

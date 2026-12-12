@@ -723,11 +723,24 @@ pub struct PayloadGarbageCollectionRequest {
     /// is stopped and drained, and remains so until this sweep returns.
     /// Required for deletion; dry runs may run concurrently with writers.
     pub writers_quiescent: bool,
+    /// The caller has verified that this database alone owns all external
+    /// store objects. Required to sweep an external prefix, even offline.
+    pub exclusive_store: bool,
     /// Minimum age of an orphan eligible for offline collection.
     pub min_age: Duration,
 }
 
 impl PayloadGarbageCollectionRequest {
+    pub(crate) fn validate_external(&self) -> Result<()> {
+        self.validate()?;
+        if !self.dry_run && !self.exclusive_store {
+            return Err(crate::Error::Backend(
+                "destructive payload GC requires an exclusive store. Verify this database owns the entire prefix before setting exclusive_store".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if !self.dry_run && !self.writers_quiescent {
             return Err(crate::Error::Backend(
@@ -743,6 +756,7 @@ impl Default for PayloadGarbageCollectionRequest {
         Self {
             dry_run: false,
             writers_quiescent: false,
+            exclusive_store: false,
             min_age: DEFAULT_PAYLOAD_GC_MIN_AGE,
         }
     }

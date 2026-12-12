@@ -1887,6 +1887,8 @@ where
     // the acquisitions interleave.
     fn try_acquire_recovery(&self) -> Option<RecoverySlotGuard> {
         let limit = self.recovery_flow_control.max_concurrent_recoveries;
+        // Keep compatibility with stable Rust releases before try_update.
+        #[allow(deprecated)]
         self.active_recoveries
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
                 (active < limit).then_some(active + 1)

@@ -28,6 +28,11 @@ affected plan file.
 16. [`0017-architecture-hot-path-remediation.md`](0017-architecture-hot-path-remediation.md)
 17. [`0018-simplification-and-core-consolidation.md`](0018-simplification-and-core-consolidation.md)
 18. [`0019-durability-and-recovery-boundaries.md`](0019-durability-and-recovery-boundaries.md)
+19. [`0020-runtime-and-provider-correctness.md`](0020-runtime-and-provider-correctness.md)
+
+Item 0020 reviews main at `6955a5f` (0.2.3). It prioritizes safe blob
+collection, deterministic coordination and run ownership, then addresses
+cross-runtime replay and measured map and claim costs.
 
 Item 0019 records the 2026-09-16 review and its reproduced failure cases. Its
 blob-publication and commit-atomicity gates precede the remaining broad payload

@@ -398,8 +398,11 @@ const backend = NativeBackend.sqlite("durust.db", {
 `blobStore` is `{ kind: "LocalDirectory", root, prefix? }`, `{ kind: "S3",
 bucket, endpoint, region, prefix?, accessKeyId, secretAccessKey }`, or
 `{ kind: "Memory" }`. `backend.gcPayloadBlobs({ dryRun: true })` reports unreachable
-blobs online. Destructive collection requires stopping and draining every writer
-sharing the provider and blob store, then passing `{ writersQuiescent: true }`.
+blobs online. Only set `exclusiveStore` after verifying that this database alone owns every
+object in the dedicated prefix. Use dry runs for shared or unverified stores.
+
+Destructive collection requires stopping and draining every writer
+sharing the provider and blob store, then passing `{ writersQuiescent: true, exclusiveStore: true }`.
 Keep writers stopped until collection finishes. `minAgeMs` is optional retention
 (one hour by default), not protection against concurrent publication.
 

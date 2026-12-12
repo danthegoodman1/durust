@@ -162,7 +162,8 @@ describe("NativeBackend payload offload", () => {
     });
     await assertOffloadIsTransparent(backend, root);
     await expect(backend.gcPayloadBlobs({ minAgeMs: 0 })).rejects.toThrow("quiescent");
-    const swept = await backend.gcPayloadBlobs({ minAgeMs: 0, writersQuiescent: true });
+    await expect(backend.gcPayloadBlobs({ minAgeMs: 0, writersQuiescent: true })).rejects.toThrow("exclusive");
+    const swept = await backend.gcPayloadBlobs({ minAgeMs: 0, writersQuiescent: true, exclusiveStore: true });
     expect(swept).toEqual({ scannedBlobs: 1, retainedBlobs: 1, deletedBlobs: 0, failedBlobs: 0 });
     expect(readdirSync(root)).toHaveLength(1);
   });
@@ -190,7 +191,8 @@ describe("NativeBackend payload offload", () => {
     expect(dryRun.retainedBlobs).toBe(1);
     expect(readdirSync(root)).toHaveLength(2);
     await expect(backend.gcPayloadBlobs({ minAgeMs: 0 })).rejects.toThrow("quiescent");
-    const swept = await backend.gcPayloadBlobs({ minAgeMs: 0, writersQuiescent: true });
+    await expect(backend.gcPayloadBlobs({ minAgeMs: 0, writersQuiescent: true })).rejects.toThrow("exclusive");
+    const swept = await backend.gcPayloadBlobs({ minAgeMs: 0, writersQuiescent: true, exclusiveStore: true });
     expect(swept.deletedBlobs).toBe(1);
     expect(readdirSync(root)).toHaveLength(1);
   });

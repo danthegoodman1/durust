@@ -502,7 +502,7 @@ where
         let inner = self.inner.clone();
         let blob_store = self.blob_store.clone();
         Box::pin(async move {
-            req.validate()?;
+            req.validate_external()?;
             let roots = inner.payload_roots().await?;
             let external_blobs = blob_store.list_payload_blobs().await?;
             let mut reachable = BTreeSet::new();
@@ -1434,7 +1434,7 @@ impl LocalDirectoryBlobStore {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.contains(".tmp-") {
+            if !is_blob_digest(&name) {
                 continue;
             }
             blobs.insert(name, modified_at(&metadata));
@@ -1930,6 +1930,12 @@ fn s3_key(prefix: &str, digest: &str) -> String {
     }
 }
 
+fn is_blob_digest(name: &str) -> bool {
+    name.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 #[cfg(feature = "s3")]
 fn digest_from_s3_key(prefix: &str, key: &str) -> Option<String> {
     let digest = if prefix.is_empty() {
@@ -1937,7 +1943,7 @@ fn digest_from_s3_key(prefix: &str, key: &str) -> Option<String> {
     } else {
         key.strip_prefix(prefix)?.strip_prefix('/')?
     };
-    digest.starts_with("sha256:").then(|| digest.to_owned())
+    is_blob_digest(digest).then(|| digest.to_owned())
 }
 
 #[cfg(feature = "s3")]
@@ -2039,6 +2045,24 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "s3")]
+    #[test]
+    fn s3_inventory_accepts_only_exact_keys_in_the_selected_prefix() {
+        let digest = digest_bytes(b"owned");
+        assert_eq!(
+            digest_from_s3_key("p", &format!("p/{digest}")),
+            Some(digest.clone())
+        );
+        for key in [
+            "p/sha256:other",
+            &format!("p/sub/{digest}"),
+            &format!("p/{digest}.tmp"),
+            &format!("q/{digest}"),
+        ] {
+            assert_eq!(digest_from_s3_key("p", key), None);
+        }
+    }
+
     #[test]
     fn local_dedup_rejects_corrupt_existing_bytes_even_with_matching_size() {
         let dir = tempfile::tempdir().unwrap();
@@ -2074,6 +2098,7 @@ mod tests {
         // collectable garbage.
         let outcome = block_on(backend.gc_payload_blobs(PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: true,
             ..Default::default()
         }))
@@ -2085,6 +2110,7 @@ mod tests {
         block_on(store.put_payload_blob(digest.clone(), bytes)).unwrap();
         let outcome = block_on(backend.gc_payload_blobs(PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: false,
             ..Default::default()
         }))
@@ -2110,6 +2136,7 @@ mod tests {
         );
         let outcome = block_on(backend.gc_payload_blobs(PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: false,
             min_age: Duration::ZERO,
         }))

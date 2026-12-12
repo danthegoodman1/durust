@@ -1733,6 +1733,8 @@ pub struct PayloadGcRequest {
     #[serde(default)]
     pub writers_quiescent: bool,
     #[serde(default)]
+    pub exclusive_store: bool,
+    #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
     pub min_age_ms: Option<u64>,
@@ -1743,6 +1745,7 @@ impl From<PayloadGcRequest> for durust::provider::PayloadGarbageCollectionReques
         let mut request = Self {
             dry_run: req.dry_run,
             writers_quiescent: req.writers_quiescent,
+            exclusive_store: req.exclusive_store,
             ..Self::default()
         };
         if let Some(ms) = req.min_age_ms {

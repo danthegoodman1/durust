@@ -163,8 +163,8 @@ jobs:
       # suite into a panic, so this step fails if the service container, the
       # URL, or the database goes away. Without it the same command reports
       # `ok` for 55 tests that never touched a database.
-      - name: Test default-feature library
-        run: cargo test --locked --lib
+      - name: Test default-feature library and replay
+        run: cargo test --locked --lib --test replay_core
 
       - name: Run tests
         env:

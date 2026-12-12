@@ -11,6 +11,13 @@ only one language.
 explicitly and name what is missing; nothing here silently describes a working
 tree.
 
+## External payload collection (0020)
+
+`shared_directory_gc_preserves_other_database_after_reopen` and the native
+test `a dry-run sweep reports an unreachable blob without deleting it` require
+an independent ownership assertion before deleting from a dedicated store.
+Dry-run counts on a shared prefix only describe one provider's roots.
+
 ## How to read this
 
 - **Both** means a named test exists in each language and asserts that

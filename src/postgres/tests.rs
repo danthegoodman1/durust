@@ -2422,6 +2422,7 @@ fn postgres_payload_roots_and_gc_when_configured() {
         let dry_run = backend
             .gc_payload_blobs(PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: true,
                 ..Default::default()
             })
@@ -2432,6 +2433,7 @@ fn postgres_payload_roots_and_gc_when_configured() {
         let collected = backend
             .gc_payload_blobs(PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -2463,6 +2465,7 @@ fn postgres_payload_roots_and_gc_when_configured() {
         let collected = backend
             .gc_payload_blobs(PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -2472,6 +2475,7 @@ fn postgres_payload_roots_and_gc_when_configured() {
         let after = backend
             .gc_payload_blobs(PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: true,
                 min_age: Duration::ZERO,
             })
@@ -2689,6 +2693,7 @@ fn postgres_dedup_reput_restarts_gc_grace_period_when_configured() {
         let collected = backend
             .gc_payload_blobs(PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -2726,6 +2731,7 @@ fn postgres_dedup_reput_restarts_gc_grace_period_when_configured() {
         let collected = backend
             .gc_payload_blobs(PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
