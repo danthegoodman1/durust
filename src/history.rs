@@ -391,6 +391,10 @@ impl HistoryEventData {
     /// (for example child-terminal notification dedup) do not decode history
     /// payloads; the column stays derivable from the event data.
     pub fn command_seq(&self) -> Option<CommandSeq> {
+        self.command_id().map(|id| id.seq)
+    }
+
+    pub(crate) fn command_id(&self) -> Option<&CommandId> {
         let command_id = match self {
             Self::WorkflowStarted { .. }
             | Self::WorkflowCompleted { .. }
@@ -421,7 +425,7 @@ impl HistoryEventData {
             Self::DeprecatedPatchMarker(event) => &event.command_id,
             Self::SideEffectMarker(event) => &event.command_id,
         };
-        Some(command_id.seq)
+        Some(command_id)
     }
 }
 

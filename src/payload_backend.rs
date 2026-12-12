@@ -190,6 +190,12 @@ where
         Box::pin(async move {
             let mut commits = Vec::with_capacity(batch.commits.len());
             for input in batch.commits {
+                if input.commit.validate_owner(&input.claim.run_id).is_err() {
+                    // Let the owner check run after lease fencing, without uploading
+                    // any of this item's payloads before its rejection.
+                    commits.push(input);
+                    continue;
+                }
                 let commit =
                     normalize_workflow_task_commit(&blob_store, &config, input.commit).await?;
                 commits.push(crate::WorkflowTaskCommitInput { commit, ..input });
@@ -301,6 +307,9 @@ where
         let blob_store = self.blob_store.clone();
         let config = self.payload_config.clone();
         Box::pin(async move {
+            if batch.validate_owner(&claim.run_id).is_err() {
+                return inner.commit_workflow_task(claim, batch).await;
+            }
             let batch = normalize_workflow_task_commit(&blob_store, &config, batch).await?;
             inner.commit_workflow_task(claim, batch).await
         })

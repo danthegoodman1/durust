@@ -1841,7 +1841,13 @@ pub struct WorkflowTaskCommit {
 `upsert_waits`, `delete_waits`, and `consume_signals` are fenced to the claimed
 run: a provider skips a wait record naming another run, and leaves a signal or
 wait that belongs to another run untouched, so no commit can act on state the
-claim does not own. The commit itself is still accepted.
+claim does not own. The commit itself is still accepted. A wait update must
+match both the command owner and the stored owner of the wait ID.
+
+History commands, schedules, child starts and cancellations must belong to
+the claim. An activity ID must derive from the submitted command. Only the
+map engine can create item links. Reject malformed work atomically per
+batch item, retaining valid siblings and the rejected item's existing lease.
 
 ```rust
 pub struct ActivityMapTask {
@@ -2434,6 +2440,13 @@ pub enum ParentClosePolicy {
 ```
 
 `Cancel` is the default. When the parent reaches a terminal state, running children with `Cancel` receive a cancellation request. Children with `Abandon` keep running and can be observed through their own workflow id/run id or an explicit query/projection written by the parent before exit.
+
+Each closing run applies its outgoing close policy, including a cancelled
+descendant, a failed map item and a run that continues as new. Continuation
+preserves its incoming parent link. Cancellation descends through Cancel
+edges and stops at Abandon. Fencing, wait removal and terminal events for
+the affected subtree commit atomically. Descendant cancellation during a
+parent close does not notify that already closing parent.
 
 The child start itself must be durable before `spawn().await` returns. A parent that exits after `spawn().await` and before `result().await` must apply the configured parent close policy; it must not silently orphan a child unless `Abandon` was requested.
 

@@ -682,6 +682,7 @@ impl DurableBackend for SqliteBackend {
             if terminal && commit_has_workflow_visible_mutations(&batch) {
                 return Err(Error::TerminalWorkflow);
             }
+            batch.validate_owner(&claim.run_id)?;
 
             let config = self.payload_config.clone();
             let append_events =
@@ -807,7 +808,7 @@ impl DurableBackend for SqliteBackend {
             }
             // Fenced to the claimed run, as in the memory provider.
             for wait in batch.upsert_waits {
-                if wait.run_id != claim.run_id {
+                if wait.run_id != claim.run_id || wait.command_id.run_id != claim.run_id {
                     continue;
                 }
                 tx.execute(
@@ -819,7 +820,8 @@ impl DurableBackend for SqliteBackend {
                         command_seq = excluded.command_seq,
                         kind = excluded.kind,
                         wait_key = excluded.wait_key,
-                        ready_at_ms = excluded.ready_at_ms",
+                        ready_at_ms = excluded.ready_at_ms
+                        where active_waits.run_id = excluded.run_id",
                     params![
                         wait.wait_id.0,
                         wait.run_id.0,
@@ -879,11 +881,16 @@ impl DurableBackend for SqliteBackend {
                 if let Some(event @ HistoryEventData::WorkflowContinuedAsNew { .. }) =
                     terminal_event.clone()
                 {
-                    continue_run_as_new(&tx, &claim.run_id, event)?;
-                    // The commit starts the children it requested and the map items it
-                    // admitted before it commits, as the Postgres provider does; the
-                    // returned tail predates their `ChildWorkflowStarted` events.
+                    cancel_children_for_parent(&tx, &claim.run_id)?;
+                    // Dispatch abandoned starts while their original parent is
+                    // still addressable, without waking the closed generation.
+                    tx.execute(
+                        "update workflow_instances set terminal=1 where run_id=?1",
+                        [&claim.run_id.0],
+                    )
+                    .map_err(sqlite_error)?;
                     dispatch_pending_child_starts(&tx, &config, namespace.as_str(), usize::MAX)?;
+                    continue_run_as_new(&tx, &claim.run_id, event)?;
                     tx.commit().map_err(sqlite_error)?;
                     return Ok(next_event_id);
                 }
@@ -3280,6 +3287,13 @@ fn init_schema(conn: &Connection) -> Result<()> {
     ensure_column(conn, "workflow_instances", "parent_run_id", "text")?;
     ensure_column(conn, "workflow_instances", "parent_command_seq", "integer")?;
     ensure_column(conn, "workflow_instances", "parent_close_policy", "text")?;
+    conn.execute(
+        "create index if not exists idx_workflow_instances_parent
+        on workflow_instances(parent_run_id, parent_close_policy, run_id)
+        where terminal = 0 and parent_run_id is not null",
+        [],
+    )
+    .map_err(sqlite_error)?;
     ensure_column(
         conn,
         "workflow_instances",
@@ -3660,62 +3674,63 @@ fn child_terminal_event_exists(tx: &Transaction<'_>, command_id: &CommandId) -> 
         .is_some())
 }
 
-fn cancel_children_for_parent(tx: &Transaction<'_>, parent_run_id: &RunId) -> Result<()> {
+fn cancel_descendant(tx: &Transaction<'_>, id: &RunId, tail: u64, reason: String) -> Result<()> {
+    let event_id = EventId(tail).next();
+    insert_history_event(
+        tx,
+        id,
+        event_id,
+        HistoryEventData::WorkflowCancelled { reason },
+    )?;
+    cleanup_run_operational_state(tx, id, TerminalCleanup::Closed)?;
     tx.execute(
-        "update child_outbox
-         set dispatched = 1
-         where parent_run_id = ?1
-           and child_run_id is null
-           and parent_close_policy = ?2",
-        params![
-            parent_run_id.0,
-            parent_close_policy_to_str(ParentClosePolicy::Cancel)
-        ],
+        "update workflow_instances set current_event_id=?1, workflow_claim_token=null,
+             terminal=1, ready_reason=null, ready_at_ms=0 where run_id=?2",
+        params![event_id.0, id.0],
     )
     .map_err(sqlite_error)?;
+    Ok(())
+}
 
-    let children = {
-        let mut stmt = tx
-            .prepare(
-                "select run_id, current_event_id
-                 from workflow_instances
-                 where parent_run_id = ?1
-                   and parent_close_policy = ?2
-                   and terminal = 0",
-            )
-            .map_err(sqlite_error)?;
-        let rows = stmt
-            .query_map(
-                params![
-                    parent_run_id.0,
-                    parent_close_policy_to_str(ParentClosePolicy::Cancel)
-                ],
-                |row| Ok((RunId::new(row.get::<_, String>(0)?), row.get::<_, u64>(1)?)),
-            )
-            .map_err(sqlite_error)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(sqlite_error)?
-    };
-    for (child_run_id, tail) in children {
-        let terminal_event = HistoryEventData::WorkflowCancelled {
-            reason: format!("parent workflow `{parent_run_id}` closed"),
-        };
-        let event_id = EventId(tail).next();
-        insert_history_event(tx, &child_run_id, event_id, terminal_event)?;
-        cleanup_run_operational_state(tx, &child_run_id, TerminalCleanup::Closed)?;
-        tx.execute(
-            "update workflow_instances
-             set current_event_id = ?1,
-                 workflow_claim_token = null,
-                 terminal = 1,
-                 ready_reason = null,
-                 ready_at_ms = 0
-             where run_id = ?2",
-            params![event_id.0, child_run_id.0],
+// Walk the existing parent links in the same write transaction. The partial
+// index excludes each child as soon as we close it.
+fn cancel_children_for_parent(tx: &Transaction<'_>, root: &RunId) -> Result<()> {
+    let mut parent = root.clone();
+    let policy = parent_close_policy_to_str(ParentClosePolicy::Cancel);
+    let mut children = tx
+        .prepare_cached(
+            "select run_id, current_event_id from workflow_instances
+         where parent_run_id=?1 and parent_close_policy=?2 and terminal=0
+         order by run_id limit 1",
         )
         .map_err(sqlite_error)?;
+    loop {
+        tx.execute(
+            "delete from child_outbox where parent_run_id=?1 and parent_close_policy=?2",
+            params![parent.0, policy],
+        )
+        .map_err(sqlite_error)?;
+        let next = children
+            .query_row(params![parent.0, policy], |row| {
+                Ok((RunId::new(row.get::<_, String>(0)?), row.get::<_, u64>(1)?))
+            })
+            .optional()
+            .map_err(sqlite_error)?;
+        if let Some((id, tail)) = next {
+            cancel_descendant(tx, &id, tail, format!("parent workflow `{parent}` closed"))?;
+            parent = id;
+        } else if &parent == root {
+            return Ok(());
+        } else {
+            parent = tx
+                .query_row(
+                    "select parent_run_id from workflow_instances where run_id=?1",
+                    [&parent.0],
+                    |row| Ok(RunId::new(row.get::<_, String>(0)?)),
+                )
+                .map_err(sqlite_error)?;
+        }
     }
-    Ok(())
 }
 
 fn cancel_command_operational_state(
@@ -4851,10 +4866,9 @@ fn cancel_child_workflow_map_children(
     map_command_id: &CommandId,
     reason: &str,
 ) -> Result<()> {
-    let children = {
-        let mut stmt = tx
-            .prepare(
-                "select run_id, current_event_id
+    let mut children = tx
+        .prepare_cached(
+            "select run_id, current_event_id
                  from workflow_instances
                  where parent_run_id = ?1
                    and parent_command_seq = ?2
@@ -4870,36 +4884,19 @@ fn cancel_child_workflow_map_children(
                          'workflow_cancelled',
                          'workflow_continued_as_new'
                        )
-                   )",
-            )
-            .map_err(sqlite_error)?;
-        let rows = stmt
-            .query_map(
-                params![map_command_id.run_id.0, map_command_id.seq.0],
-                |row| Ok((RunId::new(row.get::<_, String>(0)?), row.get::<_, u64>(1)?)),
-            )
-            .map_err(sqlite_error)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(sqlite_error)?
-    };
-    for (child_run_id, tail) in children {
-        let terminal_event = HistoryEventData::WorkflowCancelled {
-            reason: reason.to_owned(),
-        };
-        let event_id = EventId(tail).next();
-        insert_history_event(tx, &child_run_id, event_id, terminal_event)?;
-        cleanup_run_operational_state(tx, &child_run_id, TerminalCleanup::Closed)?;
-        tx.execute(
-            "update workflow_instances
-             set current_event_id = ?1,
-                 workflow_claim_token = null,
-                 terminal = 1,
-                 ready_reason = null,
-                 ready_at_ms = 0
-             where run_id = ?2",
-            params![event_id.0, child_run_id.0],
+                   ) order by run_id limit 1",
         )
         .map_err(sqlite_error)?;
+    while let Some((id, tail)) = children
+        .query_row(
+            params![map_command_id.run_id.0, map_command_id.seq.0],
+            |row| Ok((RunId::new(row.get::<_, String>(0)?), row.get::<_, u64>(1)?)),
+        )
+        .optional()
+        .map_err(sqlite_error)?
+    {
+        cancel_descendant(tx, &id, tail, reason.to_owned())?;
+        cancel_children_for_parent(tx, &id)?;
     }
     Ok(())
 }

@@ -2172,13 +2172,22 @@ impl PostgresBackend {
         let terminal_dependency_run_ids = self
             .workflow_batch_terminal_dependency_run_ids_tx(&tx, &schema, &commits)
             .await?;
+        // Postgres rejects a single upsert touching a key twice. Preserve
+        // scalar input order for colliding waits, including different owners.
+        let mut wait_ids = BTreeSet::new();
+        let repeated_wait = commits
+            .iter()
+            .flat_map(|i| &i.commit.upsert_waits)
+            .any(|wait| !wait_ids.insert(&wait.wait_id));
         let simple_indices = commits
             .iter()
             .enumerate()
             .filter_map(|(index, input)| {
                 (run_counts.get(&input.claim.run_id) == Some(&1)
                     && !terminal_dependency_run_ids.contains(&input.claim.run_id)
-                    && postgres_simple_batch_commit_eligible(&input.commit))
+                    && (!repeated_wait || input.commit.upsert_waits.is_empty())
+                    && postgres_simple_batch_commit_eligible(&input.commit)
+                    && input.commit.validate_owner(&input.claim.run_id).is_ok())
                 .then_some(index)
             })
             .collect::<Vec<_>>();
@@ -2877,6 +2886,7 @@ impl PostgresBackend {
         if terminal && commit_has_workflow_visible_mutations(&batch) {
             return Err(Error::TerminalWorkflow);
         }
+        batch.validate_owner(&claim.run_id)?;
 
         let mut append_events = Vec::with_capacity(batch.append_events.len());
         for event in batch.append_events {
@@ -3111,7 +3121,7 @@ impl PostgresBackend {
 
         // Fenced to the claimed run, as in the memory provider.
         for wait in batch.upsert_waits {
-            if wait.run_id != claim.run_id {
+            if wait.run_id != claim.run_id || wait.command_id.run_id != claim.run_id {
                 continue;
             }
             tx.execute(
@@ -3125,7 +3135,8 @@ impl PostgresBackend {
                         command_seq = excluded.command_seq,
                         kind = excluded.kind,
                         wait_key = excluded.wait_key,
-                        ready_at_ms = excluded.ready_at_ms"
+                        ready_at_ms = excluded.ready_at_ms
+                        where active_waits.run_id = excluded.run_id"
                 ),
                 &[
                     &wait.wait_id.0,
@@ -3200,6 +3211,8 @@ impl PostgresBackend {
             if let Some(event @ HistoryEventData::WorkflowContinuedAsNew { .. }) =
                 terminal_event.clone()
             {
+                cancel_children_for_parents_tx(tx, schema, std::slice::from_ref(&claim.run_id))
+                    .await?;
                 continue_run_as_new_tx(tx, schema, &claim.run_id, event).await?;
                 return Ok(next_event_id);
             }
@@ -6374,9 +6387,64 @@ async fn cancel_children_for_parents_tx(
     schema: &str,
     parent_run_ids: &[RunId],
 ) -> Result<()> {
-    if parent_run_ids.is_empty() {
-        return Ok(());
+    for roots in parent_run_ids.chunks(CLOSE_BATCH) {
+        let mut parents = roots.to_vec();
+        let mut deferred = 0i64;
+        loop {
+            let children = close_child_batch_tx(tx, schema, &parents).await?;
+            if children.len() == CLOSE_BATCH {
+                // Spill only when a batch fills. A narrow tree never creates
+                // the temporary worklist. On rollback both it and the fences
+                // disappear together.
+                if deferred == 0 {
+                    tx.batch_execute(
+                        "create temporary table if not exists durust_close_pending (
+                        depth bigint primary key, parents text[] not null
+                    ) on commit drop",
+                    )
+                    .await
+                    .map_err(postgres_error)?;
+                }
+                deferred += 1;
+                let ids = parents.into_iter().map(|id| id.0).collect::<Vec<_>>();
+                tx.execute(
+                    "insert into pg_temp.durust_close_pending values ($1,$2)",
+                    &[&deferred, &ids],
+                )
+                .await
+                .map_err(postgres_error)?;
+            }
+            if !children.is_empty() {
+                parents = children;
+            } else if deferred > 0 {
+                let row = tx
+                    .query_one(
+                        "delete from pg_temp.durust_close_pending where depth=$1 returning parents",
+                        &[&deferred],
+                    )
+                    .await
+                    .map_err(postgres_error)?;
+                parents = row
+                    .get::<_, Vec<String>>(0)
+                    .into_iter()
+                    .map(RunId::new)
+                    .collect();
+                deferred -= 1;
+            } else {
+                break;
+            }
+        }
     }
+    Ok(())
+}
+
+const CLOSE_BATCH: usize = 128;
+
+async fn close_child_batch_tx(
+    tx: &Transaction<'_>,
+    schema: &str,
+    parent_run_ids: &[RunId],
+) -> Result<Vec<RunId>> {
     let parent_run_id_values = parent_run_ids
         .iter()
         .map(|run_id| run_id.0.clone())
@@ -6389,7 +6457,7 @@ async fn cancel_children_for_parents_tx(
                  where parent_run_id = any($1::text[])
                    and parent_close_policy = $2
                    and terminal = false
-                 order by run_id asc
+                 order by run_id asc limit {CLOSE_BATCH}
                  for update"
             ),
             &[
@@ -6410,7 +6478,7 @@ async fn cancel_children_for_parents_tx(
         })
         .collect::<Vec<_>>();
     if children.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let child_events = children
         .iter()
@@ -6461,7 +6529,7 @@ async fn cancel_children_for_parents_tx(
     )
     .await
     .map_err(postgres_error)?;
-    Ok(())
+    Ok(child_run_ids)
 }
 
 async fn cancel_command_operational_state_tx(
@@ -6930,7 +6998,7 @@ async fn upsert_wait_rows_for_simple_commits_tx(
     for commit in commits {
         for wait in &commit.upsert_waits {
             // Fenced to the claimed run, as in the scalar path.
-            if wait.run_id != commit.claim.run_id {
+            if wait.run_id != commit.claim.run_id || wait.command_id.run_id != commit.claim.run_id {
                 continue;
             }
             wait_ids.push(wait.wait_id.0.clone());
@@ -6960,7 +7028,8 @@ async fn upsert_wait_rows_for_simple_commits_tx(
                 command_seq = excluded.command_seq,
                 kind = excluded.kind,
                 wait_key = excluded.wait_key,
-                ready_at_ms = excluded.ready_at_ms"
+                ready_at_ms = excluded.ready_at_ms
+                        where active_waits.run_id = excluded.run_id"
         ),
         &[
             &wait_ids,
@@ -8245,10 +8314,11 @@ async fn cancel_child_workflow_map_children_tx(
     map_command_id: &CommandId,
     reason: &str,
 ) -> Result<()> {
-    let rows = tx
-        .query(
-            &format!(
-                "select run_id, current_event_id
+    loop {
+        let rows = tx
+            .query(
+                &format!(
+                    "select run_id, current_event_id
                  from {schema}.workflow_instances
                  where parent_run_id = $1
                    and parent_command_seq = $2
@@ -8260,62 +8330,70 @@ async fn cancel_child_workflow_map_children_tx(
                      where h.run_id = workflow_instances.run_id
                        and h.event_type = any($3::text[])
                    )
-                 order by run_id asc
+                 order by run_id asc limit {CLOSE_BATCH}
                  for update"
-            ),
-            &[
-                &map_command_id.run_id.0,
-                &i64::try_from(map_command_id.seq.0).unwrap_or(i64::MAX),
-                &vec![
-                    event_type_to_str(&HistoryEventType::WorkflowCompleted),
-                    event_type_to_str(&HistoryEventType::WorkflowFailed),
-                    event_type_to_str(&HistoryEventType::WorkflowCancelled),
-                    event_type_to_str(&HistoryEventType::WorkflowContinuedAsNew),
+                ),
+                &[
+                    &map_command_id.run_id.0,
+                    &i64::try_from(map_command_id.seq.0).unwrap_or(i64::MAX),
+                    &vec![
+                        event_type_to_str(&HistoryEventType::WorkflowCompleted),
+                        event_type_to_str(&HistoryEventType::WorkflowFailed),
+                        event_type_to_str(&HistoryEventType::WorkflowCancelled),
+                        event_type_to_str(&HistoryEventType::WorkflowContinuedAsNew),
+                    ],
                 ],
-            ],
-        )
-        .await
-        .map_err(postgres_error)?;
-    let children = rows
-        .into_iter()
-        .map(|row| {
-            (
-                RunId::new(row.get::<_, String>(0)),
-                EventId(u64::try_from(row.get::<_, i64>(1)).unwrap_or(u64::MAX)),
             )
-        })
-        .collect::<Vec<_>>();
-    for (child_run_id, tail) in children {
-        let event_id = tail.next();
-        insert_history_event(
-            tx,
-            schema,
-            &child_run_id,
-            event_id,
-            HistoryEventData::WorkflowCancelled {
-                reason: reason.to_owned(),
-            },
-        )
-        .await?;
-        cleanup_run_operational_state_tx(tx, schema, &child_run_id, TerminalCleanup::Closed)
+            .await
+            .map_err(postgres_error)?;
+        let children = rows
+            .into_iter()
+            .map(|row| {
+                (
+                    RunId::new(row.get::<_, String>(0)),
+                    EventId(u64::try_from(row.get::<_, i64>(1)).unwrap_or(u64::MAX)),
+                )
+            })
+            .collect::<Vec<_>>();
+        let full = children.len() == CLOSE_BATCH;
+        let mut cancelled = Vec::with_capacity(children.len());
+        for (child_run_id, tail) in children {
+            let event_id = tail.next();
+            insert_history_event(
+                tx,
+                schema,
+                &child_run_id,
+                event_id,
+                HistoryEventData::WorkflowCancelled {
+                    reason: reason.to_owned(),
+                },
+            )
             .await?;
-        tx.execute(
-            &format!(
-                "update {schema}.workflow_instances
+            cleanup_run_operational_state_tx(tx, schema, &child_run_id, TerminalCleanup::Closed)
+                .await?;
+            tx.execute(
+                &format!(
+                    "update {schema}.workflow_instances
                  set current_event_id = $1,
                      workflow_claim_token = null,
                      terminal = true,
                      ready_reason = null,
                      ready_at_ms = 0
                  where run_id = $2"
-            ),
-            &[
-                &i64::try_from(event_id.0).unwrap_or(i64::MAX),
-                &child_run_id.0,
-            ],
-        )
-        .await
-        .map_err(postgres_error)?;
+                ),
+                &[
+                    &i64::try_from(event_id.0).unwrap_or(i64::MAX),
+                    &child_run_id.0,
+                ],
+            )
+            .await
+            .map_err(postgres_error)?;
+            cancelled.push(child_run_id);
+        }
+        cancel_children_for_parents_tx(tx, schema, &cancelled).await?;
+        if !full {
+            break;
+        }
     }
     Ok(())
 }

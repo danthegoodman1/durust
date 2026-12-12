@@ -740,6 +740,9 @@ impl DurableBackend for MemoryBackend {
             }
         }
 
+        if let Err(error) = batch.validate_owner(&claim.run_id) {
+            return Box::pin(ready(Err(error)));
+        }
         // Reject invalid descriptor creation before doing fallible preparation.
         // The transaction also rolls back failures in subsequent map effects.
         //
@@ -1030,7 +1033,13 @@ impl DurableBackend for MemoryBackend {
         // a signal or wait belonging to another run is left untouched, so no
         // commit can act on state it does not own.
         for wait in upsert_waits {
-            if wait.run_id != claim.run_id {
+            if wait.run_id != claim.run_id
+                || wait.command_id.run_id != claim.run_id
+                || state
+                    .waits
+                    .get(&wait.wait_id)
+                    .is_some_and(|existing| existing.run_id != claim.run_id)
+            {
                 continue;
             }
             state.waits.insert(wait.wait_id.clone(), wait);
@@ -1065,6 +1074,7 @@ impl DurableBackend for MemoryBackend {
             cleanup_run_operational_state(&mut state, &claim.run_id, cleanup);
             if let Some(event) = terminal_event {
                 if matches!(event, HistoryEventData::WorkflowContinuedAsNew { .. }) {
+                    cancel_children_for_parent(&mut state, &claim.run_id);
                     continue_run_as_new(&mut state, &claim.run_id, event);
                 } else if let Err(err) =
                     handle_terminal_run(&mut state, &config, &claim.run_id, &event)
@@ -2536,49 +2546,55 @@ fn child_terminal_event_exists(state: &MemoryState, command_id: &crate::CommandI
         .is_some_and(|run| run.child_terminal_seqs.contains(&command_id.seq.0))
 }
 
-fn cancel_children_for_parent(state: &mut MemoryState, parent_run_id: &RunId) {
-    for (key, record) in state.child_outbox.clone().iter() {
-        if record.message.command_id.run_id == *parent_run_id
-            && record.message.parent_close_policy == ParentClosePolicy::Cancel
-            && record.child_run_id.is_none()
-        {
-            let record = state.child_outbox.get_mut(key).expect("snapshot key");
-            record.dispatched = true;
-        }
-    }
+fn cancel_descendant(state: &mut MemoryState, id: &RunId, reason: String) {
+    let child = state.runs.get_mut(id).expect("selected live child");
+    let event_id = child
+        .history
+        .last()
+        .map(|e| e.event_id.next())
+        .unwrap_or(EventId(1));
+    child.push_history(HistoryEvent {
+        event_id,
+        data: HistoryEventData::WorkflowCancelled { reason },
+    });
+    child.terminal = true;
+    child.ready = None;
+    child.ready_at = None;
+    child.workflow_claim = None;
+    cleanup_run_operational_state(state, id, TerminalCleanup::Closed);
+}
 
-    let children = state
-        .runs
-        .iter()
-        .filter(|&(_run_id, run)| {
-            run.parent.as_ref().is_some_and(|parent| {
-                parent.parent_run_id == *parent_run_id
-                    && parent.parent_close_policy == ParentClosePolicy::Cancel
-                    && !run.terminal
-            })
-        })
-        .map(|(run_id, _run)| run_id.clone())
-        .collect::<Vec<_>>();
-    for child_run_id in children {
-        let terminal_event = HistoryEventData::WorkflowCancelled {
-            reason: format!("parent workflow `{parent_run_id}` closed"),
-        };
-        if let Some(child) = state.runs.get_mut(&child_run_id) {
-            let event_id = child
-                .history
-                .last()
-                .map(|event| event.event_id.next())
-                .unwrap_or(EventId(1));
-            child.push_history(HistoryEvent {
-                event_id,
-                data: terminal_event.clone(),
-            });
-            child.terminal = true;
-            child.ready = None;
-            child.ready_at = None;
-            child.workflow_claim = None;
+// Walk back through already persisted links. The closed flag is the visited
+// set, so depth and fanout consume neither call stack nor a pending-ID queue.
+fn cancel_children_for_parent(state: &mut MemoryState, root: &RunId) {
+    let mut parent = root.clone();
+    loop {
+        state.child_outbox.retain(|_, record| {
+            record.message.command_id.run_id != parent
+                || record.message.parent_close_policy == ParentClosePolicy::Abandon
+        });
+        let next = state.runs.iter().find_map(|(id, run)| {
+            (!run.terminal
+                && run.parent.as_ref().is_some_and(|link| {
+                    link.parent_run_id == parent
+                        && link.parent_close_policy == ParentClosePolicy::Cancel
+                }))
+            .then(|| id.clone())
+        });
+        if let Some(id) = next {
+            cancel_descendant(state, &id, format!("parent workflow `{parent}` closed"));
+            parent = id;
+        } else if &parent == root {
+            break;
+        } else {
+            parent = state
+                .runs
+                .get(&parent)
+                .and_then(|r| r.parent.as_ref())
+                .expect("cancelled child has parent")
+                .parent_run_id
+                .clone();
         }
-        cleanup_run_operational_state(state, &child_run_id, TerminalCleanup::Closed);
     }
 }
 
@@ -2904,37 +2920,21 @@ fn cancel_child_workflow_map_children(
     map_command_id: &crate::CommandId,
     reason: &str,
 ) {
-    let children = state
-        .runs
-        .iter()
-        .filter_map(|(run_id, run)| {
-            run.parent
-                .as_ref()
-                .and_then(|parent| parent.child_map_item.as_ref())
-                .is_some_and(|item| item.map_command_id == *map_command_id)
-                .then_some((run_id.clone(), run.terminal))
-        })
-        .filter_map(|(run_id, terminal)| (!terminal).then_some(run_id))
-        .collect::<Vec<_>>();
-    for child_run_id in children {
-        if let Some(child) = state.runs.get_mut(&child_run_id) {
-            let event_id = child
-                .history
-                .last()
-                .map(|event| event.event_id.next())
-                .unwrap_or(EventId(1));
-            child.push_history(HistoryEvent {
-                event_id,
-                data: HistoryEventData::WorkflowCancelled {
-                    reason: reason.to_owned(),
-                },
-            });
-            child.terminal = true;
-            child.ready = None;
-            child.ready_at = None;
-            child.workflow_claim = None;
-        }
-        cleanup_run_operational_state(state, &child_run_id, TerminalCleanup::Closed);
+    loop {
+        let next = state.runs.iter().find_map(|(id, run)| {
+            (!run.terminal
+                && run
+                    .parent
+                    .as_ref()
+                    .and_then(|link| link.child_map_item.as_ref())
+                    .is_some_and(|item| item.map_command_id == *map_command_id))
+            .then(|| id.clone())
+        });
+        let Some(id) = next else {
+            break;
+        };
+        cancel_descendant(state, &id, reason.to_owned());
+        cancel_children_for_parent(state, &id);
     }
 }
 

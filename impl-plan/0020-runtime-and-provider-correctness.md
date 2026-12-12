@@ -256,10 +256,10 @@ single-item, mixed batch, native and decorated calls.
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
 | Complete | Probe | 4A. Cross-run cancellation | `foreign_cancellation` submits B's command under A's valid claim. Single and batch commits succeed, B's actual holder gets `AlreadyCompleted` and B has no completion. Reproduced on memory, SQLite and separately Postgres. |
-| Incomplete | Work | 4B. Common validation and commit construction | Missing the shared ownership check across scheduling and cancellation paths and one source of commit fields in Rust. |
-| Incomplete | Work | 4C. Existing wait ownership | Missing collision guards in [memory](../src/memory.rs#L1016), [SQLite](../src/sqlite.rs#L814) and Postgres [single](../src/postgres.rs#L3097) and [bulk](../src/postgres.rs#L6927) upserts. |
-| Incomplete | Test | 4D. Conformance and cost | Missing expanded `commit_side_signal_and_wait_mutations_are_fenced_to_the_claimed_run`, mixed outcomes and commit latency measurements. |
-| Incomplete | Gate | 4E. Isolation | Missing proof that the legitimate holder can still complete exactly once and every rejected item rolls back. |
+| Complete | Work | 4B. Common validation and commit construction | `WorkflowTaskCommit::validate_owner` runs after lease fencing in all providers including Postgres batches. Rust builds the final commit once in the runtime. |
+| Complete | Work | 4C. Existing wait ownership | Guarded single and bulk wait upserts reject a foreign owner before replacement. Conformance exercises conflicting and local IDs. |
+| In Progress | Test | 4D. Conformance and cost | Extended shared ownership conformance and native cancellation regression pass. Measure append latency on the final stack. |
+| Complete | Gate | 4E. Isolation | All 90 provider tests passed with Postgres enabled. The mixed batch preserves the healthy sibling and the real activity holder can complete once. |
 
 ## Phase 5. Apply parent close policy at every level
 
@@ -299,9 +299,9 @@ restart during closure. Verify one terminal per run and no duplicate parent wake
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
 | Complete | Probe | 5A. Grandchild survives | `parent_close` cancels a three-level default-policy tree. The child rejects a signal as terminal and the grandchild accepts one. Observed on memory, SQLite and separately Postgres. |
-| Incomplete | Work | 5B. One closure policy | Missing shared transition cases and reuse by direct, map, continuation and cascading paths. |
-| Incomplete | Test | 5C. Recovery, races and cost | Missing provider matrix, crash simulation, SQLite reopen and child-fanout latency and transaction-size bounds. |
-| Incomplete | Gate | 5D. Durable closure | Missing post-restart evidence of fenced descendants, completed cleanup and preserved abandoned subtrees. |
+| Complete | Work | 5B. One closure policy | All three providers close descendants on terminal transitions and continuation. Traversal uses parent links in memory and SQLite and a bounded batch plus transactional overflow in Postgres. |
+| In Progress | Test | 5C. Recovery, races and cost | `recursive_parent_close` covers nested maps, Abandon, stale activity holders and continuation. `sqlite_descendant_fencing_survives_reopen` checks recovery. Measure child fanout on the final stack. |
+| Complete | Gate | 5D. Durable closure | Provider tests pass across memory, reopened SQLite and Postgres including 129 children, preserved abandoned edges and stale descendants. |
 
 ## Phase 6. Prove durable identity with actual worker handoffs
 

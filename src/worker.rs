@@ -2080,9 +2080,8 @@ where
         }
         let next_command_seq = context.next_command_seq();
         let unconsumed_indexes = context.take_unconsumed_ready_event_indexes();
-        let parts = context.into_commit_parts();
-        let default_activity_options = parts.default_activity_options.clone();
-        let mut append_events = parts.append_events;
+        let (mut commit, default_activity_options) = context.into_commit();
+        let append_events = &mut commit.append_events;
         let mut terminal = false;
 
         match poll {
@@ -2118,18 +2117,7 @@ where
         Ok(PreparedWorkflowTask {
             run_id: claimed.run_id,
             claim: claimed.claim,
-            commit: WorkflowTaskCommit {
-                append_events,
-                upsert_waits: parts.upsert_waits,
-                schedule_activities: parts.schedule_activities,
-                schedule_activity_maps: parts.schedule_activity_maps,
-                schedule_child_workflow_maps: parts.schedule_child_workflow_maps,
-                start_child_workflows: parts.start_child_workflows,
-                consume_signals: parts.consume_signals,
-                delete_waits: parts.delete_waits,
-                cancel_commands: parts.cancel_commands,
-                query_projection: parts.query_projection,
-            },
+            commit,
             future,
             runtime_appended_tail,
             next_command_seq,

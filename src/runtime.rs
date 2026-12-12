@@ -224,16 +224,7 @@ pub(crate) struct RuntimeContext {
     payload_hydration_requests: BTreeMap<String, PayloadHydrationRequest>,
     hydrated_payloads: BTreeMap<String, (usize, PayloadRef)>,
     signal_requests: Vec<LiveSignalRequest>,
-    append_events: Vec<NewHistoryEvent>,
-    upsert_waits: Vec<WaitRecord>,
-    schedule_activities: Vec<ActivityTask>,
-    schedule_activity_maps: Vec<ActivityMapTask>,
-    schedule_child_workflow_maps: Vec<ChildWorkflowMapTask>,
-    start_child_workflows: Vec<ChildStartOutboxMessage>,
-    consume_signals: Vec<SignalId>,
-    delete_waits: Vec<WaitId>,
-    cancel_commands: Vec<CommandId>,
-    query_projection: Option<PayloadRef>,
+    commit: crate::WorkflowTaskCommit,
 }
 
 /// Per-command-seq indexes over ready events (completions, failures, timer
@@ -431,20 +422,6 @@ pub(crate) struct SignalInboxRecordForRuntime {
     pub payload: PayloadRef,
 }
 
-pub(crate) struct RuntimeCommitParts {
-    pub append_events: Vec<NewHistoryEvent>,
-    pub upsert_waits: Vec<WaitRecord>,
-    pub schedule_activities: Vec<ActivityTask>,
-    pub schedule_activity_maps: Vec<ActivityMapTask>,
-    pub schedule_child_workflow_maps: Vec<ChildWorkflowMapTask>,
-    pub start_child_workflows: Vec<ChildStartOutboxMessage>,
-    pub consume_signals: Vec<SignalId>,
-    pub delete_waits: Vec<WaitId>,
-    pub cancel_commands: Vec<CommandId>,
-    pub query_projection: Option<PayloadRef>,
-    pub default_activity_options: ActivityOptions,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PayloadHydrationKind {
     Payload,
@@ -553,33 +530,12 @@ impl RuntimeContext {
             payload_hydration_requests: BTreeMap::new(),
             hydrated_payloads: BTreeMap::new(),
             signal_requests: Vec::new(),
-            append_events: Vec::new(),
-            upsert_waits: Vec::new(),
-            schedule_activities: Vec::new(),
-            schedule_activity_maps: Vec::new(),
-            schedule_child_workflow_maps: Vec::new(),
-            start_child_workflows: Vec::new(),
-            consume_signals: Vec::new(),
-            delete_waits: Vec::new(),
-            cancel_commands: Vec::new(),
-            query_projection: None,
+            commit: crate::WorkflowTaskCommit::default(),
         }
     }
 
-    pub(crate) fn into_commit_parts(self) -> RuntimeCommitParts {
-        RuntimeCommitParts {
-            append_events: self.append_events,
-            upsert_waits: self.upsert_waits,
-            schedule_activities: self.schedule_activities,
-            schedule_activity_maps: self.schedule_activity_maps,
-            schedule_child_workflow_maps: self.schedule_child_workflow_maps,
-            start_child_workflows: self.start_child_workflows,
-            consume_signals: self.consume_signals,
-            delete_waits: self.delete_waits,
-            cancel_commands: self.cancel_commands,
-            query_projection: self.query_projection,
-            default_activity_options: self.default_activity_options,
-        }
+    pub(crate) fn into_commit(self) -> (crate::WorkflowTaskCommit, ActivityOptions) {
+        (self.commit, self.default_activity_options)
     }
 
     pub(crate) fn next_command_seq(&self) -> u64 {
@@ -642,7 +598,7 @@ impl RuntimeContext {
         let Some(signal) = signal else {
             return false;
         };
-        let consumed_by_task = self.consume_signals.contains(&signal.signal_id);
+        let consumed_by_task = self.commit.consume_signals.contains(&signal.signal_id);
         let handed_to_other_waiter = self
             .live_signals
             .values()
@@ -685,7 +641,7 @@ impl RuntimeContext {
     }
 
     fn record_next_appended_ready_event_id(&mut self) {
-        let offset = u64::try_from(self.append_events.len()).unwrap_or(u64::MAX);
+        let offset = u64::try_from(self.commit.append_events.len()).unwrap_or(u64::MAX);
         self.last_ready_event_id = Some(crate::EventId(
             self.replay_target_event_id.0.saturating_add(offset),
         ));
@@ -697,11 +653,12 @@ impl RuntimeContext {
 
     fn cancel_command(&mut self, command_id: CommandId) {
         if !self
+            .commit
             .cancel_commands
             .iter()
             .any(|existing| existing == &command_id)
         {
-            self.cancel_commands.push(command_id);
+            self.commit.cancel_commands.push(command_id);
         }
     }
 
@@ -1261,7 +1218,8 @@ impl RuntimeContext {
             change_id,
             version: max_supported,
         };
-        self.append_events
+        self.commit
+            .append_events
             .push(NewHistoryEvent::new(HistoryEventData::VersionMarker(
                 marker,
             )));
@@ -1312,7 +1270,7 @@ impl RuntimeContext {
         }
 
         let command_id = self.next_command_id();
-        self.append_events.push(NewHistoryEvent::new(
+        self.commit.append_events.push(NewHistoryEvent::new(
             HistoryEventData::DeprecatedPatchMarker(DeprecatedPatchMarker {
                 command_id,
                 patch_id,
@@ -1569,7 +1527,7 @@ where
                 if let Err(err) = crate::validate_inline_side_effect_payload(&payload) {
                     return Poll::Ready(Err(err));
                 }
-                runtime.append_events.push(NewHistoryEvent::new(
+                runtime.commit.append_events.push(NewHistoryEvent::new(
                     HistoryEventData::SideEffectMarker(SideEffectMarker {
                         command_id,
                         key: self.key.clone(),
@@ -1618,7 +1576,7 @@ where
     T: serde::Serialize + ?Sized,
 {
     with_context(|runtime| {
-        runtime.query_projection = Some(runtime.encode_payload(view)?);
+        runtime.commit.query_projection = Some(runtime.encode_payload(view)?);
         Ok(())
     })
 }
@@ -2128,7 +2086,8 @@ impl __DurustSelect {
             {
                 r.advance_replay();
             } else {
-                r.append_events
+                r.commit
+                    .append_events
                     .push(NewHistoryEvent::new(HistoryEventData::SelectWinner(
                         SelectWinner {
                             select_command_id: self.command.take().expect("select command"),
@@ -2433,52 +2392,52 @@ fn poll_activity_schedule<A>(
 where
     A: Activity,
 {
-    let Poll::Ready((command_id, _)) =
-        runtime.match_or_append_command(
-            CommandEventKind::Activity,
-            |runtime| {
-                let merged = runtime.merged_activity_options(options);
-                let fingerprint_options = runtime.activity_fingerprint_options(&merged);
-                let options =
-                    merged.with_task_queue_fallback(runtime.worker_activity_task_queue.clone());
-                let task_queue = options
-                    .task_queue
-                    .clone()
-                    .expect("effective activity options include task queue fallback");
-                let retry_policy = options.effective_retry_policy();
-                let activity_input = input
-                    .as_ref()
-                    .expect("activity input exists before schedule");
-                let input_ref = runtime.encode_payload(activity_input)?;
-                let fingerprint = activity_fingerprint(
-                    A::activity_name(),
-                    payload_digest(&input_ref),
-                    fingerprint_options.digest()?,
-                );
-                Ok((fingerprint, (options, task_queue, retry_policy, input_ref)))
-            },
-            |runtime, command_id, fingerprint, (options, task_queue, retry_policy, input_ref)| {
-                let scheduled = ActivityScheduled {
-                    command_id: command_id.clone(),
-                    activity_name: A::activity_name(),
-                    task_queue,
-                    retry_policy,
-                    start_to_close_timeout: options.start_to_close_timeout,
-                    heartbeat_timeout: options.heartbeat_timeout,
-                    input: input_ref,
-                    fingerprint,
-                };
-                // Derive the task from the borrow, then move the event in. The
-                // reverse order cloned the whole `ActivityScheduled` — including
-                // the encoded input — for every scheduled activity.
-                runtime
-                    .schedule_activities
-                    .push(ActivityTask::from_scheduled(&scheduled));
-                runtime.append_events.push(NewHistoryEvent::new(
-                    HistoryEventData::ActivityScheduled(scheduled),
-                ));
-            },
-        )?
+    let Poll::Ready((command_id, _)) = runtime.match_or_append_command(
+        CommandEventKind::Activity,
+        |runtime| {
+            let merged = runtime.merged_activity_options(options);
+            let fingerprint_options = runtime.activity_fingerprint_options(&merged);
+            let options =
+                merged.with_task_queue_fallback(runtime.worker_activity_task_queue.clone());
+            let task_queue = options
+                .task_queue
+                .clone()
+                .expect("effective activity options include task queue fallback");
+            let retry_policy = options.effective_retry_policy();
+            let activity_input = input
+                .as_ref()
+                .expect("activity input exists before schedule");
+            let input_ref = runtime.encode_payload(activity_input)?;
+            let fingerprint = activity_fingerprint(
+                A::activity_name(),
+                payload_digest(&input_ref),
+                fingerprint_options.digest()?,
+            );
+            Ok((fingerprint, (options, task_queue, retry_policy, input_ref)))
+        },
+        |runtime, command_id, fingerprint, (options, task_queue, retry_policy, input_ref)| {
+            let scheduled = ActivityScheduled {
+                command_id: command_id.clone(),
+                activity_name: A::activity_name(),
+                task_queue,
+                retry_policy,
+                start_to_close_timeout: options.start_to_close_timeout,
+                heartbeat_timeout: options.heartbeat_timeout,
+                input: input_ref,
+                fingerprint,
+            };
+            // Derive the task from the borrow, then move the event in. The
+            // reverse order cloned the whole `ActivityScheduled` — including
+            // the encoded input — for every scheduled activity.
+            runtime
+                .commit
+                .schedule_activities
+                .push(ActivityTask::from_scheduled(&scheduled));
+            runtime.commit.append_events.push(NewHistoryEvent::new(
+                HistoryEventData::ActivityScheduled(scheduled),
+            ));
+        },
+    )?
     else {
         return Poll::Pending;
     };
@@ -2705,7 +2664,7 @@ where
             |runtime, command_id, fingerprint, prepared| {
                 let (options, task_queue, retry_policy, input_manifest, result_manifest_name) =
                     prepared;
-                runtime.schedule_activity_maps.push(ActivityMapTask {
+                runtime.commit.schedule_activity_maps.push(ActivityMapTask {
                     map_command_id: command_id.clone(),
                     activity_name: A::activity_name(),
                     task_queue: task_queue.clone(),
@@ -2716,7 +2675,7 @@ where
                     result_manifest_name: result_manifest_name.clone(),
                     max_in_flight,
                 });
-                runtime.append_events.push(NewHistoryEvent::new(
+                runtime.commit.append_events.push(NewHistoryEvent::new(
                     HistoryEventData::ActivityMapScheduled(ActivityMapScheduled {
                         command_id: command_id.clone(),
                         activity_name: A::activity_name(),
@@ -2995,6 +2954,7 @@ where
                 let (task_queue, input_manifest, result_manifest_name, workflow_id_prefix) =
                     prepared;
                 runtime
+                    .commit
                     .schedule_child_workflow_maps
                     .push(ChildWorkflowMapTask {
                         map_command_id: command_id.clone(),
@@ -3007,7 +2967,7 @@ where
                         parent_close_policy,
                         failure_mode,
                     });
-                runtime.append_events.push(NewHistoryEvent::new(
+                runtime.commit.append_events.push(NewHistoryEvent::new(
                     HistoryEventData::ChildWorkflowMapScheduled(ChildWorkflowMapScheduled {
                         command_id: command_id.clone(),
                         workflow_type: W::workflow_type(),
@@ -3261,9 +3221,10 @@ where
                 // Derive the outbox message from the borrow, then move the
                 // event in, so the encoded child input is not deep-cloned.
                 runtime
+                    .commit
                     .start_child_workflows
                     .push(ChildStartOutboxMessage::from_requested(&requested));
-                runtime.append_events.push(NewHistoryEvent::new(
+                runtime.commit.append_events.push(NewHistoryEvent::new(
                     HistoryEventData::ChildWorkflowStartRequested(requested),
                 ));
                 self.state = ChildWorkflowSpawnState::Waiting(command_id.clone(), workflow_id);
@@ -3434,7 +3395,7 @@ impl DurableSelectBranch for TimerFuture {
     }
     fn __durust_cancel_branch(&self) {
         if let TimerFutureState::Waiting(command_id) = &self.state {
-            with_context(|runtime| runtime.delete_waits.push(timer_wait_id(command_id)));
+            with_context(|runtime| runtime.commit.delete_waits.push(timer_wait_id(command_id)));
         }
     }
 }
@@ -3448,28 +3409,27 @@ impl DurableJoinBranch for TimerFuture {
 impl TimerFuture {
     fn poll_init(&mut self, runtime: &mut RuntimeContext) -> Poll<Result<()>> {
         let timer = self.timer;
-        let Poll::Ready((command_id, disposition)) =
-            runtime.match_or_append_command(
-                CommandEventKind::Timer,
-                |runtime| Ok(timer.fingerprint_and_fire_at(runtime.now)),
-                |runtime, command_id, fingerprint, fire_at| {
-                    runtime.append_events.push(NewHistoryEvent::new(
-                        HistoryEventData::TimerStarted(TimerStarted {
-                            command_id: command_id.clone(),
-                            fire_at,
-                            fingerprint,
-                        }),
-                    ));
-                    runtime.upsert_waits.push(WaitRecord {
-                        wait_id: timer_wait_id(command_id),
-                        run_id: runtime.run_id.clone(),
+        let Poll::Ready((command_id, disposition)) = runtime.match_or_append_command(
+            CommandEventKind::Timer,
+            |runtime| Ok(timer.fingerprint_and_fire_at(runtime.now)),
+            |runtime, command_id, fingerprint, fire_at| {
+                runtime.commit.append_events.push(NewHistoryEvent::new(
+                    HistoryEventData::TimerStarted(TimerStarted {
                         command_id: command_id.clone(),
-                        kind: WaitKind::Timer,
-                        key: "timer".to_owned(),
-                        ready_at: Some(fire_at),
-                    });
-                },
-            )?
+                        fire_at,
+                        fingerprint,
+                    }),
+                ));
+                runtime.commit.upsert_waits.push(WaitRecord {
+                    wait_id: timer_wait_id(command_id),
+                    run_id: runtime.run_id.clone(),
+                    command_id: command_id.clone(),
+                    kind: WaitKind::Timer,
+                    key: "timer".to_owned(),
+                    ready_at: Some(fire_at),
+                });
+            },
+        )?
         else {
             return Poll::Pending;
         };
@@ -3581,7 +3541,7 @@ where
     fn __durust_cancel_branch(&self) {
         if let SignalFutureState::Waiting(command_id) = &self.state {
             with_context(|runtime| {
-                runtime.delete_waits.push(signal_wait_id(command_id));
+                runtime.commit.delete_waits.push(signal_wait_id(command_id));
                 runtime.abandon_live_signal(command_id);
             });
         }
@@ -3657,19 +3617,20 @@ where
             return Poll::Pending;
         }
         if let Some(signal) = runtime.take_live_signal(command_id) {
-            runtime.consume_signals.push(signal.signal_id.clone());
-            runtime.delete_waits.push(signal_wait_id(command_id));
             runtime
-                .append_events
-                .push(NewHistoryEvent::new(HistoryEventData::SignalConsumed(
-                    SignalConsumed {
-                        command_id: command_id.clone(),
-                        signal_id: signal.signal_id,
-                        signal_name: signal.signal_name,
-                        payload: signal.payload.clone(),
-                        fingerprint: signal_fingerprint(self.signal_name.clone()),
-                    },
-                )));
+                .commit
+                .consume_signals
+                .push(signal.signal_id.clone());
+            runtime.commit.delete_waits.push(signal_wait_id(command_id));
+            runtime.commit.append_events.push(NewHistoryEvent::new(
+                HistoryEventData::SignalConsumed(SignalConsumed {
+                    command_id: command_id.clone(),
+                    signal_id: signal.signal_id,
+                    signal_name: signal.signal_name,
+                    payload: signal.payload.clone(),
+                    fingerprint: signal_fingerprint(self.signal_name.clone()),
+                }),
+            ));
             runtime.record_next_appended_ready_event_id();
             self.state = SignalFutureState::Done;
             return Poll::Ready(crate::decode_payload::<T>(&signal.payload));
@@ -3681,7 +3642,7 @@ where
     }
 
     fn register_wait(&self, runtime: &mut RuntimeContext, command_id: &CommandId) {
-        runtime.upsert_waits.push(WaitRecord {
+        runtime.commit.upsert_waits.push(WaitRecord {
             wait_id: signal_wait_id(command_id),
             run_id: runtime.run_id.clone(),
             command_id: command_id.clone(),
@@ -3853,9 +3814,10 @@ mod tests {
         // effect never reached its `SideEffectMarker`, so history stays empty
         // and replay of this side effect is not poisoned.
         assert!(
-            context.append_events.is_empty(),
+            context.commit.append_events.is_empty(),
             "a rejected re-entrant call must append nothing, found {:?}",
             context
+                .commit
                 .append_events
                 .iter()
                 .map(|event| event.data.event_type())
@@ -3938,6 +3900,7 @@ mod tests {
         // One marker per change id, allocated in call order, appended before
         // any map command exists.
         let markers = context
+            .commit
             .append_events
             .iter()
             .filter_map(|event| match &event.data {
@@ -3952,7 +3915,7 @@ mod tests {
             vec![("v2".to_owned(), 1), ("v3".to_owned(), 2)],
             "durable calls from the adapters must allocate seqs in call order"
         );
-        assert_eq!(context.append_events.len(), 2);
+        assert_eq!(context.commit.append_events.len(), 2);
     }
 
     #[test]
