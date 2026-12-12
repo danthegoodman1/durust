@@ -51,7 +51,7 @@ import type { HistoryEvent } from "./history.js";
 import { assertMapInputManifest, mapInputDigest } from "./map-manifest.js";
 import { RetryPolicy, type ActivityCallOptions, type ChildWorkflowOptions } from "./options.js";
 import { decodePayload, digestBytes, encodePayload, payloadDigest, type CodecId, type PayloadRef, type SchemaAdapter } from "./payload.js";
-import { commandId, eventId, timestampMs, waitId, type CommandId, type DurableInput, type EventId, type RunId, type WaitId, type WorkflowId } from "./types.js";
+import { commandId, eventId, timestampMs, waitId, type CommandId, type CommandSeq, type DurableInput, type EventId, type RunId, type WaitId, type WorkflowId } from "./types.js";
 import { assertDurableInputValue } from "./internal.js";
 import { commandKey, sameCommandId } from "./provider-util.js";
 
@@ -1170,7 +1170,9 @@ class WorkflowRuntimeContext {
   #nowMs: number;
   #liveSignals: SignalInboxRecord[];
   readonly #loadSignals: PrepareWorkflowTaskOptions["loadSignals"];
-  readonly #requestedSignals = new Set<string>();
+  // A losing select or a failed join withdraws only its own reads. A
+  // different receiver may still need the same inbox in this poll.
+  readonly #requestedSignals = new Map<CommandSeq, string>();
   readonly #attemptedSignals = new Set<string>();
   // The replay window: the recorded *command* events loaded so far that the
   // workflow has not matched yet, plus the ones it already has, which are
@@ -1840,7 +1842,7 @@ class WorkflowRuntimeContext {
       };
     }
 
-    const live = reserve ? undefined : this.#takeLiveSignal(name);
+    const live = reserve ? undefined : this.#takeLiveSignal(name, id);
     if (live) {
       const consumedEventId = this.#nextAppendEventId();
       // This append must stay above the decode below. `decodePayload` runs the
@@ -2110,7 +2112,7 @@ class WorkflowRuntimeContext {
     }
     if (reserve) {
       if (!this.#liveSignals.some(signal => String(signal.signalName) === name)) {
-        this.#requestSignal(name);
+        this.#requestSignal(name, id);
         return { kind: "Pending" };
       }
       const observe = () => {
@@ -2123,7 +2125,7 @@ class WorkflowRuntimeContext {
         value: { kind: "Ready", eventId: this.#nextAppendEventId(), live: true, get value() { return observe(); } }
       };
     }
-    const live = this.#takeLiveSignal(name);
+    const live = this.#takeLiveSignal(name, id);
     if (live === undefined) {
       return { kind: "Pending" };
     }
@@ -2709,6 +2711,7 @@ class WorkflowRuntimeContext {
    * Select probes leave the inbox record available until the winner is observed.
    */
   cancelSignalBranch(id: CommandId): void {
+    this.#requestedSignals.delete(id.seq);
     this.#deleteWaits.push(signalWaitId(id));
   }
 
@@ -3132,12 +3135,12 @@ class WorkflowRuntimeContext {
     return { payload: consumed.payload, eventId: event.eventId };
   }
 
-  #requestSignal(name: string): void {
+  #requestSignal(name: string, id: CommandId): void {
     // Every chunk probes the parked waiters again. A later chunk may
     // supply the recorded consumption and remove the need for a live read.
     if (this.replayHistoryComplete() && this.#claimed.demandDriven &&
         this.#loadSignals && !this.#attemptedSignals.has(name)) {
-      this.#requestedSignals.add(name);
+      this.#requestedSignals.set(id.seq, name);
     }
   }
 
@@ -3151,7 +3154,7 @@ class WorkflowRuntimeContext {
     // A read is non-consuming. Reading the same name twice before commit
     // would offer the same signal to two receivers. Preserve registration
     // order and publish the complete set to the waiters in one pass.
-    const names = [...this.#requestedSignals];
+    const names = [...new Set(this.#requestedSignals.values())];
     for (let i = 0; i < names.length; i += 32) {
       const batch = names.slice(i, i + 32);
       const records = await load(batch);
@@ -3169,10 +3172,10 @@ class WorkflowRuntimeContext {
     if (this.#tryResolveHotWaiters() === 0) this.notifyHotProgress();
   }
 
-  #takeLiveSignal(name: string): SignalInboxRecord | undefined {
+  #takeLiveSignal(name: string, id: CommandId): SignalInboxRecord | undefined {
     const index = this.#liveSignals.findIndex((signal) => String(signal.signalName) === name);
     if (index < 0) {
-      this.#requestSignal(name);
+      this.#requestSignal(name, id);
       return undefined;
     }
     const [signal] = this.#liveSignals.splice(index, 1);
