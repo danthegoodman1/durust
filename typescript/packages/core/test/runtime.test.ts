@@ -3,6 +3,7 @@ import { Writable } from "node:stream";
 import v8 from "node:v8";
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
+import { mapInputDigest } from "../src/map-manifest.js";
 import {
   WorkflowFailure,
   Client,
@@ -31,7 +32,6 @@ import {
   joinAll,
   patched,
   namespace,
-  payloadDigest,
   publish,
   runId,
   select,
@@ -1141,7 +1141,7 @@ describe("minimal workflow runtime", () => {
     expect(first.appendEvents?.map((event) => event.data.kind)).toEqual(["TimerStarted"]);
     expect(first.upsertWaits).toEqual([
       {
-        waitId: "run-1:timer:1",
+        waitId: "run-1:1:timer",
         runId: runId("run-1"),
         commandId: { runId: runId("run-1"), seq: 1 },
         kind: "Timer",
@@ -1428,7 +1428,7 @@ describe("minimal workflow runtime", () => {
     expect(commit.appendEvents).toEqual([]);
     expect(commit.upsertWaits).toEqual([
       {
-        waitId: "run-1:signal:1",
+        waitId: "run-1:1:signal",
         runId: runId("run-1"),
         commandId: { runId: runId("run-1"), seq: 1 },
         kind: "Signal",
@@ -1506,7 +1506,7 @@ describe("minimal workflow runtime", () => {
       "WorkflowCompleted"
     ]);
     expect(consumeCommit.consumeSignals).toEqual(["sig-1"]);
-    expect(consumeCommit.deleteWaits).toEqual(["run-1:signal:1"]);
+    expect(consumeCommit.deleteWaits).toEqual(["run-1:1:signal"]);
     await backend.commitWorkflowTask(secondClaim.claim, consumeCommit);
 
     expect(
@@ -1628,7 +1628,7 @@ describe("minimal workflow runtime", () => {
     expect(waitCommit.appendEvents).toEqual([]);
     expect(waitCommit.upsertWaits).toEqual([
       {
-        waitId: "run-1:signal:1",
+        waitId: "run-1:1:signal",
         runId: firstClaim.runId,
         commandId: { runId: firstClaim.runId, seq: 1 },
         kind: "Signal",
@@ -1662,7 +1662,7 @@ describe("minimal workflow runtime", () => {
       "WorkflowCompleted"
     ]);
     expect(completionCommit.consumeSignals).toEqual(["sig-hot"]);
-    expect(completionCommit.deleteWaits).toEqual(["run-1:signal:1"]);
+    expect(completionCommit.deleteWaits).toEqual(["run-1:1:signal"]);
     expect(trace).toEqual(["waiting", "approved:a-hot"]);
     hot.markCommitted(
       committedTail(await backend.commitWorkflowTask(secondClaim.claim, completionCommit))
@@ -1694,7 +1694,7 @@ describe("minimal workflow runtime", () => {
     expect(commit.scheduleActivities).toHaveLength(1);
     expect(commit.upsertWaits).toEqual([
       {
-        waitId: "run-1:timer:2",
+        waitId: "run-1:2:timer",
         runId: runId("run-1"),
         commandId: { runId: runId("run-1"), seq: 2 },
         kind: "Timer",
@@ -4140,6 +4140,8 @@ describe("minimal workflow runtime", () => {
           kind: "SelectWinner" as const,
           winner: {
             ...event.data.winner,
+            // The old ordered-key digest must pass before the invalid ordinal fails.
+            branchesDigest: "sha256:335e76ea008ef53d6ba31e10345ab17aebdee35b0e46972fe2d4e09829138bf8",
             branchOrdinal: 1
           }
         }
@@ -4189,8 +4191,8 @@ describe("minimal workflow runtime", () => {
     });
     const waitCommit = await hot.nextCommit();
     expect(waitCommit.upsertWaits?.map((wait) => String(wait.waitId))).toEqual([
-      "run-1:signal:2",
-      "run-1:timer:3"
+      "run-1:2:signal",
+      "run-1:3:timer"
     ]);
     hot.markCommitted(committedTail(await backend.commitWorkflowTask(firstClaim.claim, waitCommit)));
 
@@ -4221,8 +4223,8 @@ describe("minimal workflow runtime", () => {
     // deleted only because the losing branch is cancelled. Rust's commit for
     // this same program carries both.
     expect(completionCommit.deleteWaits?.map(String)).toEqual([
-      "run-1:signal:2",
-      "run-1:timer:3"
+      "run-1:2:signal",
+      "run-1:3:timer"
     ]);
     hot.markCommitted(
       committedTail(await backend.commitWorkflowTask(secondClaim.claim, completionCommit))
@@ -4285,7 +4287,7 @@ describe("minimal workflow runtime", () => {
       "SelectWinner",
       "WorkflowCompleted"
     ]);
-    expect(completionCommit.deleteWaits?.map(String)).toEqual(["run-1:signal:2"]);
+    expect(completionCommit.deleteWaits?.map(String)).toEqual(["run-1:2:signal"]);
     hot.markCommitted(
       committedTail(await backend.commitWorkflowTask(secondClaim.claim, completionCommit))
     );
@@ -5087,7 +5089,7 @@ describe("map input manifest validation", () => {
     expect(scheduled.scheduled.fingerprint).toEqual(
       activityMapFingerprint(
         "payments.price-quote",
-        payloadDigest(scheduled.scheduled.inputManifest),
+        mapInputDigest(scheduled.scheduled.inputManifest),
         "quotes",
         2,
         "sha256:595b2213c1b2fc84911306d9c5f32ad68fdc4f26fa6c00ae9fc55b72c96341ff"

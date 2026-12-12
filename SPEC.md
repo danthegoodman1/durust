@@ -2128,7 +2128,7 @@ Example activity completion:
 6. store activity result payload
 ```
 
-If a workflow task was concurrently running against the previous tail, its commit will conflict and replay.
+A valid lease may still commit against the claimed replay target. A concurrent completion beyond that target queues a later wake under §8.3.
 
 ---
 
@@ -2366,6 +2366,36 @@ fingerprints of the branch commands, and a changed branch count fails digest
 validation as nondeterminism.
 
 ---
+
+## 12.1. Persisted identity and worker upgrades
+
+Both runtimes key timer and signal waits by `run:seq:kind`. The signal
+schema upgrade rewrites a legacy `run:kind:seq` key only when the stored
+run, kind and command sequence reproduce that exact key. A collision
+aborts the upgrade. Stop older workers before migration.
+
+Activity option digests use SHA-256 of compact UTF-8 JSON in the order
+`taskQueue, retryPolicy, startToCloseTimeoutMs, heartbeatTimeoutMs`.
+The queue defaults to the logical `default`. Retry fields are
+`initialIntervalMs, maxIntervalMs, maxAttempts, backoffCoefficient,
+nonRetryableErrorTypes` in that order. Use whole milliseconds and safe
+integers for counts and durations. An absent timeout is null. Rust retains
+its named MessagePack encoding for higher precision or range. Child
+identities containing ambiguous field separators use ordered JSON tuples.
+
+For inline map inputs, `map-v1:` prefixes SHA-256 of the decimal item count
+and a colon, followed by each page's decimal length and a colon, followed
+by its ordered items. Each item contributes the codec name, a colon,
+decimal byte count, a colon and the exact encoded bytes. Pin page size and
+item codec in both runtimes. Opaque references retain their payload digest.
+
+New workers read old histories in the language that wrote them. Rust checks
+the original MessagePack option digest on mismatch. TypeScript verifies
+legacy select key hashes against the ordered keys. Keep these runs on their
+original runtime until completion or continuation. Drain legacy child names
+containing reserved separators before upgrade. Do not run old readers on
+new writes. For mixed workers, pin codecs, payload schemas, object field
+order and command order. A handoff never rewrites the journal.
 
 # 13. Child Workflows
 

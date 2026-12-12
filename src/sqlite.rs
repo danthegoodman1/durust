@@ -3085,7 +3085,9 @@ fn init_inbox(conn: &Connection) -> Result<()> {
                     s.received_sequence, s.consumed
              from legacy_signals s join workflow_instances w
                 on w.run_id=s.run_id and w.namespace=s.namespace;
-             drop table legacy_signals;",
+             drop table legacy_signals;
+             update active_waits set wait_id = run_id || ':' || command_seq || ':' || kind
+             where wait_id = run_id || ':' || kind || ':' || command_seq;",
         )
         .map_err(sqlite_error)?;
     }

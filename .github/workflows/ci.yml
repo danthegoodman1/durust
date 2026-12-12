@@ -398,6 +398,11 @@ jobs:
             packages/native/test/native-conformance.test.ts \
             packages/benchmark/test/database-guard.test.ts
 
+      - name: Resume persisted workflows across Rust and TypeScript
+        env:
+          DURUST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/durust
+        run: cargo test --locked --features postgres --test coordination -- --ignored
+
 
       # `DURUST_LONG_SOAK=1` adds exactly one case to the simulation suite
       # (16 tests instead of 15 passed + 1 skipped) and costs ~90 ms of the

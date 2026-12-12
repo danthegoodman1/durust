@@ -1081,6 +1081,16 @@ tail comparison, return the new tail from `commit_workflow_task`, record the
 claim tail, and implement `payload_storage_config` and `hydrate_payload`, which
 no longer have defaults.
 
+### Moving workflows between Rust and TypeScript workers
+
+Stop legacy workers before opening a shared database. Back up the store
+before the signal and wait migration. Drain child identifiers containing
+reserved field separators first. Keep existing histories with language-specific
+select or activity hashes on their original runtime through completion or
+continue-as-new. New writers share option, select and inline map fingerprints.
+Use matching codecs, item schemas, page sizes and field order. See
+[SPEC §12.1](SPEC.md#121-persisted-identity-and-worker-upgrades).
+
 ### An unqueued activity no longer fingerprints the worker's activity queue
 
 **Who is affected.** Any deployment whose workflow workers set
@@ -1110,7 +1120,7 @@ Measured on the two formulas, for an unqueued activity with default options.
 and `c04b2a0` (0.2.1), so both releases recorded the left-hand column, and an
 `activity_map` moves the same way:
 
-| worker `activity_task_queue` | recorded by 0.2.0 and 0.2.1 | recorded now |
+| worker `activity_task_queue` | recorded by 0.2.0 and 0.2.1 | legacy digest accepted from 0.2.3 |
 | --- | --- | --- |
 | `default` | `sha256:619ac156…` | `sha256:619ac156…` |
 | `activities` | `sha256:6ceafc6e…` | `sha256:619ac156…` |

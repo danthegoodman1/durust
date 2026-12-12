@@ -31,6 +31,16 @@ covers pending deliveries and independent owners. Rust `removed_receive` and
 the TypeScript coordination suite check rejection of a missing receive
 before publication.
 
+## Persisted worker handoff (0020)
+
+`sqlite_worker_handoff` and `postgres_worker_handoff` in
+`tests/coordination.rs` start a separate Node process using
+`tests/fixtures/worker-handoff.mjs`. Both directions replay persisted
+signals, fixed and dynamic selects, an activity with explicit retry and
+timeout settings, a two-page activity map and a timer under JSON and MessagePack. The behavioral
+corpus compares literal wait keys, retry fields, option digests and
+select shapes. See SPEC §12.1 for legacy-worker restrictions.
+
 ## How to read this
 
 - **Both** means a named test exists in each language and asserts that

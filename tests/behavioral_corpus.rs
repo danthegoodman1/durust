@@ -24,21 +24,9 @@
 //! behavioural change in the runtime shows up as a corpus diff rather than
 //! being re-derived into agreement.
 //!
-//! **Normalisation.** A commit cannot be compared field-for-field: several of
-//! its fields are genuinely language-local (Rust's `RetryPolicy` is
-//! `{backoff, max_attempts}`, TypeScript's is
-//! `{initialIntervalMs, maxIntervalMs, maxAttempts, backoffCoefficient,
-//! nonRetryableErrorTypes}`; a payload's `schemaFingerprint` hashes a Rust
-//! type name on one side and a schema adapter or the literal `"unknown"` on
-//! the other). Every such field is projected into a neutral form by
-//! `commit_json` below, and every projection is declared in the corpus's
-//! `exclusions` list with the reason. The `corpus_declares_its_exclusions`
-//! test holds the file to that list so an exclusion cannot be quietly widened.
-//!
-//! Deliberately *not* excluded, and therefore asserted: the ordered append
-//! list, the scheduled activity/map/child payloads, wait upserts and deletes
-//! by kind and command, consumed signal ids, the query projection, the select
-//! winner's branch ordinal and winning event id, and `expected_tail_event_id`.
+//! The commit includes literal retry policies, option and select digests,
+//! and wait keys. Local schema labels and manifest encodings are declared
+//! in the corpus exclusions. The handoff tests read the original journal.
 //!
 //! **Divergences are recorded, not normalised.** A step whose two runtimes
 //! genuinely behave differently carries a `divergence` block — *both* observed
@@ -343,18 +331,6 @@ async fn corpus_continue_as_new(input: Continue1) -> durust::Result<Value1> {
 /// `std::any::type_name::<T>()`; TypeScript hashes a schema adapter's
 /// fingerprint or the literal `"unknown"`. Neither can produce the other's.
 const SCHEMA_PLACEHOLDER: &str = "<schema-fingerprint>";
-/// Stand-in for the activity/activity-map `options_digest`. Rust hashes
-/// MessagePack of `ActivityOptions` (snake_case, `Duration` as `{secs,nanos}`);
-/// TypeScript hashes `JSON.stringify` of a camelCase object.
-const ACTIVITY_OPTIONS_PLACEHOLDER: &str = "<activity-options-digest>";
-/// Stand-in for `SelectWinner::branches_digest`. Rust records `select:{n}` /
-/// `select_all:{n}`; TypeScript records a SHA-256 over the branch *keys*,
-/// which Rust's positional macro does not have.
-const SELECT_BRANCHES_PLACEHOLDER: &str = "<select-branches-digest>";
-/// Stand-in for a map fingerprint's `input_digest`, which hashes the encoded
-/// manifest rather than any item value.
-const MANIFEST_DIGEST_PLACEHOLDER: &str = "<manifest-digest>";
-
 fn codec_name(codec: CodecId) -> &'static str {
     match codec {
         CodecId::Json => "Json",
@@ -408,11 +384,8 @@ fn command_id_json(command_id: &durust::CommandId) -> Value {
     json!({ "runId": command_id.run_id.0, "seq": command_id.seq.0 })
 }
 
-/// Only `max_attempts` survives. The two retry-policy models share no other
-/// field, and the plan already records the delay values as a forced
-/// divergence.
 fn retry_policy_json(policy: &durust::RetryPolicy) -> Value {
-    json!({ "maxAttempts": policy.max_attempts })
+    json!(policy)
 }
 
 fn duration_ms_json(duration: Option<Duration>) -> Value {
@@ -422,27 +395,11 @@ fn duration_ms_json(duration: Option<Duration>) -> Value {
 }
 
 fn fingerprint_json(fingerprint: &durust::provider::CommandFingerprint) -> Value {
-    let options_digest = match fingerprint.kind {
-        durust::provider::CommandKind::Activity | durust::provider::CommandKind::ActivityMap => {
-            ACTIVITY_OPTIONS_PLACEHOLDER.to_owned()
-        }
-        _ => fingerprint.options_digest.clone(),
-    };
-    // A map fingerprint's input digest hashes the *manifest* bytes, and the
-    // manifest wire encoding is itself excluded; the manifest's content is
-    // asserted separately by `activity_map_manifest_json`.
-    let input_digest = match fingerprint.kind {
-        durust::provider::CommandKind::ActivityMap
-        | durust::provider::CommandKind::ChildWorkflowMap => {
-            Some(MANIFEST_DIGEST_PLACEHOLDER.to_owned())
-        }
-        _ => fingerprint.input_digest.clone(),
-    };
     json!({
         "kind": format!("{:?}", fingerprint.kind),
         "name": fingerprint.name,
-        "inputDigest": input_digest,
-        "optionsDigest": options_digest,
+        "inputDigest": fingerprint.input_digest,
+        "optionsDigest": fingerprint.options_digest,
     })
 }
 
@@ -520,7 +477,7 @@ fn event_json(data: &durust::provider::HistoryEventData) -> Value {
             "type": "SelectWinner",
             "selectCommandId": command_id_json(&winner.select_command_id),
             "branchOrdinal": winner.branch_ordinal,
-            "branchesDigest": SELECT_BRANCHES_PLACEHOLDER,
+            "branchesDigest": winner.branches_digest,
         }),
         E::VersionMarker(marker) => json!({
             "type": "VersionMarker",
@@ -556,36 +513,13 @@ fn failure_json(failure: &durust::DurableFailure) -> Value {
     })
 }
 
-/// A wait, keyed by what it *is* rather than by the provider key string. The
-/// two runtimes format the key differently (`{run}:{seq}:timer` in Rust,
-/// `{run}:timer:{seq}` in TypeScript), which is opaque within a store but not
-/// comparable across one.
 fn wait_json(wait: &durust::provider::WaitRecord) -> Value {
     json!({
+        "waitId": wait.wait_id.0,
         "kind": format!("{:?}", wait.kind),
         "commandId": command_id_json(&wait.command_id),
         "key": wait.key,
         "readyAtMs": wait.ready_at.map_or(Value::Null, |ready_at| json!(ready_at.0)),
-    })
-}
-
-/// `delete_waits` carries bare ids, so the runner parses its own format back
-/// into the same neutral triple `upsert_waits` reports.
-fn wait_id_json(wait_id: &durust::WaitId) -> Value {
-    let raw = &wait_id.0;
-    let (prefix, kind) = raw
-        .rsplit_once(':')
-        .unwrap_or_else(|| panic!("unrecognised Rust wait id `{raw}`"));
-    let (run_id, seq) = prefix
-        .rsplit_once(':')
-        .unwrap_or_else(|| panic!("unrecognised Rust wait id `{raw}`"));
-    json!({
-        "kind": match kind {
-            "timer" => "Timer",
-            "signal" => "Signal",
-            other => panic!("unrecognised Rust wait id kind `{other}`"),
-        },
-        "commandId": { "runId": run_id, "seq": seq.parse::<u64>().expect("wait id seq") },
     })
 }
 
@@ -657,7 +591,7 @@ fn commit_json(commit: &WorkflowTaskCommit) -> Value {
             .map(|event| event_json(&event.data))
             .collect::<Vec<_>>(),
         "upsertWaits": commit.upsert_waits.iter().map(wait_json).collect::<Vec<_>>(),
-        "deleteWaits": commit.delete_waits.iter().map(wait_id_json).collect::<Vec<_>>(),
+        "deleteWaits": commit.delete_waits,
         "consumeSignals": commit
             .consume_signals
             .iter()
@@ -843,18 +777,8 @@ fn load_corpus() -> Value {
 /// something `commit_json` actively rewrites (`Projection`) or actively checks
 /// (`Assertion`) or a statement about what the corpus is (`Scope`). Anything
 /// the corpus simply does not reach lives in `DECLARED_GAPS` instead.
-const DECLARED_EXCLUSIONS: [(&str, &str); 8] = [
+const DECLARED_EXCLUSIONS: [(&str, &str); 4] = [
     ("PayloadRef.schemaFingerprint", "Projection"),
-    (
-        "CommandFingerprint.optionsDigest for the Activity and ActivityMap kinds",
-        "Projection",
-    ),
-    (
-        "RetryPolicy beyond maxAttempts, including every retry delay value",
-        "Projection",
-    ),
-    ("SelectWinner.branchesDigest", "Projection"),
-    ("WaitId string format", "Projection"),
     ("The activity-map manifest wire encoding", "Projection"),
     (
         "WorkflowTaskCommit.cancelCommands and the ParentCancelled event",

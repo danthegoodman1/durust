@@ -1,4 +1,5 @@
-import { decodePayload, encodePayload, type PayloadRef } from "./payload.js";
+import { createHash } from "node:crypto";
+import { decodePayload, encodePayload, payloadDigest, type PayloadRef } from "./payload.js";
 
 // The paged-manifest level walk, written once.
 //
@@ -15,6 +16,26 @@ import { decodePayload, encodePayload, type PayloadRef } from "./payload.js";
 // blob ref, so a provider wrapped by the payload layer must have hydrated
 // every level before these functions see it; keeping the traversal in one
 // place keeps that requirement in one place too.
+
+/** Versioned with Rust map_input_digest. No workflow I/O for opaque refs. */
+export function mapInputDigest(input: PayloadRef): string {
+  if (input.kind === "Blob") return payloadDigest(input);
+  const root = decodePayload(input) as PagedManifest<{ readonly items: readonly PayloadRef[] }>;
+  const hash = createHash("sha256");
+  hash.update(`${root.itemCount}:`);
+  for (const [index, page] of root.pages.entries()) {
+    if (page.kind === "Blob") return payloadDigest(input);
+    const { items } = decodePayload(page);
+    if (items.length !== root.pageLengths[index]) throw new Error("map page length mismatch");
+    hash.update(`${items.length}:`);
+    for (const item of items) {
+      if (item.kind === "Blob") return payloadDigest(input);
+      hash.update(`${item.codec}:${item.bytes.length}:`);
+      hash.update(item.bytes instanceof Uint8Array ? item.bytes : new Uint8Array(item.bytes));
+    }
+  }
+  return `map-v1:${hash.digest("hex")}`;
+}
 
 /** Any map manifest, viewed as the level structure the walk needs. */
 export interface PagedManifest<Page> {

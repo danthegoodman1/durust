@@ -1098,63 +1098,9 @@ impl RuntimeContext {
             .merge_overrides(overrides)
     }
 
-    /// The options an activity (or activity-map) command's `options_digest`
-    /// hashes.
-    ///
-    /// Identical to the scheduled options except for the task queue: this
-    /// hashes the queue the **caller asked for**, defaulted to
-    /// `TaskQueue::default()`, never this worker's configured
-    /// `activity_task_queue`. Folding the worker's fallback in made a command's
-    /// identity readable from the configuration of whichever worker happened to
-    /// schedule it — two workflow workers with different activity queues
-    /// fingerprinted the same unqueued `call_activity!` differently, and a run
-    /// scheduled by one failed replay on the other. A fingerprint answers "is
-    /// this the same command the workflow issued last time", and the workflow
-    /// issued the same call either way.
-    ///
-    /// **This is a breaking history-format change for Rust, and it is accepted
-    /// deliberately.** It is not a retraction: 0.2.0 and 0.2.1 both shipped the
-    /// resolved queue inside the digest, so there is no earlier behaviour to
-    /// return to. Measured over the two formulas, unqueued `call_activity!`
-    /// with default options:
-    ///
-    /// | worker `activity_task_queue` | 0.2.1 digest | this digest |
-    /// | --- | --- | --- |
-    /// | `default` | `sha256:619ac156…` | `sha256:619ac156…` |
-    /// | `activities` | `sha256:6ceafc6e…` | `sha256:619ac156…` |
-    /// | `queue-a` | `sha256:c41e6973…` | `sha256:619ac156…` |
-    ///
-    /// So a worker left on the default queue is byte-identical and unaffected,
-    /// and **every worker configured with any other activity queue fails its
-    /// in-flight runs' next replay** with `nondeterministic replay: activity
-    /// command fingerprint changed for command N` — or `activity map command
-    /// fingerprint changed` from the map site below, which shares this helper
-    /// and therefore moves identically. `README.md`'s own canonical setup is
-    /// `.activity_task_queue("payments")`, so this is a common shape, not an
-    /// exotic one.
-    ///
-    /// It is taken anyway because the alternative is permanent: while the
-    /// resolved queue is in the digest, *every future change* to a worker's
-    /// activity queue silently breaks replay for runs in flight, and a fleet
-    /// whose workers disagree can never replay each other's runs at all. One
-    /// documented break ends an unbounded series of undocumented ones. The
-    /// repair is in `README.md`'s `## Upgrading` section and is a **source**
-    /// change — naming the queue explicitly at every unqueued `call_activity!`
-    /// *and* `activity_map` site — because the old digest was a function of
-    /// the worker's own queue and no worker configuration can reproduce it.
-    ///
-    /// Defaulting to `TaskQueue::default()` rather than dropping the field is
-    /// what keeps the default configuration byte-identical, and it is the same
-    /// string `typescript/packages/core/src/runtime.ts` narrows against. On the
-    /// TypeScript side the same edit *is* a pure retraction, because the worker
-    /// there never passed its queue into the runtime before the change this
-    /// one accompanies.
-    ///
-    /// `default_activity_options` deliberately stays inside the digest. It is
-    /// an explicit statement about which options activities get, not about
-    /// which queue this worker claims from, and TypeScript has no equivalent
-    /// knob, so removing it here would be a separate decision with its own
-    /// fingerprint change.
+    /// Fingerprint the explicit options with the logical default queue.
+    /// The worker's local routing fallback only affects scheduling. The same
+    /// normalized options drive the portable and legacy digest comparisons.
     fn activity_fingerprint_options(&self, merged: &ActivityOptions) -> ActivityOptions {
         ActivityOptions {
             task_queue: Some(merged.task_queue.clone().unwrap_or_default()),
@@ -1162,6 +1108,42 @@ impl RuntimeContext {
             start_to_close_timeout: merged.start_to_close_timeout,
             heartbeat_timeout: merged.heartbeat_timeout,
         }
+    }
+
+    fn map_input_digest(&mut self, kind: CommandEventKind, input: &PayloadRef) -> Result<String> {
+        if self
+            .peek_replay_command_event()
+            .and_then(|event| kind.recorded(&event.data))
+            .and_then(|(_, fp)| fp.input_digest.as_deref())
+            .is_some_and(|d| d.starts_with("sha256:"))
+        {
+            return Ok(payload_digest(input));
+        }
+        crate::history::map_input_digest(input)
+    }
+
+    // Before the shared JSON representation, Rust hashed named MessagePack.
+    // Only accept the exact old encoding of the current options. The ordinary
+    // command comparison still checks the name, input and any map suffix.
+    fn activity_options_digest(
+        &mut self,
+        kind: CommandEventKind,
+        options: &ActivityOptions,
+    ) -> Result<String> {
+        let digest = options.digest()?;
+        if let Some((_, recorded)) = self
+            .peek_replay_command_event()
+            .and_then(|event| kind.recorded(&event.data))
+        {
+            let old = recorded
+                .options_digest
+                .split_once(":result=")
+                .map_or(recorded.options_digest.as_str(), |(hash, _)| hash);
+            if old != digest && old == options.legacy_digest()? {
+                return Ok(old.to_owned());
+            }
+        }
+        Ok(digest)
     }
 
     fn get_version(
@@ -2411,7 +2393,8 @@ where
             let fingerprint = activity_fingerprint(
                 A::activity_name(),
                 payload_digest(&input_ref),
-                fingerprint_options.digest()?,
+                runtime
+                    .activity_options_digest(CommandEventKind::Activity, &fingerprint_options)?,
             );
             Ok((fingerprint, (options, task_queue, retry_policy, input_ref)))
         },
@@ -2633,7 +2616,8 @@ where
                     .clone()
                     .expect("effective activity options include task queue fallback");
                 let retry_policy = options.effective_retry_policy();
-                let options_digest = fingerprint_options.digest()?;
+                let options_digest = runtime
+                    .activity_options_digest(CommandEventKind::ActivityMap, &fingerprint_options)?;
                 // Taken, not cloned, so a replayed map does not copy the
                 // manifest root it never uses. Taken only after every fallible
                 // step above has passed, so a rejected build leaves the future
@@ -2645,7 +2629,7 @@ where
                     .expect("input manifest checked above");
                 let fingerprint = activity_map_fingerprint(
                     A::activity_name(),
-                    payload_digest(&input_manifest),
+                    runtime.map_input_digest(CommandEventKind::ActivityMap, &input_manifest)?,
                     result_manifest_name.clone(),
                     max_in_flight,
                     options_digest,
@@ -2932,7 +2916,8 @@ where
                     .unwrap_or_else(|| runtime.worker_workflow_task_queue.clone());
                 let fingerprint = child_workflow_map_fingerprint(
                     W::workflow_type(),
-                    payload_digest(&input_manifest),
+                    runtime
+                        .map_input_digest(CommandEventKind::ChildWorkflowMap, &input_manifest)?,
                     result_manifest_name.clone(),
                     workflow_id_prefix.clone(),
                     max_in_flight,
@@ -4537,6 +4522,52 @@ mod tests {
             digest(&on_queue_a, ActivityOptions::new().task_queue("queue-a")),
             "an explicitly named queue must still change the fingerprint"
         );
+    }
+
+    #[test]
+    fn legacy_options_match_only_the_original_command() {
+        let id = RunId::new("legacy");
+        let options = ActivityOptions::new()
+            .task_queue("echo")
+            .retry(crate::RetryPolicy::none());
+        let old = options.legacy_digest().unwrap();
+        assert_ne!(options.digest().unwrap(), old);
+        let scheduled = ActivityScheduled {
+            command_id: command_id(&id, 1),
+            activity_name: crate::ActivityName::new("echo"),
+            task_queue: TaskQueue::new("echo"),
+            retry_policy: crate::RetryPolicy::none(),
+            start_to_close_timeout: None,
+            heartbeat_timeout: None,
+            input: payload(&1),
+            fingerprint: activity_fingerprint(
+                crate::ActivityName::new("echo"),
+                "input".into(),
+                old.clone(),
+            ),
+        };
+        let mut runtime = runtime_with_history(
+            id,
+            vec![event(1, HistoryEventData::ActivityScheduled(scheduled))],
+        );
+        assert_eq!(
+            runtime
+                .activity_options_digest(CommandEventKind::Activity, &options)
+                .unwrap(),
+            old
+        );
+        for changed in [
+            options.clone().task_queue("other"),
+            options.clone().timeout(Duration::from_millis(1)),
+            options.retry(crate::RetryPolicy::exponential()),
+        ] {
+            assert_ne!(
+                runtime
+                    .activity_options_digest(CommandEventKind::Activity, &changed)
+                    .unwrap(),
+                old
+            );
+        }
     }
 
     fn runtime_with_worker_activity_queue(activity_queue: &str) -> RuntimeContext {

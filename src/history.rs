@@ -577,10 +577,17 @@ pub fn child_workflow_fingerprint(
         kind: CommandKind::ChildWorkflow,
         name: format!("{}@{}", workflow_type.name, workflow_type.version),
         input_digest: Some(input_digest),
-        options_digest: format!(
-            "workflow_id={}:task_queue={}:parent_close_policy={:?}",
-            workflow_id.0, task_queue.0, parent_close_policy
-        ),
+        options_digest: if workflow_id.0.contains(":task_queue=")
+            || task_queue.0.contains(":task_queue=")
+        {
+            serde_json::to_string(&(workflow_id.0, task_queue.0, parent_close_policy))
+                .expect("child identity is a tuple of strings")
+        } else {
+            format!(
+                "workflow_id={}:task_queue={}:parent_close_policy={:?}",
+                workflow_id.0, task_queue.0, parent_close_policy
+            )
+        },
     }
 }
 
@@ -599,10 +606,25 @@ pub fn child_workflow_map_fingerprint(
         kind: CommandKind::ChildWorkflowMap,
         name: format!("{}@{}", workflow_type.name, workflow_type.version),
         input_digest: Some(input_manifest_digest),
-        options_digest: format!(
-            "result={result_manifest_name}:prefix={workflow_id_prefix}:max={max_in_flight}:task_queue={}:parent_close_policy={:?}:failure_mode={:?}",
-            task_queue.0, parent_close_policy, failure_mode
-        ),
+        options_digest: if [&result_manifest_name, &workflow_id_prefix, &task_queue.0]
+            .into_iter()
+            .any(|s| s.contains(":prefix=") || s.contains(":max=") || s.contains(":task_queue="))
+        {
+            serde_json::to_string(&(
+                result_manifest_name,
+                workflow_id_prefix,
+                max_in_flight,
+                task_queue.0,
+                parent_close_policy,
+                failure_mode,
+            ))
+            .expect("child map identity contains strings and a count")
+        } else {
+            format!(
+                "result={result_manifest_name}:prefix={workflow_id_prefix}:max={max_in_flight}:task_queue={}:parent_close_policy={:?}:failure_mode={:?}",
+                task_queue.0, parent_close_policy, failure_mode
+            )
+        },
     }
 }
 
@@ -673,6 +695,45 @@ pub fn encode_activity_map_input_manifest_with_codec(
         },
         codec,
     )
+}
+
+/// Fingerprint the ordered page boundaries, codecs and length-delimited
+/// item bytes. Schema labels on embedded references are runtime-local.
+/// Opaque manifests retain their byte identity without performing I/O.
+pub(crate) fn map_input_digest(input: &PayloadRef) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    if matches!(input, PayloadRef::Blob { .. }) {
+        return Ok(crate::payload_digest(input));
+    }
+    let root: ActivityMapInputManifest = crate::decode_payload(input)?;
+    if root.pages.len() != root.page_lengths.len() {
+        return Err(Error::PayloadDecode("map page count mismatch".into()));
+    }
+    let mut hash = Sha256::new();
+    hash.update(format!("{}:", root.item_count));
+    let mut count = 0usize;
+    for (length, page) in root.page_lengths.iter().zip(root.pages) {
+        if matches!(page, PayloadRef::Blob { .. }) {
+            return Ok(crate::payload_digest(input));
+        }
+        let page: ActivityMapInputPage = crate::decode_payload(&page)?;
+        if page.items.len() != *length {
+            return Err(Error::PayloadDecode("map page length mismatch".into()));
+        }
+        count += page.items.len();
+        hash.update(format!("{length}:"));
+        for item in page.items {
+            let PayloadRef::Inline { codec, bytes, .. } = item else {
+                return Ok(crate::payload_digest(input));
+            };
+            hash.update(format!("{codec:?}:{}:", bytes.len()));
+            hash.update(bytes);
+        }
+    }
+    if count != root.item_count {
+        return Err(Error::PayloadDecode("map item count mismatch".into()));
+    }
+    Ok(format!("map-v1:{}", hex::encode(hash.finalize())))
 }
 
 pub fn activity_map_input_at(

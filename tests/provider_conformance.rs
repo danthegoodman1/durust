@@ -14180,7 +14180,9 @@ fn sqlite_upgrades_legacy_signal_rows_atomically() {
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(
-                "drop view current_signals;
+                "insert into active_waits values ('legacy:timer:3','legacy',3,'timer','test',1);
+                 insert into active_waits values ('custom','legacy',4,'timer','test',1);
+                 drop view current_signals;
                  alter table signals rename to previous;
                  create table signals(signal_id text primary key, namespace text, run_id text,
                     signal_name text, payload blob, received_sequence integer, consumed integer);
@@ -14201,6 +14203,9 @@ fn sqlite_upgrades_legacy_signal_rows_atomically() {
             .unwrap();
         for _ in 0..2 {
             let backend = SqliteBackend::open(&path).unwrap();
+            let waits: i64 = rusqlite::Connection::open(&path).unwrap()
+                .query_row("select count(*) from active_waits where wait_id in ('legacy:3:timer','custom')", [], |r| r.get(0)).unwrap();
+            assert_eq!(waits, 2);
             let inbox = backend
                 .read_signal_inbox(durust::provider::ReadSignalInboxRequest {
                     run_id: id.clone(),

@@ -172,7 +172,64 @@ impl ActivityOptions {
         self.retry_policy.clone().unwrap_or_default()
     }
 
+    // Field order is part of the wire contract. Match JSON.stringify in
+    // activityOptionsDigest, including the integer spelling of 1.0 and 2.0.
     pub(crate) fn digest(&self) -> Result<String> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Options<'a> {
+            task_queue: &'a Option<TaskQueue>,
+            retry_policy: Policy<'a>,
+            start_to_close_timeout_ms: Option<u64>,
+            heartbeat_timeout_ms: Option<u64>,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Policy<'a> {
+            initial_interval_ms: u64,
+            max_interval_ms: u64,
+            max_attempts: u32,
+            backoff_coefficient: serde_json::Number,
+            non_retryable_error_types: &'a [String],
+        }
+        let default = RetryPolicy::none();
+        let retry = self.retry_policy.as_ref().unwrap_or(&default);
+        let coefficient = retry.backoff_coefficient;
+        // Keep sub-millisecond and out-of-range Rust-only options lossless.
+        const MAX_SAFE: u64 = (1 << 53) - 1;
+        if [self.start_to_close_timeout, self.heartbeat_timeout]
+            .into_iter()
+            .flatten()
+            .any(|d| {
+                !d.subsec_nanos().is_multiple_of(1_000_000) || d.as_millis() > u128::from(MAX_SAFE)
+            })
+            || !(1.0..=MAX_SAFE as f64).contains(&coefficient)
+            || retry.initial_interval_ms > MAX_SAFE
+            || retry.max_interval_ms > MAX_SAFE
+        {
+            return self.legacy_digest();
+        }
+        let bytes = serde_json::to_vec(&Options {
+            task_queue: &self.task_queue,
+            retry_policy: Policy {
+                initial_interval_ms: retry.initial_interval_ms,
+                max_interval_ms: retry.max_interval_ms,
+                max_attempts: retry.max_attempts,
+                backoff_coefficient: if coefficient.fract() == 0.0 {
+                    (coefficient as u64).into()
+                } else {
+                    serde_json::Number::from_f64(coefficient).expect("finite coefficient")
+                },
+                non_retryable_error_types: &retry.non_retryable_error_types,
+            },
+            start_to_close_timeout_ms: self.start_to_close_timeout.map(duration_millis_u64),
+            heartbeat_timeout_ms: self.heartbeat_timeout.map(duration_millis_u64),
+        })
+        .map_err(|err| Error::PayloadEncode(err.to_string()))?;
+        Ok(format!("sha256:{}", hex::encode(Sha256::digest(bytes))))
+    }
+
+    pub(crate) fn legacy_digest(&self) -> Result<String> {
         let bytes =
             rmp_serde::to_vec_named(self).map_err(|err| Error::PayloadEncode(err.to_string()))?;
         let mut hasher = Sha256::new();

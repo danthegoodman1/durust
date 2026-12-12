@@ -751,6 +751,8 @@ impl PostgresBackend {
                             drop constraint signals_pkey,
                             add primary key(namespace, workflow_id, signal_id);
                         drop index if exists {schema}.idx_signals_inbox;
+                        update {schema}.active_waits set wait_id = run_id || ':' || command_seq || ':' || kind
+                        where wait_id = run_id || ':' || kind || ':' || command_seq;
                     end if;
                 end $migration$;
                 create index if not exists idx_signals_inbox

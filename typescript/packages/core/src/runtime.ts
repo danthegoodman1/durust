@@ -48,7 +48,7 @@ import {
   type TimerStarted
 } from "./history.js";
 import type { HistoryEvent } from "./history.js";
-import { assertMapInputManifest } from "./map-manifest.js";
+import { assertMapInputManifest, mapInputDigest } from "./map-manifest.js";
 import { RetryPolicy, type ActivityCallOptions, type ChildWorkflowOptions } from "./options.js";
 import { decodePayload, digestBytes, encodePayload, payloadDigest, type CodecId, type PayloadRef, type SchemaAdapter } from "./payload.js";
 import { commandId, eventId, timestampMs, waitId, type CommandId, type DurableInput, type EventId, type RunId, type WaitId, type WorkflowId } from "./types.js";
@@ -2614,7 +2614,8 @@ class WorkflowRuntimeContext {
   resolveSelectWinner(
     selectCommandId: CommandId,
     readyBranches: readonly SelectReadyBranch[],
-    branchesDigest: string
+    branchesDigest: string,
+    keys: readonly string[]
   ): HotSuspendResolution<SelectRuntimeResult> {
     if (readyBranches.length === 0) {
       throw new Error("durust.select requires at least one ready branch");
@@ -2632,7 +2633,8 @@ class WorkflowRuntimeContext {
           `nondeterminism: expected select command seq ${selectCommandId.seq}, found ${replayed.selectCommandId.seq}`
         );
       }
-      if (replayed.branchesDigest !== branchesDigest) {
+      // Pre-handoff TypeScript histories used an ordered key hash.
+      if (replayed.branchesDigest !== branchesDigest && replayed.branchesDigest !== selectBranchesDigest(keys)) {
         throw new Error("nondeterminism: select branches changed");
       }
       // Replay follows the recorded decision rather than recomputing it: the
@@ -2887,6 +2889,15 @@ class WorkflowRuntimeContext {
     }
   }
 
+  #mapInputDigest(input: PayloadRef): string {
+    const recorded = this.#peekReplayEvent()?.data;
+    if ((recorded?.kind === "ActivityMapScheduled" || recorded?.kind === "ChildWorkflowMapScheduled") &&
+        recorded.scheduled.fingerprint.inputDigest?.startsWith("sha256:")) {
+      return payloadDigest(input);
+    }
+    return mapInputDigest(input);
+  }
+
   #activityMapScheduledEvent<A extends ActivityDefinition<any, any, string>>(
     activityDefinition: A,
     options: ActivityMapOptions<ActivityInput<A>>
@@ -2911,7 +2922,7 @@ class WorkflowRuntimeContext {
       const heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? null;
       const fingerprint = activityMapFingerprint(
         activityDefinition.name,
-        payloadDigest(options.inputManifest),
+        this.#mapInputDigest(options.inputManifest),
         options.resultManifest,
         options.maxInFlight,
         activityOptionsDigest({
@@ -2959,7 +2970,7 @@ class WorkflowRuntimeContext {
       const failureMode = options.failureMode ?? "FailFast";
       const fingerprint = childWorkflowMapFingerprint(
         workflowDefinition.workflowType,
-        payloadDigest(options.inputManifest),
+        this.#mapInputDigest(options.inputManifest),
         options.resultManifest,
         options.workflowIdPrefix,
         options.maxInFlight,
@@ -4127,7 +4138,8 @@ function coordinate<T>(
     }
     if (selectId !== undefined) {
       if (ready.length === 0) return { kind: "Pending" };
-      const winner = context.resolveSelectWinner(selectId, ready, selectBranchesDigest(keys));
+      const shape = `${kind === "select" ? "select" : "select_all"}:${keys.length}`;
+      const winner = context.resolveSelectWinner(selectId, ready, shape, keys);
       for (const branch of unresolved) branch.cancel();
       for (const candidate of ready) {
         if (candidate.outcome.kind === "Resolved" && candidate.outcome.value.live &&
@@ -4427,9 +4439,9 @@ function resolveTimerTimes(
 }
 
 function timerWaitId(id: CommandId): WaitId {
-  return waitId(`${id.runId}:timer:${id.seq}`);
+  return waitId(`${id.runId}:${id.seq}:timer`);
 }
 
 function signalWaitId(id: CommandId): WaitId {
-  return waitId(`${id.runId}:signal:${id.seq}`);
+  return waitId(`${id.runId}:${id.seq}:signal`);
 }

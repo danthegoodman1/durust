@@ -52,11 +52,15 @@ export function childWorkflowFingerprint(
   queue: TaskQueue | string,
   parentClosePolicy: ParentClosePolicy
 ): CommandFingerprint {
+  childWorkflowId = String(childWorkflowId);
+  queue = String(queue);
   return {
     kind: "ChildWorkflow",
     name: `${childType.name}@${childType.version}`,
     inputDigest,
-    optionsDigest: `workflow_id=${childWorkflowId}:task_queue=${queue}:parent_close_policy=${parentClosePolicy}`
+    optionsDigest: childWorkflowId.includes(":task_queue=") || queue.includes(":task_queue=")
+      ? JSON.stringify([childWorkflowId, queue, parentClosePolicy])
+      : `workflow_id=${childWorkflowId}:task_queue=${queue}:parent_close_policy=${parentClosePolicy}`
   };
 }
 
@@ -70,11 +74,17 @@ export function childWorkflowMapFingerprint(
   parentClosePolicy: ParentClosePolicy,
   failureMode: ChildWorkflowMapFailureMode
 ): CommandFingerprint {
+  resultManifestName = String(resultManifestName);
+  workflowIdPrefix = String(workflowIdPrefix);
+  queue = String(queue);
   return {
     kind: "ChildWorkflowMap",
     name: `${childType.name}@${childType.version}`,
     inputDigest: inputManifestDigest,
-    optionsDigest: `result=${resultManifestName}:prefix=${workflowIdPrefix}:max=${maxInFlight}:task_queue=${queue}:parent_close_policy=${parentClosePolicy}:failure_mode=${failureMode}`
+    optionsDigest: [resultManifestName, workflowIdPrefix, queue].some(
+      value => value.includes(":prefix=") || value.includes(":max=") || value.includes(":task_queue=")
+    ) ? JSON.stringify([resultManifestName, workflowIdPrefix, maxInFlight, queue, parentClosePolicy, failureMode])
+      : `result=${resultManifestName}:prefix=${workflowIdPrefix}:max=${maxInFlight}:task_queue=${queue}:parent_close_policy=${parentClosePolicy}:failure_mode=${failureMode}`
   };
 }
 

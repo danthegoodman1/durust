@@ -317,3 +317,228 @@ fn removed_receive() {
         );
     });
 }
+
+#[test]
+fn child_options_have_distinct_field_boundaries() {
+    let fingerprint = |id, queue| {
+        child_workflow_fingerprint(
+            inbox::workflow_type(),
+            WorkflowId::new(id),
+            "same".into(),
+            TaskQueue::new(queue),
+            ParentClosePolicy::Cancel,
+        )
+    };
+    assert_ne!(
+        fingerprint("x:task_queue=y", "z"),
+        fingerprint("x", "y:task_queue=z")
+    );
+    let map = |name: &str, prefix: &str| {
+        child_workflow_map_fingerprint(
+            inbox::workflow_type(),
+            "same".into(),
+            name.into(),
+            prefix.into(),
+            2,
+            TaskQueue::default(),
+            ParentClosePolicy::Cancel,
+            ChildWorkflowMapFailureMode::FailFast,
+        )
+    };
+    assert_ne!(map("x:prefix=y", "z"), map("x", "y:prefix=z"));
+}
+
+#[allow(unused_braces)]
+#[durust::workflow(name = "review.handoff", version = 1)]
+async fn portable(input: Input) -> Result<String> {
+    let first = if input.n == 0 {
+        durust::select! {
+            a = durust::signal::<String>("a") => { a? }
+            b = durust::signal::<String>("b") => { b? }
+        }
+    } else {
+        durust::select_all([durust::signal::<String>("a"), durust::signal::<String>("b")])
+            .await?
+            .value
+    };
+    let echoed = durust::call_activity!(value(number(3)))
+        .task_queue("echo")
+        .retry(
+            RetryPolicy::exponential()
+                .backoff_coefficient(1.5)
+                .non_retryable_error_types(["stop"]),
+        )
+        .timeout(Duration::from_secs(30))
+        .heartbeat_timeout(Duration::from_secs(10))
+        .await?;
+    let items = (1..=3)
+        .map(|n| encode_payload(&number(n)))
+        .collect::<Result<Vec<_>>>()?;
+    let handle = durust::activity_map(value)
+        .input_manifest(encode_activity_map_input_manifest(items, 2)?)
+        .task_queue("echo")
+        .result_manifest("echoes")
+        .max_in_flight(2)
+        .spawn()
+        .await?;
+    let refs = decode_activity_map_result_refs(&handle.result_manifest().await?)?;
+    let values = refs
+        .iter()
+        .map(decode_payload::<String>)
+        .collect::<Result<Vec<_>>>()?
+        .join(",");
+    durust::sleep(Duration::ZERO).await?;
+    let second = durust::signal::<String>("b").await?;
+    Ok(format!("{first}/{echoed}/{values}/{second}"))
+}
+
+async fn handoff_case<B, F, Fut>(
+    open: F,
+    store: &str,
+    codec: CodecId,
+    dynamic: u64,
+    rust_first: bool,
+) where
+    B: DurableBackend,
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = B>,
+{
+    let run = {
+        let c = Client::new(open().await);
+        let run = c
+            .start_workflow::<portable>("inbox", "default", number(dynamic))
+            .await
+            .unwrap();
+        c.signal_workflow("inbox", "a", "sa", "alpha")
+            .await
+            .unwrap();
+        run
+    };
+    for writing in [true, false] {
+        if !writing {
+            let b = open().await;
+            let h = history(&b, &run).await;
+            assert!(
+                matches!(h.last().unwrap().data, HistoryEventData::TimerStarted(_)),
+                "{h:?}"
+            );
+            assert_eq!(worker(&b, 1).run_timers_once().await.unwrap(), 1);
+            Client::new(b)
+                .signal_workflow("inbox", "b", "sb", "beta")
+                .await
+                .unwrap();
+        }
+        if writing == rust_first {
+            let mut w = Worker::builder(open().await)
+                .register_workflow(portable)
+                .register_activity(value)
+                .activity_task_queue("echo")
+                .history_chunk_events(1)
+                .build();
+            assert!(w.run_workflow_once().await.unwrap());
+            if writing {
+                assert!(w.run_activity_once().await.unwrap());
+                assert!(w.run_workflow_once().await.unwrap());
+                for _ in 0..3 {
+                    assert!(w.run_activity_once().await.unwrap());
+                }
+                assert!(w.run_workflow_once().await.unwrap());
+            }
+        } else {
+            let status = std::process::Command::new("node")
+                .arg("tests/fixtures/worker-handoff.mjs")
+                .arg(store)
+                .arg(format!("{codec:?}"))
+                .arg(if writing { "write" } else { "read" })
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
+    let h = history(&open().await, &run).await;
+    let HistoryEventData::WorkflowCompleted { result } = &h.last().unwrap().data else {
+        panic!("{h:?}")
+    };
+    assert_eq!(
+        decode_payload::<String>(result).unwrap(),
+        "alpha/xxx/x,xx,xxx/beta"
+    );
+    assert_eq!(result.codec(), codec);
+    assert_eq!(
+        h.iter()
+            .filter(|e| matches!(e.data, HistoryEventData::ActivityScheduled(_)))
+            .count(),
+        1
+    );
+}
+
+#[ignore = "requires built TypeScript packages and native modules"]
+#[test]
+fn sqlite_worker_handoff() {
+    block_on(async {
+        for codec in [CodecId::MessagePack, CodecId::Json] {
+            for dynamic in [0, 1] {
+                for rust_first in [false, true] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("handoff.db");
+                    handoff_case(
+                        || async {
+                            SqliteBackend::open_with_payload_storage(
+                                &path,
+                                PayloadStorageConfig::new().codec(codec),
+                            )
+                            .unwrap()
+                        },
+                        path.to_str().unwrap(),
+                        codec,
+                        dynamic,
+                        rust_first,
+                    )
+                    .await;
+                    let db = rusqlite::Connection::open(&path).unwrap();
+                    assert_eq!(
+                        db.query_row("select count(*) from active_waits", [], |r| r
+                            .get::<_, i64>(0))
+                            .unwrap(),
+                        0
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[cfg(feature = "postgres")]
+#[ignore = "requires Postgres, built TypeScript packages and native modules"]
+#[test]
+fn postgres_worker_handoff() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let url = std::env::var("DURUST_POSTGRES_URL").unwrap();
+            for codec in [CodecId::MessagePack, CodecId::Json] {
+                for dynamic in [0, 1] {
+                    for rust_first in [false, true] {
+                        let schema = format!(
+                            "handoff_{}_{dynamic}_{}_{rust_first}",
+                            std::process::id(),
+                            codec == CodecId::Json
+                        );
+                        let open = || async {
+                            PostgresBackend::connect_with_config(
+                                PostgresBackendConfig::new(url.clone())
+                                    .schema(schema.clone())
+                                    .payload_storage(PayloadStorageConfig::new().codec(codec)),
+                            )
+                            .await
+                            .unwrap()
+                        };
+                        handoff_case(open, &schema, codec, dynamic, rust_first).await;
+                        open().await.drop_schema().await.unwrap();
+                    }
+                }
+            }
+        });
+}

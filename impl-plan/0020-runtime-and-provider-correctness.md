@@ -343,9 +343,9 @@ Include old releases, changed choices and separator-containing names.
 | --- | --- | --- | --- |
 | Complete | Probe | 6A. Incompatible winner identity | `handoff` records a Rust two-signal select, closes SQLite and resumes in Node. Rust writes `select:2`. TypeScript hashes branch keys and rejects the run with `select branches changed`. |
 | Complete | Probe | 6B. Ambiguous child options | `ambiguous_child_identity` gives identical [fingerprints](../src/history.rs#L565) for ID and queue pairs `(x:task_queue=y, z)` and `(x, y:task_queue=z)`. |
-| Incomplete | Work | 6C. Encoding and rollout | Missing shared vectors, compatible readers, wait migration, writer rollout and removal of corresponding corpus exclusions. Compare [Rust options](../src/options.rs) with `activityOptionsDigest` in TypeScript. |
-| Incomplete | Test | 6D. Handoff and drift | Missing bidirectional restart jobs, old-history fixtures, deliberate mismatches and fingerprint cost comparisons. |
-| Incomplete | Gate | 6E. Enforce §1.2 | Missing unnormalized replay evidence and matching upgrade guidance. Reconcile obsolete tail-conflict and winning-event-ID language in §§9 and 20.1 with §§8.3 and 12. |
+| Complete | Work | 6C. Encoding and rollout | The corpus compares full retry and option fields, select shapes, literal wait IDs and map digests. Both SQL migrations convert exact legacy waits. SPEC §12.1 records the old-reader restrictions. |
+| In Progress | Test | 6D. Handoff and drift | Both SQLite and Postgres handoff tests passed all 16 combinations including paged map, retry options, clock wake, two codecs and fixed/dynamic selects. Drift and compatibility tests added. Measure command overhead in the final layer. |
+| Complete | Gate | 6E. Enforce §1.2 | Cold replay from either writer produces alpha/xxx/x,xx,xxx/beta with one scheduled activity. SQLite has zero residual waits after reopen. Old key hashes stay on TypeScript, old named MessagePack on Rust. |
 
 ## Phase 7. Bound map reads by page
 

@@ -401,7 +401,8 @@ fn postgres_schema_migration_runs_when_configured() {
             .await
             .unwrap()
             .batch_execute(&format!(
-                "drop view {schema}.current_signals;
+                "insert into {schema}.active_waits values ('legacy:signal:1','default','legacy',1,'signal','go',null);
+             drop view {schema}.current_signals;
              alter table {schema}.signals drop constraint signals_pkey, drop column workflow_id,
                 add primary key(signal_id);
              update {schema}.meta set value=6 where key='schema_version';"
@@ -423,6 +424,20 @@ fn postgres_schema_migration_runs_when_configured() {
             .unwrap()
             .unwrap();
         assert_eq!(inbox.signal_id.0, "old");
+        assert_eq!(
+            backend
+                .client()
+                .await
+                .unwrap()
+                .query_one(
+                    &format!("select wait_id from {schema}.active_waits where run_id='legacy'"),
+                    &[]
+                )
+                .await
+                .unwrap()
+                .get::<_, String>(0),
+            "legacy:1:signal"
+        );
         assert_eq!(backend.schema_version().await.unwrap(), 7);
         backend.drop_schema().await.unwrap();
     });
