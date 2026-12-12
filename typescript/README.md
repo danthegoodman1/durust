@@ -850,3 +850,14 @@ and older recorded signal consumptions remain authoritative. Joins report
 the earliest durable failure. Drain older runs that branch on the error of
 a multiply failed join before upgrading. Those histories have no marker
 that distinguishes a lexical choice from an event-ordered one.
+
+### Signal storage upgrade
+
+Deduplication is scoped to namespace, workflow ID and signal ID. Pending
+signals follow the workflow through continue-as-new in FIFO order per
+name. Only the current run can read them. Stop all old workers and writers
+before upgrading SQLite or Postgres (schema 6 to 7). Back up the database
+and open it with a single upgraded process first. Old rows whose run ID no
+longer matches a workflow stop the migration. Reconcile their run IDs
+against your delivery log or a verified backup before reopening. Restore
+the backup before downgrading. Do not run old and new writers together.

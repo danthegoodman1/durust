@@ -5895,6 +5895,26 @@ where
         .expect("workflow task");
     let command_id = durust::provider::command_id(&run_id, 1);
     let signal_payload = durust::encode_payload(&"first").unwrap();
+    // A send after the claim but before rollover stays in the same inbox.
+    let pending = "signal/can-dedup/pending";
+    client
+        .signal_workflow("wf/can-signal-dedup", "go", pending, "queued")
+        .await
+        .unwrap();
+    for (ns, id) in [("other", "wf/can-signal-dedup"), ("default", "wf/other")] {
+        let other = Client::new(backend.clone()).namespace(ns);
+        other
+            .start_workflow::<workflow>(id, "other-queue", input(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            other
+                .signal_workflow(id, "go", pending, "independent")
+                .await
+                .unwrap(),
+            durust::provider::SignalWorkflowOutcome::Accepted
+        );
+    }
     // One commit consumes the delivery and continues the run as new.
     backend
         .commit_workflow_task(
@@ -5936,12 +5956,37 @@ where
         .unwrap();
     assert_eq!(retried, durust::provider::SignalWorkflowOutcome::Duplicate);
 
+    let next = client
+        .start_workflow::<workflow>("wf/can-signal-dedup", "can-signal-workflows", input(3))
+        .await
+        .unwrap();
+    assert_ne!(next, run_id);
+    let read = |run_id| {
+        backend.read_signal_inbox(durust::provider::ReadSignalInboxRequest {
+            run_id,
+            signal_name: durust::SignalName::new("go"),
+        })
+    };
+    assert!(read(run_id).await.unwrap().is_none());
+    assert_eq!(
+        client
+            .signal_workflow("wf/can-signal-dedup", "go", pending, "queued")
+            .await
+            .unwrap(),
+        durust::provider::SignalWorkflowOutcome::Duplicate
+    );
     // The continued run is live under the same workflow id: fresh sends land.
     let fresh = client
         .signal_workflow("wf/can-signal-dedup", "go", "signal/can-dedup/next", "next")
         .await
         .unwrap();
     assert_eq!(fresh, durust::provider::SignalWorkflowOutcome::Accepted);
+    let first = read(next).await.unwrap().unwrap();
+    assert_eq!(first.signal_id.0, pending);
+    assert_eq!(
+        durust::decode_payload::<String>(&first.payload).unwrap(),
+        "queued"
+    );
 }
 
 /// Late completion and failure of an activity whose run was cancelled must be
@@ -14101,5 +14146,61 @@ fn shared_directory_gc_preserves_other_database_after_reopen() {
             durust::decode_payload::<String>(input).unwrap(),
             large_payload("workflow-input")
         );
+    });
+}
+
+#[test]
+fn sqlite_upgrades_legacy_signal_rows_atomically() {
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signals.db");
+        let client = Client::new(SqliteBackend::open(&path).unwrap());
+        let id = client
+            .start_workflow::<workflow>("owner", "default", input(1))
+            .await
+            .unwrap();
+        client
+            .signal_workflow("owner", "go", "old", "hello")
+            .await
+            .unwrap();
+        drop(client);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "drop view current_signals;
+                 alter table signals rename to previous;
+                 create table signals(signal_id text primary key, namespace text, run_id text,
+                    signal_name text, payload blob, received_sequence integer, consumed integer);
+                 insert into signals select signal_id, namespace, 'stale', signal_name, payload,
+                    received_sequence, consumed from previous;
+                 drop table previous;",
+            )
+            .unwrap();
+        }
+        let error = SqliteBackend::open(&path).unwrap_err();
+        assert!(error.to_string().contains("without a workflow owner"));
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "update signals set run_id=?1 where signal_id='old'",
+                [&id.0],
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let backend = SqliteBackend::open(&path).unwrap();
+            let inbox = backend
+                .read_signal_inbox(durust::provider::ReadSignalInboxRequest {
+                    run_id: id.clone(),
+                    signal_name: durust::SignalName::new("go"),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(inbox.signal_id.0, "old");
+            assert_eq!(
+                durust::decode_payload::<String>(&inbox.payload).unwrap(),
+                "hello"
+            );
+        }
     });
 }

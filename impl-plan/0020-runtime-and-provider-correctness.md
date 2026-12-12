@@ -212,10 +212,10 @@ replay renamed or removed receives alongside unrelated timers and activities.
 | --- | --- | --- | --- |
 | Complete | Probe | 3A. Inbox lifetime | `inbox_scope` on memory and SQLite returned `Duplicate` in another namespace. After continuation the original delivery remained readable only on the old run. A retry returned `Duplicate`. |
 | Complete | Probe | 3B. Skipped receive | `removed_receive` replaced a two-receive handler with an immediate return under the same identity. Memory committed `WorkflowCompleted` after an unmatched `SignalConsumed`. |
-| Incomplete | Decision | 3C. Delivery and deduplication scope | Missing documented compatibility policy, logical inbox key, indexes and migration in all three providers. |
-| Incomplete | Work | 3D. Match every recorded receive | Missing checks in both runtimes, including pending hydration, terminal replay and legacy select histories from phase 2. |
-| Incomplete | Test | 3E. Continuation races | Missing seeded sends, SQL reopen, namespace isolation and signal backlogs at fixed receive count. Extend `consumed_signal_dedup_survives_continue_as_new`. |
-| Incomplete | Gate | 3F. No silently lost delivery | Missing one consumption per accepted ID across runs and no commit on removed receives. |
+| Complete | Decision | 3C. Delivery and deduplication scope | `MemoryState::inbox_owner`, SQLite `init_inbox` and Postgres schema 7 bind rows to namespace and workflow. The upgrade refuses unresolved legacy owners. Both SDK guides include rollout steps. |
+| Complete | Work | 3D. Match every recorded receive | `RuntimeContext::check_received_signals` and `WorkflowRuntimeContext.toCommit` reject unmatched receives. Rust `removed_receive` and its TypeScript equivalent pass. |
+| In Progress | Test | 3E. Continuation races | Shared `consumed_signal_dedup_survives_continue_as_new` covers a send under claim, ordered pending delivery, retry and isolation. SQLite rollback and double reopen, and Postgres v6 upgrades passed. Backlog measurements follow in phase 8. |
+| Complete | Gate | 3F. No silently lost delivery | The shared provider and worker suites pass after migration. The removed-receive tests retain the original two events without a terminal commit. |
 
 ## Phase 4. Confine every commit to its claim
 

@@ -728,6 +728,18 @@ impl RuntimeContext {
             .map(|event| (event.event_id, event.event_type()))
     }
 
+    // A recorded receive is mandatory even though it was indexed by command
+    // for out-of-order replay. Other ready facts may belong to unused handles.
+    pub(crate) fn check_received_signals(&self) -> Result<()> {
+        if let Some((seq, (id, _))) = self.indexes.consumed_signals.first_key_value() {
+            return Err(Error::Nondeterminism(format!(
+                "SignalConsumed for command {} at event {id} was not replayed",
+                seq.0
+            )));
+        }
+        Ok(())
+    }
+
     /// Where loading must resume when events up to the replay target are not
     /// loaded yet, so the terminal divergence check can inspect the rest of
     /// history.
@@ -1041,6 +1053,19 @@ impl RuntimeContext {
                 None
             }
         }
+    }
+
+    fn check_offered_signal(&self, id: &CommandId, name: &SignalName) -> Result<()> {
+        if self.probing_select
+            && let Some((_, consumed)) = self.indexes.consumed_signals.get(&id.seq)
+            && consumed.fingerprint != signal_fingerprint(name.clone())
+        {
+            return Err(Error::Nondeterminism(format!(
+                "signal command fingerprint changed for command {}",
+                id.seq.0
+            )));
+        }
+        Ok(())
     }
 
     fn take_consumed_signal(&mut self, command_id: &CommandId) -> Option<SignalConsumed> {
@@ -3585,6 +3610,7 @@ where
         let command_id = runtime.next_command_id();
         let fingerprint = signal_fingerprint(self.signal_name.clone());
 
+        runtime.check_offered_signal(&command_id, &self.signal_name)?;
         if let Some(consumed) = runtime.take_consumed_signal(&command_id) {
             self.state = SignalFutureState::Done;
             return Poll::Ready(decode_consumed_signal(
@@ -3615,6 +3641,7 @@ where
         // The fingerprint is built only once something arrived: a pending
         // waiter is polled on every wake of its run, and most polls find
         // nothing.
+        runtime.check_offered_signal(command_id, &self.signal_name)?;
         if let Some(consumed) = runtime.take_consumed_signal(command_id) {
             self.state = SignalFutureState::Done;
             let fingerprint = signal_fingerprint(self.signal_name.clone());

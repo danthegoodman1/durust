@@ -5,7 +5,7 @@ import {
   signalId, workflow, workflowId
 } from "@durust/core";
 import { NativeBackend } from "@durust/native";
-import { claimActivity, readHistory, startTestWorkflow } from "@durust/testing";
+import { claimActivity, claimWorkflow, prepareWorkflowTaskCommit, readHistory, startTestWorkflow } from "@durust/testing";
 
 const quote = activity({
   name: "test.quote",
@@ -97,4 +97,34 @@ describe("durable branch order", () => {
       backend.close();
     });
   }
+});
+
+it("refuses to drop a recorded signal when replay removes a receive", async () => {
+  const old = workflow({
+    name: "test.remove", version: 1, handler: async (_: {}) => {
+      await signal<{ n: number }>("first");
+      return await signal<{ n: number }>("second");
+    }
+  });
+  const replacement = workflow({
+    name: "test.remove", version: 1, handler: async (_: {}) => ({ n: 0 })
+  });
+  const backend = NativeBackend.memory();
+  const start = await startTestWorkflow(backend, {
+    workflowId: workflowId("test"), workflowType: old.workflowType, input: encodePayload({})
+  });
+  const send = (name: string) => backend.signalWorkflow({
+    namespace: namespace(), workflowId: workflowId("test"), signalId: signalId(name), signalName: name,
+    payload: encodePayload({ n: 1 })
+  });
+  await send("first");
+  await new Worker({
+    workerId: "test", workflowTaskQueue: "workflows", backend,
+    registry: new Registry().registerWorkflow(old)
+  }).runWorkflowTaskOnce();
+  await send("second");
+  const claim = await claimWorkflow(backend, "replay", { workflowTypes: [old.workflowType] });
+  await expect(prepareWorkflowTaskCommit(replacement, {}, claim)).rejects.toThrow("SignalConsumed");
+  expect((await readHistory(backend, start.runId, 20)).events).toHaveLength(2);
+  backend.close();
 });

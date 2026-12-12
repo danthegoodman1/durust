@@ -104,15 +104,18 @@ impl MemoryBackend {
     /// in received order: what a claim carries in the TypeScript contract.
     pub fn live_signals(&self, run_id: &RunId) -> Result<Vec<SignalInboxRecord>> {
         let state = self.state.lock().expect("memory backend mutex poisoned");
+        let Some((ns, workflow)) = state.inbox_owner(run_id) else {
+            return Ok(Vec::new());
+        };
         let mut ordered = state
             .signals
             .iter()
-            .filter(|(_, signal)| signal.run_id == *run_id && !signal.consumed)
+            .filter(|((n, w, _), signal)| n == ns && w == workflow && !signal.consumed)
             .collect::<Vec<_>>();
         ordered.sort_by_key(|(_, signal)| signal.received_sequence);
         let mut seen = std::collections::BTreeSet::new();
         let mut records = Vec::new();
-        for (signal_id, signal) in ordered {
+        for ((_, _, signal_id), signal) in ordered {
             if !seen.insert(signal.signal_name.clone()) {
                 continue;
             }
@@ -317,7 +320,7 @@ struct MemoryState {
     child_workflow_maps: Table<crate::CommandId, ChildWorkflowMapRecord>,
     child_outbox: Table<String, ChildOutboxRecord>,
     waits: Table<WaitId, WaitRecord>,
-    signals: Table<SignalId, SignalRecord>,
+    signals: Table<(Namespace, WorkflowId, SignalId), SignalRecord>,
     query_projections: Table<(Namespace, WorkflowId), QueryProjectionRecord>,
     workflow_change_versions: Table<(RunId, String), WorkflowChangeVersionRecord>,
     payload_blobs: Table<String, StoredPayloadBlob>,
@@ -353,6 +356,20 @@ struct RunRecord {
     workflow_claim: Option<WorkflowClaim>,
     terminal: bool,
     parent: Option<ChildParentLink>,
+}
+
+impl MemoryState {
+    fn inbox_owner(&self, id: &RunId) -> Option<(&Namespace, &WorkflowId)> {
+        let run = self.runs.get(id)?;
+        // Closed runs retain their inbox except where continuation transferred
+        // it to the successor. Borrowing this pair keeps empty polls allocation-free.
+        if run.history.back().is_some_and(|event| {
+            matches!(event.data, HistoryEventData::WorkflowContinuedAsNew { .. })
+        }) {
+            return None;
+        }
+        Some((&run.namespace, &run.workflow_id))
+    }
 }
 
 impl RunRecord {
@@ -457,7 +474,6 @@ struct ChildWorkflowMapRecord {
 
 #[derive(Clone)]
 struct SignalRecord {
-    run_id: RunId,
     signal_name: crate::SignalName,
     payload: crate::PayloadRef,
     received_sequence: u64,
@@ -1020,10 +1036,11 @@ impl DurableBackend for MemoryBackend {
             state.waits.insert(wait.wait_id.clone(), wait);
         }
         for signal_id in consume_signals {
-            if let Some(signal) = state.signals.get_mut(&signal_id)
-                && signal.run_id == claim.run_id
-            {
-                signal.consumed = true;
+            if let Some(run) = state.runs.get(&claim.run_id) {
+                let key = (run.namespace.clone(), run.workflow_id.clone(), signal_id);
+                if let Some(signal) = state.signals.get_mut(&key) {
+                    signal.consumed = true;
+                }
             }
         }
         for wait_id in delete_waits {
@@ -1059,11 +1076,16 @@ impl DurableBackend for MemoryBackend {
         let signal_wait_ready = state.waits.values().any(|wait| {
             wait.run_id == claim.run_id
                 && wait.kind == WaitKind::Signal
-                && state.signals.values().any(|signal| {
-                    signal.run_id == wait.run_id
-                        && signal.signal_name.0 == wait.key
-                        && !signal.consumed
-                })
+                && state
+                    .inbox_owner(&wait.run_id)
+                    .is_some_and(|(ns, workflow)| {
+                        state.signals.iter().any(|((n, w, _), signal)| {
+                            n == ns
+                                && w == workflow
+                                && signal.signal_name.0 == wait.key
+                                && !signal.consumed
+                        })
+                    })
         });
         let terminal_after_commit = state.runs.get(&claim.run_id).is_none_or(|run| run.terminal);
         // An empty map completed at descriptor creation is the one same-commit
@@ -1151,7 +1173,12 @@ impl DurableBackend for MemoryBackend {
         req: SignalWorkflowRequest,
     ) -> BoxFuture<'static, Result<SignalWorkflowOutcome>> {
         let mut state = self.transaction();
-        if state.signals.contains_key(&req.signal_id) {
+        let key = (
+            req.namespace.clone(),
+            req.workflow_id.clone(),
+            req.signal_id.clone(),
+        );
+        if state.signals.contains_key(&key) {
             return Box::pin(ready(Ok(SignalWorkflowOutcome::Duplicate)));
         }
         let Some(run_id) = state
@@ -1172,9 +1199,8 @@ impl DurableBackend for MemoryBackend {
         state.next_signal_sequence += 1;
         let received_sequence = state.next_signal_sequence;
         state.signals.insert(
-            req.signal_id.clone(),
+            key,
             SignalRecord {
-                run_id: run_id.clone(),
                 signal_name: req.signal_name.clone(),
                 payload,
                 received_sequence,
@@ -1202,16 +1228,20 @@ impl DurableBackend for MemoryBackend {
         req: ReadSignalInboxRequest,
     ) -> BoxFuture<'static, Result<Option<SignalInboxRecord>>> {
         let state = self.state.lock().expect("memory backend mutex poisoned");
+        let Some((ns, workflow)) = state.inbox_owner(&req.run_id) else {
+            return Box::pin(ready(Ok(None)));
+        };
         let signal = state
             .signals
             .iter()
-            .filter(|(_, signal)| {
-                signal.run_id == req.run_id
+            .filter(|((n, w, _), signal)| {
+                n == ns
+                    && w == workflow
                     && signal.signal_name == req.signal_name
                     && !signal.consumed
             })
             .min_by_key(|(_, signal)| signal.received_sequence)
-            .map(|(signal_id, signal)| {
+            .map(|((_, _, signal_id), signal)| {
                 let payload = hydrate_payload_from_storage(&state, signal.payload.clone())?;
                 Ok(SignalInboxRecord {
                     signal_id: signal_id.clone(),
@@ -2150,9 +2180,12 @@ fn cleanup_run_operational_state(
     if cleanup.deletes_consumed_signals() {
         // Unconsumed deliveries stay readable through the inbox after the run
         // closes; only the consumed dedup records go.
-        state
-            .signals
-            .retain(|_, signal| !(signal.consumed && &signal.run_id == run_id));
+        if let Some(run) = state.runs.get(run_id) {
+            let (ns, workflow) = (&run.namespace, &run.workflow_id);
+            state
+                .signals
+                .retain(|(n, w, _), signal| !(signal.consumed && n == ns && w == workflow));
+        }
     }
 }
 

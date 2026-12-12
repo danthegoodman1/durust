@@ -2809,6 +2809,10 @@ class WorkflowRuntimeContext {
     // once loading has finished, so "recorded command left unconsumed" is now
     // decidable and the run does not commit a terminal event that history
     // contradicts.
+    if (this.#signalConsumptions.size > 0) {
+      const first = this.#signalConsumptions.values().next().value;
+      throw new Error(`nondeterminism: SignalConsumed at event ${first?.eventId} was not replayed`);
+    }
     const pendingTerminal = this.#pendingTerminalReplayCheck;
     if (pendingTerminal !== null) {
       this.#pendingTerminalReplayCheck = null;

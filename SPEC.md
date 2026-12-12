@@ -2130,6 +2130,19 @@ If a workflow task was concurrently running against the previous tail, its commi
 
 ## 10.1 Signal send
 
+The durable identity of a delivery is (namespace, workflow ID, signal ID).
+The current run reads the logical inbox in received order. Continue-as-new
+switches the current run atomically without rewriting any inbox row. Each
+consumption stays in the journal of the consuming run. Every recorded
+receive must match before a task can publish its commit. Final close retains
+undelivered signals and drops consumed deduplication rows (§19.1).
+
+Stop old writers before opening an older SQLite database or Postgres v6
+schema for upgrade. An old signal whose run no longer identifies a workflow
+requires operator reconciliation from a backup or delivery log. The upgrade
+fails atomically in this case. Never infer ownership from a signal name or
+delivery order.
+
 External signal send writes to durable inbox:
 
 ```text

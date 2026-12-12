@@ -218,7 +218,7 @@ impl SqliteBackend {
         let mut stmt = conn
             .prepare(
                 "select signal_id, signal_name, payload
-                 from signals
+                 from current_signals
                  where run_id = ?1 and consumed = 0
                  order by received_sequence asc",
             )
@@ -833,7 +833,7 @@ impl DurableBackend for SqliteBackend {
             }
             for signal_id in batch.consume_signals {
                 tx.execute(
-                    "update signals set consumed = 1 where signal_id = ?1 and run_id = ?2",
+                    "update signals set consumed = 1 where signal_id = ?1 and (namespace,workflow_id) = (select namespace,workflow_id from workflow_instances where run_id=?2)",
                     params![signal_id.0, claim.run_id.0],
                 )
                 .map_err(sqlite_error)?;
@@ -997,8 +997,8 @@ impl DurableBackend for SqliteBackend {
                 .map_err(sqlite_error)?;
             let duplicate = tx
                 .query_row(
-                    "select 1 from signals where signal_id = ?1 limit 1",
-                    params![req.signal_id.0],
+                    "select 1 from signals where namespace=?1 and workflow_id=?2 and signal_id=?3",
+                    params![req.namespace.0, req.workflow_id.0, req.signal_id.0],
                     |_| Ok(()),
                 )
                 .optional()
@@ -1033,8 +1033,8 @@ impl DurableBackend for SqliteBackend {
                 .map_err(|err| Error::PayloadEncode(err.to_string()))?;
             tx.execute(
                 "insert into signals
-                 (signal_id, namespace, run_id, signal_name, payload, received_sequence, consumed)
-                 values (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                 (signal_id, namespace, run_id, signal_name, payload, received_sequence, consumed, workflow_id)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
                 params![
                     req.signal_id.0,
                     req.namespace.0,
@@ -1042,6 +1042,7 @@ impl DurableBackend for SqliteBackend {
                     req.signal_name.0,
                     payload,
                     received_sequence,
+                    req.workflow_id.0,
                 ],
             )
             .map_err(sqlite_error)?;
@@ -1071,7 +1072,7 @@ impl DurableBackend for SqliteBackend {
             let record = conn
                 .query_row(
                     "select signal_id, signal_name, payload
-                     from signals
+                     from current_signals
                      where run_id = ?1 and signal_name = ?2 and consumed = 0
                      order by received_sequence asc
                      limit 1",
@@ -3030,6 +3031,68 @@ fn missing_activity_outcome(conn: &Connection, activity_id: &ActivityId) -> Resu
     }
 }
 
+// The run that accepted a signal is historical metadata. Only the current
+// workflow instance may read or consume the logical inbox.
+fn init_inbox(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+    let legacy = tx.query_row(
+        "select exists(select 1 from pragma_table_info('signals') where name='signal_id' and pk=1)",
+        [], |r| r.get::<_,bool>(0)
+    ).map_err(sqlite_error)?;
+    if legacy {
+        let orphan = tx
+            .query_row(
+                "select exists(select 1 from signals s left join workflow_instances w
+                on w.run_id=s.run_id and w.namespace=s.namespace where w.workflow_id is null)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(sqlite_error)?;
+        if orphan {
+            return Err(Error::Backend(
+                "legacy signals without a workflow owner. Reconcile old run IDs before upgrade"
+                    .into(),
+            ));
+        }
+        tx.execute_batch("alter table signals rename to legacy_signals")
+            .map_err(sqlite_error)?;
+    }
+    tx.execute_batch(
+        "create table if not exists signals (
+            signal_id text not null,
+            namespace text not null,
+            workflow_id text not null,
+            run_id text not null,
+            signal_name text not null,
+            payload blob not null,
+            received_sequence integer not null,
+            consumed integer not null,
+            primary key(namespace, workflow_id, signal_id)
+        );",
+    )
+    .map_err(sqlite_error)?;
+    if legacy {
+        tx.execute_batch(
+            "insert into signals
+             select s.signal_id, s.namespace, w.workflow_id, s.run_id, s.signal_name, s.payload,
+                    s.received_sequence, s.consumed
+             from legacy_signals s join workflow_instances w
+                on w.run_id=s.run_id and w.namespace=s.namespace;
+             drop table legacy_signals;",
+        )
+        .map_err(sqlite_error)?;
+    }
+    tx.execute_batch(
+        "create index if not exists idx_signals_inbox
+            on signals(namespace, workflow_id, signal_name, consumed, received_sequence);
+         create view if not exists current_signals as
+            select w.run_id, s.signal_id, s.signal_name, s.payload, s.consumed, s.received_sequence
+            from workflow_instances w join signals s using(namespace, workflow_id);",
+    )
+    .map_err(sqlite_error)?;
+    tx.commit().map_err(sqlite_error)
+}
+
 fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
@@ -3192,18 +3255,6 @@ fn init_schema(conn: &Connection) -> Result<()> {
         create index if not exists idx_active_waits_signal
             on active_waits(run_id, kind, wait_key);
 
-        create table if not exists signals (
-            signal_id text primary key,
-            namespace text not null,
-            run_id text not null,
-            signal_name text not null,
-            payload blob not null,
-            received_sequence integer not null,
-            consumed integer not null
-        );
-
-        create index if not exists idx_signals_inbox
-            on signals(run_id, signal_name, consumed, received_sequence);
 
         create index if not exists idx_activity_tasks_timeout_due
             on activity_tasks(namespace, completed, timeout_at_ms, activity_id);
@@ -3218,6 +3269,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
         ",
     )
     .map_err(sqlite_error)?;
+    init_inbox(conn)?;
     ensure_column(
         conn,
         "workflow_instances",
@@ -3389,7 +3441,7 @@ fn signal_wait_ready(tx: &Transaction<'_>, run_id: &RunId) -> Result<bool> {
         .query_row(
             "select 1
              from active_waits w
-             join signals s on s.run_id = w.run_id
+             join current_signals s on s.run_id = w.run_id
                 and s.signal_name = w.wait_key
                 and s.consumed = 0
              where w.run_id = ?1 and w.kind = ?2
@@ -3453,7 +3505,7 @@ fn cleanup_run_operational_state(
         // Unconsumed deliveries stay readable through the inbox after the run
         // closes; only the consumed dedup rows go.
         tx.execute(
-            "delete from signals where run_id = ?1 and consumed = 1",
+            "delete from signals where (namespace,workflow_id) = (select namespace,workflow_id from workflow_instances where run_id=?1) and consumed = 1",
             params![run_id.0],
         )
         .map_err(sqlite_error)?;

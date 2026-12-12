@@ -2075,6 +2075,9 @@ where
             self.reject_terminal_with_unreplayed_command_events(&claimed, &mut context)
                 .await?;
         }
+        if !matches!(&poll, Poll::Ready(Err(err)) if fails_workflow_task_without_committing(err)) {
+            context.check_received_signals()?;
+        }
         let next_command_seq = context.next_command_seq();
         let unconsumed_indexes = context.take_unconsumed_ready_event_indexes();
         let parts = context.into_commit_parts();

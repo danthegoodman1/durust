@@ -264,3 +264,56 @@ fn losing_signal() {
         probe_inbox(SqliteBackend::open(dir.path().join("inbox.db")).unwrap()).await;
     });
 }
+
+#[durust::workflow(name = "review.removal", version = 1)]
+async fn old_signal(_: Input) -> Result<String> {
+    let a = durust::signal::<String>("first").await?;
+    durust::signal::<String>("second").await?;
+    Ok(a)
+}
+
+#[durust::workflow(name = "review.removal", version = 1)]
+async fn new_signal(_: Input) -> Result<String> {
+    Ok("skipped".to_owned())
+}
+
+#[test]
+fn removed_receive() {
+    block_on(async {
+        let b = MemoryBackend::new();
+        let c = Client::new(b.clone());
+        let run = c
+            .start_workflow::<old_signal>("test", "default", number(0))
+            .await
+            .unwrap();
+        c.signal_workflow("test", "first", "one", "first")
+            .await
+            .unwrap();
+        Worker::builder(b.clone())
+            .register_workflow(old_signal)
+            .build()
+            .run_workflow_once()
+            .await
+            .unwrap();
+        c.signal_workflow("test", "second", "two", "second")
+            .await
+            .unwrap();
+        let result = Worker::builder(b.clone())
+            .register_workflow(new_signal)
+            .build()
+            .run_workflow_once()
+            .await;
+        assert!(matches!(result, Err(Error::Nondeterminism(m)) if m.contains("SignalConsumed")));
+        assert_eq!(
+            history(&b, &run)
+                .await
+                .iter()
+                .map(|e| e.event_type())
+                .collect::<Vec<_>>(),
+            vec![
+                HistoryEventType::WorkflowStarted,
+                HistoryEventType::SignalConsumed,
+            ]
+        );
+    });
+}

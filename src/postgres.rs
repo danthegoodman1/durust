@@ -104,7 +104,7 @@ const EMPTY_MAP_REPAIR_MARKER: &str = "empty_map_repair_done";
 /// count is where an operator finds out that it did not.
 const EMPTY_MAP_REPAIR_SKIPPED: &str = "empty_map_repair_skipped";
 
-const POSTGRES_SCHEMA_VERSION: i64 = 6;
+const POSTGRES_SCHEMA_VERSION: i64 = 7;
 const DEFAULT_SCHEMA: &str = "durust";
 const DEFAULT_MAX_POOL_SIZE: usize = 16;
 const DEFAULT_LOGICAL_SHARDS: u32 = 1;
@@ -502,6 +502,7 @@ impl PostgresBackend {
         let empty_map_repair_done = meta_value(EMPTY_MAP_REPAIR_MARKER).unwrap_or(0) > 0;
         let existing = meta_value("schema_version");
         if let Some(version) = existing
+            && version != 6
             && version != POSTGRES_SCHEMA_VERSION
         {
             return Err(Error::Backend(format!(
@@ -725,17 +726,38 @@ impl PostgresBackend {
                     where parent_run_id is not null;
 
                 create table if not exists {schema}.signals (
-                    signal_id text primary key,
+                    signal_id text not null,
+                    workflow_id text not null,
                     namespace text not null,
                     run_id text not null,
                     signal_name text not null,
                     payload bytea not null,
                     received_sequence bigint not null,
-                    consumed boolean not null
+                    consumed boolean not null,
+                    primary key(namespace, workflow_id, signal_id)
                 );
 
+                do $migration$
+                begin
+                    if (select value from {schema}.meta where key='schema_version') = 6 then
+                        alter table {schema}.signals add column workflow_id text;
+                        update {schema}.signals s set workflow_id=w.workflow_id
+                          from {schema}.workflow_instances w
+                          where s.run_id=w.run_id and s.namespace=w.namespace;
+                        if exists (select 1 from {schema}.signals where workflow_id is null) then
+                            raise exception 'legacy signals without a workflow owner. Reconcile old run IDs before upgrade';
+                        end if;
+                        alter table {schema}.signals alter column workflow_id set not null,
+                            drop constraint signals_pkey,
+                            add primary key(namespace, workflow_id, signal_id);
+                        drop index if exists {schema}.idx_signals_inbox;
+                    end if;
+                end $migration$;
                 create index if not exists idx_signals_inbox
-                    on {schema}.signals(run_id, signal_name, consumed, received_sequence);
+                    on {schema}.signals(namespace, workflow_id, signal_name, consumed, received_sequence);
+                create or replace view {schema}.current_signals as
+                    select w.run_id, s.signal_id, s.signal_name, s.payload, s.consumed, s.received_sequence
+                    from {schema}.workflow_instances w join {schema}.signals s using(namespace, workflow_id);
 
                 create index if not exists idx_activity_tasks_timeout_due
                     on {schema}.activity_tasks(namespace, completed, timeout_at_ms, activity_id);
@@ -3122,7 +3144,7 @@ impl PostgresBackend {
         for signal_id in batch.consume_signals {
             tx.execute(
                 &format!(
-                    "update {schema}.signals set consumed = true where signal_id = $1 and run_id = $2"
+                    "update {schema}.signals set consumed = true where signal_id = $1 and (namespace,workflow_id) = (select namespace,workflow_id from {schema}.workflow_instances where run_id=$2)"
                 ),
                 &[&signal_id.0, &claim.run_id.0],
             )
@@ -3240,8 +3262,8 @@ impl PostgresBackend {
         let schema = self.schema_sql();
         if tx
             .query_opt(
-                &format!("select 1 from {schema}.signals where signal_id = $1 limit 1"),
-                &[&req.signal_id.0],
+                &format!("select 1 from {schema}.signals where namespace=$1 and workflow_id=$2 and signal_id=$3"),
+                &[&req.namespace.0, &req.workflow_id.0, &req.signal_id.0],
             )
             .await
             .map_err(postgres_error)?
@@ -3282,9 +3304,9 @@ impl PostgresBackend {
             .execute(
                 &format!(
                     "insert into {schema}.signals
-                     (signal_id, namespace, run_id, signal_name, payload, received_sequence, consumed)
-                     values ($1, $2, $3, $4, $5, $6, false)
-                     on conflict (signal_id) do nothing"
+                     (signal_id, namespace, run_id, signal_name, payload, received_sequence, consumed, workflow_id)
+                     values ($1, $2, $3, $4, $5, $6, false, $7)
+                     on conflict (namespace, workflow_id, signal_id) do nothing"
                 ),
                 &[
                     &req.signal_id.0,
@@ -3293,6 +3315,7 @@ impl PostgresBackend {
                     &req.signal_name.0,
                     &payload,
                     &i64::try_from(received_sequence).unwrap_or(i64::MAX),
+                    &req.workflow_id.0,
                 ],
             )
             .await
@@ -3335,7 +3358,7 @@ impl PostgresBackend {
                 .query(
                     &format!(
                         "select signal_id, signal_name, payload
-                         from {schema}.signals
+                         from {schema}.current_signals
                          where run_id = $1 and consumed = false
                          order by received_sequence asc"
                     ),
@@ -3374,7 +3397,7 @@ impl PostgresBackend {
                 .query_opt(
                     &format!(
                         "select signal_id, signal_name, payload
-                         from {schema}.signals
+                         from {schema}.current_signals
                          where run_id = $1 and signal_name = $2 and consumed = false
                          order by received_sequence asc
                          limit 1"
@@ -3439,7 +3462,7 @@ impl PostgresBackend {
                          from requests
                          left join lateral (
                              select signal_id, signal_name, payload
-                             from {schema}.signals
+                             from {schema}.current_signals
                              where run_id = requests.run_id
                                and signal_name = requests.signal_name
                                and consumed = false
@@ -5918,7 +5941,7 @@ async fn signal_wait_ready(tx: &Transaction<'_>, schema: &str, run_id: &RunId) -
             &format!(
                 "select 1
                  from {schema}.active_waits w
-                 join {schema}.signals s on s.run_id = w.run_id
+                 join {schema}.current_signals s on s.run_id = w.run_id
                     and s.signal_name = w.wait_key
                     and s.consumed = false
                  where w.run_id = $1 and w.kind = $2
@@ -5946,7 +5969,7 @@ async fn signal_wait_ready_run_ids(
             &format!(
                 "select distinct w.run_id
                  from {schema}.active_waits w
-                 join {schema}.signals s on s.run_id = w.run_id
+                 join {schema}.current_signals s on s.run_id = w.run_id
                     and s.signal_name = w.wait_key
                     and s.consumed = false
                  where w.run_id = any($1::text[]) and w.kind = $2"
@@ -6039,8 +6062,8 @@ async fn cleanup_runs_operational_state_tx(
         // closes; only the consumed dedup rows go.
         tx.execute(
             &format!(
-                "delete from {schema}.signals
-                 where run_id = any($1::text[]) and consumed = true"
+                "delete from {schema}.signals s using {schema}.workflow_instances i
+                 where i.run_id = any($1::text[]) and s.namespace=i.namespace and s.workflow_id=i.workflow_id and s.consumed = true"
             ),
             &[&run_id_values],
         )
@@ -6975,7 +6998,8 @@ async fn mark_signal_rows_consumed_for_simple_commits_tx(
         &format!(
             "update {schema}.signals as signals set consumed = true
              from unnest($1::text[], $2::text[]) as fence(signal_id, run_id)
-             where signals.signal_id = fence.signal_id and signals.run_id = fence.run_id"
+             join {schema}.workflow_instances i on i.run_id=fence.run_id
+             where signals.signal_id=fence.signal_id and signals.namespace=i.namespace and signals.workflow_id=i.workflow_id"
         ),
         &[&signal_ids, &run_ids],
     )

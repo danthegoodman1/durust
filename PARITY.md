@@ -24,6 +24,13 @@ Rust `tests/coordination.rs` and TypeScript `coordination.test.ts` exercise
 fixed and dynamic races and joins. They cover competing successes and
 failures, cache eviction and preservation of a losing live signal.
 
+## Signal ownership (0020)
+
+The Rust shared conformance case `consumed_signal_dedup_survives_continue_as_new`
+covers pending deliveries and independent owners. Rust `removed_receive` and
+the TypeScript coordination suite check rejection of a missing receive
+before publication.
+
 ## How to read this
 
 - **Both** means a named test exists in each language and asserts that

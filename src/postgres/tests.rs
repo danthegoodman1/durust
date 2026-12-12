@@ -378,12 +378,52 @@ fn postgres_schema_migration_runs_when_configured() {
         };
         let schema = test_schema("schema_migration");
         let backend = PostgresBackend::connect_with_config(
-            PostgresBackendConfig::new(url).schema(schema.clone()),
+            PostgresBackendConfig::new(url.clone()).schema(schema.clone()),
         )
         .await
         .unwrap();
         assert_eq!(backend.schema(), schema);
-        assert_eq!(backend.schema_version().await.unwrap(), 6);
+        assert_eq!(backend.schema_version().await.unwrap(), 7);
+        let run = start_and_claim_for_terminal_guard(&backend, "migration", "migration").await;
+        backend
+            .signal_workflow(crate::SignalWorkflowRequest {
+                namespace: Namespace::default(),
+                workflow_id: crate::WorkflowId::new("migration"),
+                signal_id: crate::SignalId::new("old"),
+                signal_name: crate::SignalName::new("gate"),
+                payload: crate::encode_payload(&42u64).unwrap(),
+            })
+            .await
+            .unwrap();
+        // Recreate the v6 global signal key while retaining a real accepted delivery.
+        backend
+            .client()
+            .await
+            .unwrap()
+            .batch_execute(&format!(
+                "drop view {schema}.current_signals;
+             alter table {schema}.signals drop constraint signals_pkey, drop column workflow_id,
+                add primary key(signal_id);
+             update {schema}.meta set value=6 where key='schema_version';"
+            ))
+            .await
+            .unwrap();
+        drop(backend);
+        let backend = PostgresBackend::connect_with_config(
+            PostgresBackendConfig::new(url).schema(schema.clone()),
+        )
+        .await
+        .unwrap();
+        let inbox = backend
+            .read_signal_inbox(crate::ReadSignalInboxRequest {
+                run_id: run.run_id,
+                signal_name: crate::SignalName::new("gate"),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inbox.signal_id.0, "old");
+        assert_eq!(backend.schema_version().await.unwrap(), 7);
         backend.drop_schema().await.unwrap();
     });
 }
