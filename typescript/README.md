@@ -841,3 +841,12 @@ facade without its addon.
 Package dry-run validation is wired into `npm run check`; it verifies that
 publishable packages include only intended built JS, declaration files, source
 maps, JSON assets, package metadata, and allowed root docs.
+
+### Coordination during upgrades
+
+A race compares successful and failed durable facts by event ID and then
+branch order. Only its winning live signal is consumed. Recorded winners
+and older recorded signal consumptions remain authoritative. Joins report
+the earliest durable failure. Drain older runs that branch on the error of
+a multiply failed join before upgrading. Those histories have no marker
+that distinguishes a lexical choice from an event-ordered one.

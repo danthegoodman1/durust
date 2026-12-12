@@ -432,6 +432,7 @@ fn expand_join(input: JoinInput) -> syn::Result<proc_macro2::TokenStream> {
             .map(|(future_var, output_var)| {
                 quote! {
                     if #output_var.is_none() {
+                        ::durust::__durust_select_clear_ready_event_id();
                         match ::std::future::Future::poll(
                             ::std::pin::Pin::new(&mut #future_var),
                             __durust_cx,
@@ -441,9 +442,7 @@ fn expand_join(input: JoinInput) -> syn::Result<proc_macro2::TokenStream> {
                                 __durust_join_made_progress = true;
                             }
                             ::std::task::Poll::Ready(::std::result::Result::Err(__durust_join_err)) => {
-                                if __durust_join_first_error.is_none() {
-                                    __durust_join_first_error = ::std::option::Option::Some(__durust_join_err);
-                                }
+                                ::durust::__durust_join_error(&mut __durust_join_first_error, __durust_join_err);
                                 __durust_join_made_progress = true;
                             }
                             ::std::task::Poll::Pending => {}
@@ -476,7 +475,8 @@ fn expand_join(input: JoinInput) -> syn::Result<proc_macro2::TokenStream> {
                 let mut __durust_join_made_progress = false;
                 let mut __durust_join_first_error = ::std::option::Option::None;
                 #(#poll_branches)*
-                if let ::std::option::Option::Some(__durust_join_err) = __durust_join_first_error {
+                if let ::std::option::Option::Some((_, __durust_join_err)) = __durust_join_first_error {
+                    #(::durust::DurableJoinBranch::__durust_release_wait(&#future_vars);)*
                     return ::std::task::Poll::Ready(::std::result::Result::Err(__durust_join_err));
                 }
                 if true #(&& #output_ready)* {
@@ -539,90 +539,39 @@ fn expand_select(input: SelectInput) -> syn::Result<proc_macro2::TokenStream> {
         })
         .collect::<Vec<_>>();
 
-    let poll_branches =
-        future_vars
-            .iter()
-            .zip(output_vars.iter())
-            .map(|(future_var, output_var)| {
-                quote! {
-                    if #output_var.is_none() {
-                        ::durust::__durust_select_clear_ready_event_id();
-                        match ::std::future::Future::poll(
-                            ::std::pin::Pin::new(&mut #future_var),
-                            __durust_cx,
-                        ) {
-                            ::std::task::Poll::Ready(::std::result::Result::Ok(__durust_select_value)) => {
-                                let __durust_select_event_id =
-                                    ::durust::__durust_select_take_ready_event_id()
-                                        .unwrap_or(::durust::EventId::ZERO);
-                                #output_var = ::std::option::Option::Some((
-                                    __durust_select_event_id,
-                                    ::std::result::Result::Ok(__durust_select_value),
-                                ));
-                            }
-                            ::std::task::Poll::Ready(::std::result::Result::Err(__durust_select_err)) => {
-                                if let ::std::option::Option::Some(__durust_select_event_id) =
-                                    ::durust::__durust_select_take_ready_event_id()
-                                {
-                                    #output_var = ::std::option::Option::Some((
-                                        __durust_select_event_id,
-                                        ::std::result::Result::Err(__durust_select_err),
-                                    ));
-                                } else {
-                                    return ::std::task::Poll::Ready(
-                                        ::std::result::Result::Err(__durust_select_err),
-                                    );
-                                }
-                            }
-                            ::std::task::Poll::Pending => {}
-                        }
-                    }
-                }
-            })
-            .collect::<Vec<_>>();
-    let select_ready =
-        output_vars
-            .iter()
-            .zip(branch_ordinals.iter())
-            .map(|(output_var, branch_ordinal)| {
-                quote! {
-                    if let ::std::option::Option::Some((__durust_select_event_id, _)) =
-                        #output_var.as_ref()
-                    {
-                        match __durust_select_live_choice {
-                            ::std::option::Option::Some((
-                                __durust_select_choice_ordinal,
-                                __durust_select_choice_event_id,
-                            )) if (__durust_select_choice_event_id, __durust_select_choice_ordinal)
-                                <= (*__durust_select_event_id, #branch_ordinal) => {}
-                            _ => {
-                                __durust_select_live_choice =
-                                    ::std::option::Option::Some((#branch_ordinal, *__durust_select_event_id));
-                            }
-                        }
-                    }
-                }
-            })
-            .collect::<Vec<_>>();
-    let select_branch_ready = output_vars
+    let poll_branches = future_vars
         .iter()
-        .zip(branch_ordinals.iter())
-        .map(|(output_var, branch_ordinal)| {
-            quote! { #branch_ordinal => #output_var.is_some(), }
-        })
-        .collect::<Vec<_>>();
-    let cancel_losers = future_vars
-        .iter()
-        .zip(output_vars.iter())
-        .zip(branch_ordinals.iter())
-        .map(|((future_var, output_var), branch_ordinal)| {
+        .zip(&output_vars)
+        .zip(&branch_ordinals)
+        .map(|((branch, output), ordinal)| {
             quote! {
-                if __durust_select_branch_ordinal != #branch_ordinal && #output_var.is_none() {
-                    ::durust::DurableSelectBranch::__durust_cancel_branch(&#future_var);
+                __durust_select.probe(#ordinal, &mut #branch, __durust_cx, &mut #output)?;
+            }
+        });
+    let observe = future_vars
+        .iter()
+        .zip(&output_vars)
+        .zip(&branch_ordinals)
+        .map(|((branch, output), ordinal)| {
+            quote! {
+                #ordinal if #output.is_none() => {
+                    let ::std::task::Poll::Ready(__durust_select_value) = ::std::future::Future::poll(
+                        ::std::pin::Pin::new(&mut #branch), __durust_cx
+                    ) else { return ::std::task::Poll::Pending; };
+                    #output = ::std::option::Option::Some(__durust_select_value);
                 }
             }
-        })
-        .collect::<Vec<_>>();
+        });
+    let cancel_losers = future_vars
+        .iter()
+        .zip(&branch_ordinals)
+        .map(|(branch, ordinal)| {
+            quote! {
+                if __durust_select_branch_ordinal != #ordinal {
+                    __durust_select.cancel_loser(#ordinal, &#branch);
+                }
+            }
+        });
     let match_arms = branch_ordinals
         .iter()
         .zip(patterns.iter())
@@ -633,7 +582,7 @@ fn expand_select(input: SelectInput) -> syn::Result<proc_macro2::TokenStream> {
             |((((branch_ordinal, pattern), output_var), output_message), body)| {
                 quote! {
                     #branch_ordinal => {
-                        let (_, #pattern) = #output_var.take().expect(#output_message);
+                        let #pattern = #output_var.take().expect(#output_message);
                         #body
                     }
                 }
@@ -644,39 +593,21 @@ fn expand_select(input: SelectInput) -> syn::Result<proc_macro2::TokenStream> {
     Ok(quote! {{
         #(let mut #future_vars = #futures;)*
         #(let mut #output_vars = ::std::option::Option::None;)*
-        let mut __durust_select_command_id = ::std::option::Option::None;
+        let mut __durust_select = ::durust::__DurustSelect::default();
         let __durust_select_branch_ordinal = ::std::future::poll_fn(|__durust_cx| {
-            ::durust::__durust_select_ensure_command_id(&mut __durust_select_command_id);
+            __durust_select.begin();
             #(#poll_branches)*
-
-            let mut __durust_select_live_choice:
-                ::std::option::Option<(u32, ::durust::EventId)> = ::std::option::Option::None;
-            #(#select_ready)*
-            let __durust_select_command_id = __durust_select_command_id
-                .as_ref()
-                .expect("select command id initialized");
-            match ::durust::__durust_select_resolve(
-                __durust_select_command_id,
-                #branch_digest,
-                |__durust_select_ordinal| match __durust_select_ordinal {
-                    #(#select_branch_ready)*
-                    _ => false,
-                },
-                __durust_select_live_choice.map(|(__durust_select_ordinal, _)| __durust_select_ordinal),
-            ) {
-                ::std::task::Poll::Ready(::std::result::Result::Ok(
-                    __durust_select_branch_ordinal,
-                )) => {
-                    #(#cancel_losers)*
-                    ::std::task::Poll::Ready(::std::result::Result::Ok(
-                        __durust_select_branch_ordinal,
-                    ))
-                }
-                ::std::task::Poll::Ready(::std::result::Result::Err(__durust_select_err)) => {
-                    ::std::task::Poll::Ready(::std::result::Result::Err(__durust_select_err))
-                }
-                ::std::task::Poll::Pending => ::std::task::Poll::Pending,
+            let ::std::task::Poll::Ready(__durust_select_branch_ordinal) =
+                __durust_select.choose(#branch_digest)? else {
+                return ::std::task::Poll::Pending;
+            };
+            match __durust_select_branch_ordinal {
+                #(#observe)*
+                _ => {}
             }
+            __durust_select.finish(__durust_select_branch_ordinal, #branch_digest);
+            #(#cancel_losers)*
+            ::std::task::Poll::Ready(::durust::Result::Ok(__durust_select_branch_ordinal))
         })
         .await?;
 

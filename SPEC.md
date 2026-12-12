@@ -3242,6 +3242,20 @@ after its parent closes.
 
 ## 20.1 Bounded coordination
 
+Successful and failed durable completions both enter a race in event ID
+order, then branch order. A recorded winner is authoritative even when
+other completions arrived during the original claim. Register all branches
+before observing the winning payload. A live inbox offer comes after
+recorded events. Consume only the winning live signal. Already recorded
+consumptions from older workers remain consumed, including losing branches.
+
+Both join forms report the earliest durable failure, breaking ties by input
+order. Release pending signal and timer waits on failure. Scheduled work
+continues under its existing completion and parent-close policies. A task
+fault such as replay divergence always takes precedence. Before upgrading,
+drain workflows whose continuation depends on an older lexical choice
+between multiple failures. There is no historical marker for that choice.
+
 Support:
 
 ```rust
@@ -3317,8 +3331,7 @@ let winner = durust::select_all(branches).await?;
 branches whose outputs have been mapped to one Rust type. It records the winner
 with the same `SelectWinner` replay fact as `select!`; the branch ordinal is the
 collection index. Winner choice is by earliest ready event id, then branch
-ordinal. Reordering the collection or changing which event wins is detected
-during replay through the recorded ordinal and event id. The branch-count digest
+ordinal. Replay follows the recorded ordinal. The branch-count digest
 detects obvious collection-size changes; command fingerprints remain the
 backstop for activity/timer/signal/child command changes.
 

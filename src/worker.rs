@@ -1764,6 +1764,10 @@ where
             // context untouched, so nothing this attempt accumulated is read
             // or committed.
             let poll = poll_cached(future, context)?;
+            // Requests left by abandoned branches must never drive a completed future.
+            if poll.is_ready() {
+                return Ok(poll);
+            }
             let signal_requests = context.take_signal_requests();
             if !signal_requests.is_empty() {
                 // The names move into the inbox requests; only the command ids

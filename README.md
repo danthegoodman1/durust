@@ -1229,3 +1229,12 @@ patterns. Each example is small, runnable, and copyable into a new project.
 - [`activity_map.rs`](examples/activity_map.rs)
 - [`child_workflow_map.rs`](examples/child_workflow_map.rs)
 - [`map_reduce.rs`](examples/map_reduce.rs)
+
+### Coordination during upgrades
+
+A race compares successful and failed durable facts by event ID and then
+branch order. Only its winning live signal is consumed. Recorded winners
+and older recorded signal consumptions remain authoritative. Joins report
+the earliest durable failure. Drain older runs that branch on the error of
+a multiply failed join before upgrading. Those histories have no marker
+that distinguishes a lexical choice from an event-ordered one.

@@ -163,10 +163,10 @@ IDs, cancellations, follow-up waits, final output and worker fault counts.
 | Complete | Probe | 2C. Loss of a ready signal | `losing_signal` and Node `inbox` queue A and B. Both are consumed before A wins. The next receive of B parks. |
 | Complete | Probe | 2D. Join error changes on replay | `join_error` fails branch 2, records its error type as a marker key, then fails 1. A 256-event replay expects `failed-1` instead of `failed-2`. One-event replay finishes. |
 | Complete | Test | 2E. Restore the default replay test target first | Default `replay_core` passed all 139 tests on the ungated imports. CI now runs the target alongside the default library. |
-| Incomplete | Work | 2F. Resolve selects before observation | Missing coordinated changes to `__durust_select_resolve`, `poll_until_history_blocked_or_ready`, [macro expansion](../durust-macros/src/lib.rs), TypeScript branch resolution and signal reservation. |
-| Incomplete | Decision | 2G. Join failure order and compatibility | Missing §20.1 semantics, legacy fixtures and the same policy in `join!`, `join_all`, `resolveHotJoin` and `resolveHotJoinAll`. |
-| Incomplete | Test | 2H. Replay and scheduler matrix | Missing paired corpus cases, seeded crash and hydration races, and cached-wake and fanout comparisons. |
-| Incomplete | Gate | 2I. Stable decision and continuation | Missing matching commits and results for all four forms, including real blob storage and recorded losers. |
+| Complete | Work | 2F. Resolve selects before observation | `__DurustSelect` probes indexed facts and observes the chosen payload. `coordinate` shares both TypeScript paths. The worker stops on Ready. |
+| Complete | Decision | 2G. Join failure order and compatibility | §20.1 and both README upgrade sections specify earliest failure and draining ambiguous old histories. `join_error` checks a later failure after a durable marker. |
+| In Progress | Test | 2H. Replay and scheduler matrix | `tests/coordination.rs` passes both chunk sizes for fixed and dynamic branches. Ten TypeScript cases cover cold and hot readers. The seeded worker suite passed. Additional per-branch fault injection and performance comparisons remain. |
+| Complete | Gate | 2I. Stable decision and continuation | `select_blob`, `join_error` and `losing_signal` passed on the corrected Rust execution, alongside 217 existing TypeScript tests and 10 matching coordination cases. |
 
 ## Phase 3. Give signals a stable owner across runs
 

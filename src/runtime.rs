@@ -214,6 +214,8 @@ pub(crate) struct RuntimeContext {
     replay_target_event_id: crate::EventId,
     needs_more_history: bool,
     last_ready_event_id: Option<crate::EventId>,
+    probing_select: bool,
+    select_offer: Option<SelectOffer>,
     next_command_seq: u64,
     indexes: ReadyEventIndexes,
     live_signals: BTreeMap<CommandSeq, SignalInboxRecordForRuntime>,
@@ -543,6 +545,8 @@ impl RuntimeContext {
             replay_target_event_id,
             needs_more_history: false,
             last_ready_event_id: None,
+            probing_select: false,
+            select_offer: None,
             next_command_seq,
             indexes,
             live_signals: BTreeMap::new(),
@@ -872,6 +876,15 @@ impl RuntimeContext {
         index: impl Fn(&mut ReadyEventIndexes) -> &mut BTreeMap<CommandSeq, (crate::EventId, V)>,
         hydrate: impl FnOnce(&mut Self, V) -> std::result::Result<V, V>,
     ) -> Option<V> {
+        if self.probing_select {
+            if let Some((id, _)) = index(&mut self.indexes).get(&command_id.seq) {
+                self.select_offer = Some(SelectOffer {
+                    id: *id,
+                    source: OfferSource::History(command_id.seq),
+                });
+            }
+            return None;
+        }
         let (event_id, value) = index(&mut self.indexes).remove(&command_id.seq)?;
         match hydrate(self, value) {
             Ok(value) => {
@@ -1009,6 +1022,13 @@ impl RuntimeContext {
         if !self.replay_drained_for_live_events() {
             return None;
         }
+        if self.probing_select && self.live_signals.contains_key(&command_id.seq) {
+            self.select_offer = Some(SelectOffer {
+                id: crate::EventId(self.replay_target_event_id.0.saturating_add(1)),
+                source: OfferSource::Inbox,
+            });
+            return None;
+        }
         let mut signal = self.live_signals.remove(&command_id.seq)?;
         match self.ready_payload_or_request(PayloadHydrationKind::Payload, signal.payload) {
             Ok(payload) => {
@@ -1051,6 +1071,9 @@ impl RuntimeContext {
         // the waiter a fresh record while its recorded consumption still sits
         // in a not-yet-loaded chunk, consuming two records for one wait.
         if !self.replay_drained_for_live_events() {
+            return;
+        }
+        if self.live_signals.contains_key(&command_id.seq) {
             return;
         }
         // Every pending waiter reads its inbox on every wake, whatever woke
@@ -1623,9 +1646,14 @@ impl Future for ActivityHeartbeatFuture {
 pub trait DurableSelectBranch: Future + Unpin {
     #[doc(hidden)]
     fn __durust_cancel_branch(&self);
+    #[doc(hidden)]
+    fn __durust_release_join_wait(&self) {}
 }
 
-pub trait DurableJoinBranch: Future + Unpin {}
+pub trait DurableJoinBranch: Future + Unpin {
+    #[doc(hidden)]
+    fn __durust_release_wait(&self) {}
+}
 
 pub trait DurableBranchExt: DurableSelectBranch + Sized {
     fn map_ok<T, U, M>(self, mapper: M) -> MapOkBranch<Self, M>
@@ -1694,6 +1722,10 @@ where
     fn __durust_cancel_branch(&self) {
         self.branch.__durust_cancel_branch();
     }
+
+    fn __durust_release_join_wait(&self) {
+        self.branch.__durust_release_join_wait();
+    }
 }
 
 impl<B, M, T, U> DurableJoinBranch for MapOkBranch<B, M>
@@ -1701,6 +1733,9 @@ where
     B: DurableSelectBranch + DurableJoinBranch + Future<Output = Result<T>>,
     M: FnOnce(T) -> U + Unpin,
 {
+    fn __durust_release_wait(&self) {
+        self.branch.__durust_release_wait();
+    }
 }
 
 pub struct BoxSelectBranch<T> {
@@ -1721,9 +1756,17 @@ impl<T> DurableSelectBranch for BoxSelectBranch<T> {
     fn __durust_cancel_branch(&self) {
         self.branch.__durust_cancel_branch();
     }
+
+    fn __durust_release_join_wait(&self) {
+        self.branch.__durust_release_join_wait();
+    }
 }
 
-impl<T> DurableJoinBranch for BoxSelectBranch<T> {}
+impl<T> DurableJoinBranch for BoxSelectBranch<T> {
+    fn __durust_release_wait(&self) {
+        self.branch.__durust_release_join_wait();
+    }
+}
 
 pub fn join_all<I, B, T>(branches: I) -> JoinAllFuture<B, T>
 where
@@ -1777,6 +1820,7 @@ where
         }
 
         let mut made_progress = false;
+        let mut first_error = None;
         for index in 0..self.branches.len() {
             if self.outputs[index].is_some() {
                 continue;
@@ -1784,20 +1828,25 @@ where
             let Some(branch) = self.branches[index].as_mut() else {
                 continue;
             };
+            __durust_select_clear_ready_event_id();
             match Pin::new(branch).poll(cx) {
                 Poll::Ready(Ok(value)) => {
                     self.outputs[index] = Some(value);
                     self.branches[index] = None;
                     made_progress = true;
                 }
-                Poll::Ready(Err(err)) => {
-                    self.done = true;
-                    return Poll::Ready(Err(err));
-                }
+                Poll::Ready(Err(err)) => __durust_join_error(&mut first_error, err),
                 Poll::Pending => {}
             }
         }
 
+        if let Some((_, error)) = first_error {
+            for branch in self.branches.iter().flatten() {
+                branch.__durust_release_wait();
+            }
+            self.done = true;
+            return Poll::Ready(Err(error));
+        }
         if self.outputs.iter().all(Option::is_some) {
             self.done = true;
             let outputs = self
@@ -1839,7 +1888,7 @@ where
         branches_digest: format!("select_all:{}", branches.len()),
         branches,
         outputs,
-        command_id: None,
+        select: __DurustSelect::default(),
         done: false,
     }
 }
@@ -1850,8 +1899,8 @@ where
     T: Unpin,
 {
     branches: Vec<Option<B>>,
-    outputs: Vec<Option<(crate::EventId, Result<T>)>>,
-    command_id: Option<CommandId>,
+    outputs: Vec<Option<Result<T>>>,
+    select: __DurustSelect,
     branches_digest: String,
     done: bool,
 }
@@ -1882,97 +1931,42 @@ where
                 "select_all requires at least one durable branch".to_owned(),
             )));
         }
-        if self.command_id.is_none() {
-            self.command_id = Some(with_context(|runtime| runtime.next_command_id()));
+        let this = self.as_mut().get_mut();
+        this.select.begin();
+        for (index, branch) in this.branches.iter_mut().enumerate() {
+            let branch = branch.as_mut().expect("select branch");
+            this.select
+                .probe(index as u32, branch, cx, &mut this.outputs[index])?;
         }
-
-        for index in 0..self.branches.len() {
-            if self.outputs[index].is_some() {
-                continue;
-            }
-            let Some(branch) = self.branches[index].as_mut() else {
-                continue;
+        let Poll::Ready(winner) = this.select.choose(&this.branches_digest)? else {
+            return Poll::Pending;
+        };
+        let index = winner as usize;
+        if this.outputs[index].is_none() {
+            let branch = this.branches[index].as_mut().expect("selected branch");
+            let Poll::Ready(value) = Pin::new(branch).poll(cx) else {
+                return Poll::Pending;
             };
-            with_context(|runtime| {
-                runtime.take_last_ready_event_id();
-            });
-            match Pin::new(branch).poll(cx) {
-                Poll::Ready(Ok(value)) => {
-                    let event_id = with_context(|runtime| runtime.take_last_ready_event_id())
-                        .unwrap_or(crate::EventId::ZERO);
-                    self.outputs[index] = Some((event_id, Ok(value)));
-                }
-                Poll::Ready(Err(err)) => {
-                    if let Some(event_id) =
-                        with_context(|runtime| runtime.take_last_ready_event_id())
-                    {
-                        self.outputs[index] = Some((event_id, Err(err)));
-                    } else {
-                        self.done = true;
-                        return Poll::Ready(Err(err));
-                    }
-                }
-                Poll::Pending => {}
+            this.outputs[index] = Some(value);
+        }
+        this.select.finish(winner, &this.branches_digest);
+        for (ordinal, branch) in this.branches.iter().enumerate() {
+            if ordinal != index
+                && let Some(branch) = branch
+            {
+                this.select.cancel_loser(ordinal as u32, branch);
             }
         }
-
-        // The branch this poll would pick with nothing recorded: earliest
-        // observed fact first, ties broken by ordinal.
-        let mut live_choice: Option<(usize, crate::EventId)> = None;
-        for (index, output) in self.outputs.iter().enumerate() {
-            if let Some((event_id, _)) = output {
-                match live_choice {
-                    Some((choice_index, choice_event_id))
-                        if (choice_event_id, choice_index) <= (*event_id, index) => {}
-                    _ => live_choice = Some((index, *event_id)),
-                }
-            }
-        }
-        let command_id = self
-            .command_id
-            .as_ref()
-            .expect("select_all command id initialized")
-            .clone();
-        let outputs = &self.outputs;
-        let resolved = __durust_select_resolve(
-            &command_id,
-            &self.branches_digest,
-            |ordinal| {
-                outputs
-                    .get(ordinal as usize)
-                    .is_some_and(|output| output.is_some())
-            },
-            live_choice.map(|(index, _)| index as u32),
-        );
-        match resolved {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(err)) => {
-                self.done = true;
-                Poll::Ready(Err(err))
-            }
-            Poll::Ready(Ok(winner_ordinal)) => {
-                let winner_index = winner_ordinal as usize;
-                for index in 0..self.branches.len() {
-                    if index != winner_index
-                        && self.outputs[index].is_none()
-                        && let Some(branch) = self.branches[index].as_ref()
-                    {
-                        branch.__durust_cancel_branch();
-                    }
-                }
-                self.done = true;
-                let (_, value) = self.outputs[winner_index]
-                    .take()
-                    .expect("select_all winner completed without output");
-                match value {
-                    Ok(value) => Poll::Ready(Ok(SelectAllWinner {
-                        branch_index: winner_index,
-                        value,
-                    })),
-                    Err(err) => Poll::Ready(Err(err)),
-                }
-            }
-        }
+        this.done = true;
+        Poll::Ready(
+            this.outputs[index]
+                .take()
+                .expect("selected output")
+                .map(|value| SelectAllWinner {
+                    branch_index: index,
+                    value,
+                }),
+        )
     }
 }
 
@@ -1983,97 +1977,189 @@ where
 {
 }
 
+#[derive(Debug, Clone, Copy)]
+enum OfferSource {
+    History(CommandSeq),
+    Inbox,
+    Immediate,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SelectOffer {
+    id: crate::EventId,
+    source: OfferSource,
+}
+
+/// Shared by the heterogeneous macro and the dynamic selector. Probing a
+/// branch registers its command but leaves the value in the ready index.
+/// Only the chosen branch gets a normal poll, which can suspend for I/O.
 #[doc(hidden)]
-pub fn __durust_select_ensure_command_id(command_id: &mut Option<CommandId>) {
-    if command_id.is_none() {
-        *command_id = Some(with_context(|runtime| runtime.next_command_id()));
+#[derive(Default)]
+pub struct __DurustSelect {
+    command: Option<CommandId>,
+    offers: BTreeMap<u32, SelectOffer>,
+    chosen: Option<u32>,
+}
+
+impl __DurustSelect {
+    pub fn begin(&mut self) {
+        self.command
+            .get_or_insert_with(|| with_context(|r| r.next_command_id()));
+    }
+
+    pub fn probe<B: DurableSelectBranch<Output = Result<T>>, T>(
+        &mut self,
+        ordinal: u32,
+        branch: &mut B,
+        cx: &mut Context<'_>,
+        output: &mut Option<Result<T>>,
+    ) -> Result<()> {
+        if self.chosen.is_some() || self.offers.contains_key(&ordinal) {
+            return Ok(());
+        }
+        with_context(|r| {
+            r.probing_select = true;
+            r.last_ready_event_id = None;
+        });
+        let poll = Pin::new(branch).poll(cx);
+        let (offer, id) = with_context(|r| {
+            r.probing_select = false;
+            (r.select_offer.take(), r.take_last_ready_event_id())
+        });
+        if let Poll::Ready(value) = poll {
+            if id.is_none()
+                && let Err(err) = value
+            {
+                return Err(err);
+            }
+            *output = Some(value);
+            self.offers.insert(
+                ordinal,
+                SelectOffer {
+                    id: id.unwrap_or(crate::EventId::ZERO),
+                    source: OfferSource::Immediate,
+                },
+            );
+        } else if let Some(offer) = offer {
+            self.offers.insert(ordinal, offer);
+        }
+        Ok(())
+    }
+
+    pub fn choose(&mut self, digest: &str) -> Poll<Result<u32>> {
+        if let Some(winner) = self.chosen {
+            return Poll::Ready(Ok(winner));
+        }
+        let command = self.command.as_ref().expect("select command");
+        with_context(|r| {
+            let ordinal = if let Some(event) = r.peek_replay_command_event()
+                && let HistoryEventData::SelectWinner(winner) = &event.data
+            {
+                if winner.select_command_id != *command {
+                    return Poll::Ready(Err(Error::Nondeterminism(format!(
+                        "expected SelectWinner command {}, found {}",
+                        command.seq.0, winner.select_command_id.seq.0
+                    ))));
+                }
+                if winner.branches_digest != digest {
+                    return Poll::Ready(Err(Error::Nondeterminism(format!(
+                        "select branch set changed for command {}: recorded digest `{}`, current `{}`",
+                        command.seq.0, winner.branches_digest, digest
+                    ))));
+                }
+                let ordinal = winner.branch_ordinal;
+                if !self.offers.contains_key(&ordinal) {
+                    if r.request_more_history_if_available() {
+                        return Poll::Pending;
+                    }
+                    return Poll::Ready(Err(Error::Nondeterminism(format!(
+                        "select command {} recorded branch {ordinal} as the winner, but replay never produced that branch's result",
+                        command.seq.0
+                    ))));
+                }
+                ordinal
+            } else {
+                if r.request_more_history_if_available() {
+                    return Poll::Pending;
+                }
+                let Some((&ordinal, _)) = self
+                    .offers
+                    .iter()
+                    .min_by_key(|(ordinal, offer)| (offer.id, **ordinal))
+                else {
+                    return Poll::Pending;
+                };
+                ordinal
+            };
+            self.chosen = Some(ordinal);
+            Poll::Ready(Ok(ordinal))
+        })
+    }
+
+    pub fn finish(&mut self, ordinal: u32, digest: &str) {
+        with_context(|r| {
+            if r.peek_replay_command_event()
+                .is_some_and(|e| matches!(e.data, HistoryEventData::SelectWinner(_)))
+            {
+                r.advance_replay();
+            } else {
+                r.append_events
+                    .push(NewHistoryEvent::new(HistoryEventData::SelectWinner(
+                        SelectWinner {
+                            select_command_id: self.command.take().expect("select command"),
+                            branch_ordinal: ordinal,
+                            branches_digest: digest.to_owned(),
+                        },
+                    )));
+            }
+        })
+    }
+
+    pub fn cancel_loser<B: DurableSelectBranch>(&self, ordinal: u32, branch: &B) {
+        match self.offers.get(&ordinal).map(|offer| offer.source) {
+            Some(OfferSource::History(seq)) => with_context(|r| {
+                let indexes = &mut r.indexes;
+                let id = self.offers[&ordinal].id;
+                // A child start and result can share a sequence. Retire only the offered fact.
+                fn retire<T>(
+                    index: &mut BTreeMap<CommandSeq, (crate::EventId, T)>,
+                    seq: CommandSeq,
+                    id: crate::EventId,
+                ) {
+                    if index.get(&seq).is_some_and(|(event, _)| *event == id) {
+                        index.remove(&seq);
+                    }
+                }
+                retire(&mut indexes.completions, seq, id);
+                retire(&mut indexes.failures, seq, id);
+                retire(&mut indexes.child_starts, seq, id);
+                retire(&mut indexes.child_completions, seq, id);
+                retire(&mut indexes.child_failures, seq, id);
+                retire(&mut indexes.child_cancellations, seq, id);
+                retire(&mut indexes.timers, seq, id);
+                retire(&mut indexes.consumed_signals, seq, id);
+            }),
+            Some(OfferSource::Immediate) => {}
+            Some(OfferSource::Inbox) | None => branch.__durust_cancel_branch(),
+        }
     }
 }
 
 #[doc(hidden)]
 pub fn __durust_select_clear_ready_event_id() {
-    with_context(|runtime| {
-        runtime.take_last_ready_event_id();
+    with_context(|r| {
+        r.take_last_ready_event_id();
     });
 }
 
 #[doc(hidden)]
-pub fn __durust_select_take_ready_event_id() -> Option<crate::EventId> {
-    with_context(|runtime| runtime.take_last_ready_event_id())
-}
-
-/// Settles which branch of a `select!` or `select_all` wins.
-///
-/// Replay **follows** the recorded decision rather than recomputing it. That
-/// is what lets the commit fence be the claim token alone: recomputing meant
-/// comparing the arrival order of the winning fact against every other
-/// branch's, which only held if no unrelated fact had been appended to the run
-/// since the task was claimed.
-///
-/// `ready` reports whether a branch already produced an output this poll, and
-/// `live_choice` is the branch this poll would pick with nothing recorded —
-/// earliest observed fact first, ties broken by ordinal. Neither closure may
-/// call a durable API; both run under the context borrow.
-#[doc(hidden)]
-pub fn __durust_select_resolve(
-    select_command_id: &CommandId,
-    branches_digest: &str,
-    ready: impl Fn(u32) -> bool,
-    live_choice: Option<u32>,
-) -> Poll<Result<u32>> {
-    with_context(|runtime| {
-        // Borrowed, not cloned: the recorded winner is only compared field by
-        // field against what this select just observed.
-        if let Some(event) = runtime.peek_replay_command_event()
-            && let HistoryEventData::SelectWinner(winner) = &event.data
-        {
-            if winner.select_command_id.seq != select_command_id.seq {
-                return Poll::Ready(Err(Error::Nondeterminism(format!(
-                    "expected SelectWinner command {}, found {}",
-                    select_command_id.seq.0, winner.select_command_id.seq.0
-                ))));
-            }
-            if winner.branches_digest != branches_digest {
-                return Poll::Ready(Err(Error::Nondeterminism(format!(
-                    "select branch set changed for command {}: recorded digest `{}`, current `{}`",
-                    select_command_id.seq.0, winner.branches_digest, branches_digest
-                ))));
-            }
-            let recorded = winner.branch_ordinal;
-            if ready(recorded) {
-                runtime.advance_replay();
-                return Poll::Ready(Ok(recorded));
-            }
-            // The recorded winner has not produced its output yet. Its fact was
-            // committed no later than this `SelectWinner`, so more history must
-            // still be loading; with all of it loaded the history contradicts
-            // itself.
-            if runtime.request_more_history_if_available() {
-                return Poll::Pending;
-            }
-            return Poll::Ready(Err(Error::Nondeterminism(format!(
-                "select command {} recorded branch {recorded} as the winner, but replay never \
-                 produced that branch's result",
-                select_command_id.seq.0
-            ))));
-        }
-        if runtime.request_more_history_if_available() {
-            return Poll::Pending;
-        }
-        let Some(branch_ordinal) = live_choice else {
-            return Poll::Pending;
-        };
-        runtime
-            .append_events
-            .push(NewHistoryEvent::new(HistoryEventData::SelectWinner(
-                SelectWinner {
-                    select_command_id: select_command_id.clone(),
-                    branch_ordinal,
-                    branches_digest: branches_digest.to_owned(),
-                },
-            )));
-        Poll::Ready(Ok(branch_ordinal))
-    })
+pub fn __durust_join_error(current: &mut Option<(crate::EventId, Error)>, error: Error) {
+    // Poll order already supplies the ordinal tie break. Task faults have
+    // no durable ID and must escape the race ahead of recorded failures.
+    let id = with_context(|r| r.take_last_ready_event_id()).unwrap_or(crate::EventId::ZERO);
+    if current.as_ref().is_none_or(|(earlier, _)| id < *earlier) {
+        *current = Some((id, error));
+    }
 }
 
 pub struct ActivityFuture<A>
@@ -3318,6 +3404,9 @@ impl Future for TimerFuture {
 }
 
 impl DurableSelectBranch for TimerFuture {
+    fn __durust_release_join_wait(&self) {
+        self.__durust_cancel_branch();
+    }
     fn __durust_cancel_branch(&self) {
         if let TimerFutureState::Waiting(command_id) = &self.state {
             with_context(|runtime| runtime.delete_waits.push(timer_wait_id(command_id)));
@@ -3325,7 +3414,11 @@ impl DurableSelectBranch for TimerFuture {
     }
 }
 
-impl DurableJoinBranch for TimerFuture {}
+impl DurableJoinBranch for TimerFuture {
+    fn __durust_release_wait(&self) {
+        self.__durust_cancel_branch();
+    }
+}
 
 impl TimerFuture {
     fn poll_init(&mut self, runtime: &mut RuntimeContext) -> Poll<Result<()>> {
@@ -3457,6 +3550,9 @@ impl<T> DurableSelectBranch for SignalFuture<T>
 where
     T: serde::de::DeserializeOwned,
 {
+    fn __durust_release_join_wait(&self) {
+        self.__durust_cancel_branch();
+    }
     fn __durust_cancel_branch(&self) {
         if let SignalFutureState::Waiting(command_id) = &self.state {
             with_context(|runtime| {
@@ -3467,7 +3563,14 @@ where
     }
 }
 
-impl<T> DurableJoinBranch for SignalFuture<T> where T: serde::de::DeserializeOwned {}
+impl<T> DurableJoinBranch for SignalFuture<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    fn __durust_release_wait(&self) {
+        self.__durust_cancel_branch();
+    }
+}
 
 impl<T> SignalFuture<T>
 where

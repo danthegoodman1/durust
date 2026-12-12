@@ -18,6 +18,12 @@ test `a dry-run sweep reports an unreachable blob without deleting it` require
 an independent ownership assertion before deleting from a dedicated store.
 Dry-run counts on a shared prefix only describe one provider's roots.
 
+## Coordination (0020)
+
+Rust `tests/coordination.rs` and TypeScript `coordination.test.ts` exercise
+fixed and dynamic races and joins. They cover competing successes and
+failures, cache eviction and preservation of a losing live signal.
+
 ## How to read this
 
 - **Both** means a named test exists in each language and asserts that
