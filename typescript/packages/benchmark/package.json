@@ -1,6 +1,6 @@
 {
   "name": "@durust/benchmark",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "type": "module",
   "private": true,
   "engines": {
@@ -29,12 +29,12 @@
     "test": "vitest run --root ../.. --config vitest.config.ts packages/benchmark/test"
   },
   "dependencies": {
-    "@durust/core": "^0.2.4",
-    "@durust/native": "^0.2.4",
+    "@durust/core": "^0.2.5",
+    "@durust/native": "^0.2.5",
     "pg": "^8.21.0"
   },
   "devDependencies": {
-    "@durust/testing": "^0.2.4",
+    "@durust/testing": "^0.2.5",
     "@types/pg": "^8.20.0"
   },
   "license": "MIT",
