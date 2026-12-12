@@ -1,8 +1,9 @@
 use crate::map_engine::{
     ACTIVITY_MAP_LABEL, CHILD_WORKFLOW_MAP_LABEL, ItemAttemptFailureKind, ItemRetryDecision,
-    MapEffect, MapEvent, MapKind, MapReject, MapState, activity_outcome_counts,
-    map_command_cancelled_reason, outcome_counts, validate_map_slot_bound,
+    MapEffect, MapEvent, MapKind, MapReject, MapState, map_command_cancelled_reason,
+    validate_map_slot_bound,
 };
+use crate::map_pages::{self, Output, Refill};
 use crate::payload::ManifestKind;
 use crate::provider_util::hydrate;
 use crate::provider_util::{
@@ -28,9 +29,7 @@ use crate::{
     TimeoutDueActivitiesRequest, TimestampMs, WaitId, WaitKind, WaitRecord,
     WorkflowChangeMarkerKind, WorkflowChangeVersionRecord, WorkflowChangeVersionStatus,
     WorkflowChangeVersionsOutcome, WorkflowChangeVersionsRequest, WorkflowId, WorkflowTaskClaim,
-    WorkflowTaskCommit, WorkflowTaskReason, activity_map_input_at, digest_bytes,
-    encode_activity_map_result_manifest_with_codec,
-    encode_child_workflow_map_result_manifest_with_codec, event_payload_len, is_terminal,
+    WorkflowTaskCommit, WorkflowTaskReason, digest_bytes, event_payload_len, is_terminal,
 };
 use futures::future::{BoxFuture, ready};
 use std::borrow::Borrow;
@@ -104,15 +103,18 @@ impl MemoryBackend {
     /// in received order: what a claim carries in the TypeScript contract.
     pub fn live_signals(&self, run_id: &RunId) -> Result<Vec<SignalInboxRecord>> {
         let state = self.state.lock().expect("memory backend mutex poisoned");
+        let Some((ns, workflow)) = state.inbox_owner(run_id) else {
+            return Ok(Vec::new());
+        };
         let mut ordered = state
             .signals
             .iter()
-            .filter(|(_, signal)| signal.run_id == *run_id && !signal.consumed)
+            .filter(|((n, w, _), signal)| n == ns && w == workflow && !signal.consumed)
             .collect::<Vec<_>>();
         ordered.sort_by_key(|(_, signal)| signal.received_sequence);
         let mut seen = std::collections::BTreeSet::new();
         let mut records = Vec::new();
-        for (signal_id, signal) in ordered {
+        for ((_, _, signal_id), signal) in ordered {
             if !seen.insert(signal.signal_name.clone()) {
                 continue;
             }
@@ -317,7 +319,10 @@ struct MemoryState {
     child_workflow_maps: Table<crate::CommandId, ChildWorkflowMapRecord>,
     child_outbox: Table<String, ChildOutboxRecord>,
     waits: Table<WaitId, WaitRecord>,
-    signals: Table<SignalId, SignalRecord>,
+    signals: Table<(Namespace, WorkflowId, SignalId), SignalRecord>,
+    // Pending indexes mirror the SQL inbox order. Dedup records remain in
+    // signals after delivery but never lengthen the search for a live head.
+    pending_signals: im::OrdMap<(Namespace, WorkflowId, String, u64), SignalId>,
     query_projections: Table<(Namespace, WorkflowId), QueryProjectionRecord>,
     workflow_change_versions: Table<(RunId, String), WorkflowChangeVersionRecord>,
     payload_blobs: Table<String, StoredPayloadBlob>,
@@ -353,6 +358,35 @@ struct RunRecord {
     workflow_claim: Option<WorkflowClaim>,
     terminal: bool,
     parent: Option<ChildParentLink>,
+}
+
+impl MemoryState {
+    fn first_pending_signal(
+        &self,
+        ns: &Namespace,
+        workflow: &WorkflowId,
+        name: &str,
+    ) -> Option<&SignalId> {
+        if self.pending_signals.is_empty() {
+            return None;
+        }
+        let ((owner, id, key, _), signal) =
+            self.pending_signals
+                .get_next(&(ns.clone(), workflow.clone(), name.to_owned(), 0))?;
+        (owner == ns && id == workflow && key == name).then_some(signal)
+    }
+
+    fn inbox_owner(&self, id: &RunId) -> Option<(&Namespace, &WorkflowId)> {
+        let run = self.runs.get(id)?;
+        // Closed runs retain their inbox except where continuation transferred
+        // it to the successor. Borrowing this pair keeps empty polls allocation-free.
+        if run.history.back().is_some_and(|event| {
+            matches!(event.data, HistoryEventData::WorkflowContinuedAsNew { .. })
+        }) {
+            return None;
+        }
+        Some((&run.namespace, &run.workflow_id))
+    }
 }
 
 impl RunRecord {
@@ -438,7 +472,7 @@ struct ActivityRecord {
 #[derive(Clone)]
 struct ActivityMapRecord {
     task: Arc<ActivityMapTask>,
-    input_manifest: Arc<ActivityMapInputManifest>,
+    input_manifest: Arc<map_pages::Index>,
     results: Table<u64, crate::PayloadRef>,
     next_ordinal: u64,
     in_flight: usize,
@@ -448,7 +482,7 @@ struct ActivityMapRecord {
 #[derive(Clone)]
 struct ChildWorkflowMapRecord {
     task: Arc<ChildWorkflowMapTask>,
-    input_manifest: Arc<ActivityMapInputManifest>,
+    input_manifest: Arc<map_pages::Index>,
     outcomes: Table<u64, ChildWorkflowMapItemOutcome>,
     next_ordinal: u64,
     in_flight: usize,
@@ -457,7 +491,6 @@ struct ChildWorkflowMapRecord {
 
 #[derive(Clone)]
 struct SignalRecord {
-    run_id: RunId,
     signal_name: crate::SignalName,
     payload: crate::PayloadRef,
     received_sequence: u64,
@@ -724,6 +757,9 @@ impl DurableBackend for MemoryBackend {
             }
         }
 
+        if let Err(error) = batch.validate_owner(&claim.run_id) {
+            return Box::pin(ready(Err(error)));
+        }
         // Reject invalid descriptor creation before doing fallible preparation.
         // The transaction also rolls back failures in subsequent map effects.
         //
@@ -792,14 +828,12 @@ impl DurableBackend for MemoryBackend {
                     Ok(map_task) => map_task,
                     Err(err) => return Box::pin(ready(Err(err))),
                 };
-            let manifest_payload = match hydrate_activity_map_input_manifest_from_storage(
-                &state,
-                map_task.input_manifest.clone(),
-            ) {
-                Ok(payload) => payload,
-                Err(err) => return Box::pin(ready(Err(err))),
-            };
-            let manifest: ActivityMapInputManifest = match crate::decode_payload(&manifest_payload)
+            let manifest_payload =
+                match hydrate_payload_from_storage(&state, map_task.input_manifest.clone()) {
+                    Ok(payload) => payload,
+                    Err(err) => return Box::pin(ready(Err(err))),
+                };
+            let manifest = match crate::decode_payload(&manifest_payload).and_then(map_pages::index)
             {
                 Ok(manifest) => manifest,
                 Err(err) => return Box::pin(ready(Err(err))),
@@ -814,14 +848,12 @@ impl DurableBackend for MemoryBackend {
                 Ok(map_task) => map_task,
                 Err(err) => return Box::pin(ready(Err(err))),
             };
-            let manifest_payload = match hydrate_activity_map_input_manifest_from_storage(
-                &state,
-                map_task.input_manifest.clone(),
-            ) {
-                Ok(payload) => payload,
-                Err(err) => return Box::pin(ready(Err(err))),
-            };
-            let manifest: ActivityMapInputManifest = match crate::decode_payload(&manifest_payload)
+            let manifest_payload =
+                match hydrate_payload_from_storage(&state, map_task.input_manifest.clone()) {
+                    Ok(payload) => payload,
+                    Err(err) => return Box::pin(ready(Err(err))),
+                };
+            let manifest = match crate::decode_payload(&manifest_payload).and_then(map_pages::index)
             {
                 Ok(manifest) => manifest,
                 Err(err) => return Box::pin(ready(Err(err))),
@@ -1014,16 +1046,30 @@ impl DurableBackend for MemoryBackend {
         // a signal or wait belonging to another run is left untouched, so no
         // commit can act on state it does not own.
         for wait in upsert_waits {
-            if wait.run_id != claim.run_id {
+            if wait.run_id != claim.run_id
+                || wait.command_id.run_id != claim.run_id
+                || state
+                    .waits
+                    .get(&wait.wait_id)
+                    .is_some_and(|existing| existing.run_id != claim.run_id)
+            {
                 continue;
             }
             state.waits.insert(wait.wait_id.clone(), wait);
         }
         for signal_id in consume_signals {
-            if let Some(signal) = state.signals.get_mut(&signal_id)
-                && signal.run_id == claim.run_id
-            {
-                signal.consumed = true;
+            if let Some(run) = state.runs.get(&claim.run_id) {
+                let key = (run.namespace.clone(), run.workflow_id.clone(), signal_id);
+                if let Some(signal) = state.signals.get_mut(&key) {
+                    signal.consumed = true;
+                    let entry = (
+                        key.0,
+                        key.1,
+                        signal.signal_name.0.clone(),
+                        signal.received_sequence,
+                    );
+                    state.pending_signals.remove(&entry);
+                }
             }
         }
         for wait_id in delete_waits {
@@ -1048,6 +1094,7 @@ impl DurableBackend for MemoryBackend {
             cleanup_run_operational_state(&mut state, &claim.run_id, cleanup);
             if let Some(event) = terminal_event {
                 if matches!(event, HistoryEventData::WorkflowContinuedAsNew { .. }) {
+                    cancel_children_for_parent(&mut state, &claim.run_id);
                     continue_run_as_new(&mut state, &claim.run_id, event);
                 } else if let Err(err) =
                     handle_terminal_run(&mut state, &config, &claim.run_id, &event)
@@ -1059,11 +1106,13 @@ impl DurableBackend for MemoryBackend {
         let signal_wait_ready = state.waits.values().any(|wait| {
             wait.run_id == claim.run_id
                 && wait.kind == WaitKind::Signal
-                && state.signals.values().any(|signal| {
-                    signal.run_id == wait.run_id
-                        && signal.signal_name.0 == wait.key
-                        && !signal.consumed
-                })
+                && state
+                    .inbox_owner(&wait.run_id)
+                    .is_some_and(|(ns, workflow)| {
+                        state
+                            .first_pending_signal(ns, workflow, &wait.key)
+                            .is_some()
+                    })
         });
         let terminal_after_commit = state.runs.get(&claim.run_id).is_none_or(|run| run.terminal);
         // An empty map completed at descriptor creation is the one same-commit
@@ -1151,7 +1200,12 @@ impl DurableBackend for MemoryBackend {
         req: SignalWorkflowRequest,
     ) -> BoxFuture<'static, Result<SignalWorkflowOutcome>> {
         let mut state = self.transaction();
-        if state.signals.contains_key(&req.signal_id) {
+        let key = (
+            req.namespace.clone(),
+            req.workflow_id.clone(),
+            req.signal_id.clone(),
+        );
+        if state.signals.contains_key(&key) {
             return Box::pin(ready(Ok(SignalWorkflowOutcome::Duplicate)));
         }
         let Some(run_id) = state
@@ -1171,10 +1225,18 @@ impl DurableBackend for MemoryBackend {
             };
         state.next_signal_sequence += 1;
         let received_sequence = state.next_signal_sequence;
+        state.pending_signals.insert(
+            (
+                req.namespace,
+                req.workflow_id,
+                req.signal_name.0.clone(),
+                received_sequence,
+            ),
+            req.signal_id,
+        );
         state.signals.insert(
-            req.signal_id.clone(),
+            key,
             SignalRecord {
-                run_id: run_id.clone(),
                 signal_name: req.signal_name.clone(),
                 payload,
                 received_sequence,
@@ -1202,16 +1264,16 @@ impl DurableBackend for MemoryBackend {
         req: ReadSignalInboxRequest,
     ) -> BoxFuture<'static, Result<Option<SignalInboxRecord>>> {
         let state = self.state.lock().expect("memory backend mutex poisoned");
+        let Some((ns, workflow)) = state.inbox_owner(&req.run_id) else {
+            return Box::pin(ready(Ok(None)));
+        };
         let signal = state
-            .signals
-            .iter()
-            .filter(|(_, signal)| {
-                signal.run_id == req.run_id
-                    && signal.signal_name == req.signal_name
-                    && !signal.consumed
-            })
-            .min_by_key(|(_, signal)| signal.received_sequence)
-            .map(|(signal_id, signal)| {
+            .first_pending_signal(ns, workflow, &req.signal_name.0)
+            .map(|signal_id| {
+                let signal = state
+                    .signals
+                    .get(&(ns.clone(), workflow.clone(), signal_id.clone()))
+                    .ok_or_else(|| Error::Backend("pending signal row is missing".into()))?;
                 let payload = hydrate_payload_from_storage(&state, signal.payload.clone())?;
                 Ok(SignalInboxRecord {
                     signal_id: signal_id.clone(),
@@ -1798,6 +1860,26 @@ impl DurableBackend for MemoryBackend {
     }
 }
 
+// The in-memory index is derived from the same normalized root that GC
+// walks. A refill borrows the index only until it has the active item refs.
+fn map_inputs(
+    state: &MemoryState,
+    index: &map_pages::Index,
+    first: u64,
+    count: u64,
+) -> Result<impl Iterator<Item = (u64, PayloadRef)> + use<>> {
+    let range = map_pages::requested(first, count)?;
+    let start = index.pages.partition_point(|p| p.end <= range.start);
+    let mut refill = Refill::new(range.clone());
+    for page in index.pages[start..]
+        .iter()
+        .take_while(|p| p.first < range.end)
+    {
+        refill.push(page, hydrate_payload_from_storage(state, page.payload()?)?)?;
+    }
+    refill.finish()
+}
+
 /// Storage primitive behind [`MapEffect::MaterializeItems`] for an activity
 /// map: read the manifest entries for `[first_ordinal, first_ordinal + count)`
 /// and insert one item activity task per ordinal. *How many* ordinals to admit
@@ -1814,8 +1896,7 @@ fn insert_activity_map_item_batch(
         let Some(map) = state.activity_maps.get(map_command_id) else {
             return Ok(());
         };
-        for item_ordinal in first_ordinal..first_ordinal.saturating_add(count) {
-            let input = activity_map_input_at(&map.input_manifest, item_ordinal)?;
+        for (item_ordinal, input) in map_inputs(state, &map.input_manifest, first_ordinal, count)? {
             let activity_id = ActivityId::map_item(map_command_id, item_ordinal);
             tasks.push((
                 activity_id.clone(),
@@ -2150,9 +2231,12 @@ fn cleanup_run_operational_state(
     if cleanup.deletes_consumed_signals() {
         // Unconsumed deliveries stay readable through the inbox after the run
         // closes; only the consumed dedup records go.
-        state
-            .signals
-            .retain(|_, signal| !(signal.consumed && &signal.run_id == run_id));
+        if let Some(run) = state.runs.get(run_id) {
+            let (ns, workflow) = (&run.namespace, &run.workflow_id);
+            state
+                .signals
+                .retain(|(n, w, _), signal| !(signal.consumed && n == ns && w == workflow));
+        }
     }
 }
 
@@ -2503,49 +2587,55 @@ fn child_terminal_event_exists(state: &MemoryState, command_id: &crate::CommandI
         .is_some_and(|run| run.child_terminal_seqs.contains(&command_id.seq.0))
 }
 
-fn cancel_children_for_parent(state: &mut MemoryState, parent_run_id: &RunId) {
-    for (key, record) in state.child_outbox.clone().iter() {
-        if record.message.command_id.run_id == *parent_run_id
-            && record.message.parent_close_policy == ParentClosePolicy::Cancel
-            && record.child_run_id.is_none()
-        {
-            let record = state.child_outbox.get_mut(key).expect("snapshot key");
-            record.dispatched = true;
-        }
-    }
+fn cancel_descendant(state: &mut MemoryState, id: &RunId, reason: String) {
+    let child = state.runs.get_mut(id).expect("selected live child");
+    let event_id = child
+        .history
+        .last()
+        .map(|e| e.event_id.next())
+        .unwrap_or(EventId(1));
+    child.push_history(HistoryEvent {
+        event_id,
+        data: HistoryEventData::WorkflowCancelled { reason },
+    });
+    child.terminal = true;
+    child.ready = None;
+    child.ready_at = None;
+    child.workflow_claim = None;
+    cleanup_run_operational_state(state, id, TerminalCleanup::Closed);
+}
 
-    let children = state
-        .runs
-        .iter()
-        .filter(|&(_run_id, run)| {
-            run.parent.as_ref().is_some_and(|parent| {
-                parent.parent_run_id == *parent_run_id
-                    && parent.parent_close_policy == ParentClosePolicy::Cancel
-                    && !run.terminal
-            })
-        })
-        .map(|(run_id, _run)| run_id.clone())
-        .collect::<Vec<_>>();
-    for child_run_id in children {
-        let terminal_event = HistoryEventData::WorkflowCancelled {
-            reason: format!("parent workflow `{parent_run_id}` closed"),
-        };
-        if let Some(child) = state.runs.get_mut(&child_run_id) {
-            let event_id = child
-                .history
-                .last()
-                .map(|event| event.event_id.next())
-                .unwrap_or(EventId(1));
-            child.push_history(HistoryEvent {
-                event_id,
-                data: terminal_event.clone(),
-            });
-            child.terminal = true;
-            child.ready = None;
-            child.ready_at = None;
-            child.workflow_claim = None;
+// Walk back through already persisted links. The closed flag is the visited
+// set, so depth and fanout consume neither call stack nor a pending-ID queue.
+fn cancel_children_for_parent(state: &mut MemoryState, root: &RunId) {
+    let mut parent = root.clone();
+    loop {
+        state.child_outbox.retain(|_, record| {
+            record.message.command_id.run_id != parent
+                || record.message.parent_close_policy == ParentClosePolicy::Abandon
+        });
+        let next = state.runs.iter().find_map(|(id, run)| {
+            (!run.terminal
+                && run.parent.as_ref().is_some_and(|link| {
+                    link.parent_run_id == parent
+                        && link.parent_close_policy == ParentClosePolicy::Cancel
+                }))
+            .then(|| id.clone())
+        });
+        if let Some(id) = next {
+            cancel_descendant(state, &id, format!("parent workflow `{parent}` closed"));
+            parent = id;
+        } else if &parent == root {
+            break;
+        } else {
+            parent = state
+                .runs
+                .get(&parent)
+                .and_then(|r| r.parent.as_ref())
+                .expect("cancelled child has parent")
+                .parent_run_id
+                .clone();
         }
-        cleanup_run_operational_state(state, &child_run_id, TerminalCleanup::Closed);
     }
 }
 
@@ -2629,16 +2719,11 @@ fn insert_child_workflow_map_item_batch(
     first_ordinal: u64,
     count: u64,
 ) -> Result<()> {
-    for item_ordinal in first_ordinal..first_ordinal.saturating_add(count) {
-        let Some((task, input)) = ({
-            let Some(map) = state.child_workflow_maps.get(map_command_id) else {
-                return Ok(());
-            };
-            let input = activity_map_input_at(&map.input_manifest, item_ordinal)?;
-            Some((map.task.clone(), input))
-        }) else {
-            return Ok(());
-        };
+    let Some(map) = state.child_workflow_maps.get(map_command_id) else {
+        return Ok(());
+    };
+    let task = map.task.clone();
+    for (item_ordinal, input) in map_inputs(state, &map.input_manifest, first_ordinal, count)? {
         let message = ChildStartOutboxMessage {
             command_id: map_command_id.clone(),
             workflow_type: task.workflow_type.clone(),
@@ -2726,60 +2811,56 @@ fn complete_map(
     item_count: u64,
 ) -> Result<EventId> {
     let item_count = usize::try_from(item_count).unwrap_or(usize::MAX);
-    let (result_manifest, counts) = match kind {
+    let mut output = Output::new(kind, config.codec);
+    let mut first = 0u64;
+    let (name, index) = match kind {
         MapKind::Activity => {
-            let Some(map) = state.activity_maps.get(map_command_id) else {
-                return Err(Error::Backend(format!(
-                    "activity map `{}`:{} not found",
-                    map_command_id.run_id, map_command_id.seq.0
-                )));
-            };
-            let results = (0..item_count)
-                .map(|ordinal| {
-                    map.results
-                        .get(&(ordinal as u64))
-                        .cloned()
-                        .ok_or_else(|| Error::Backend(format!("missing result for item {ordinal}")))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let manifest = encode_activity_map_result_manifest_with_codec(
-                map.task.result_manifest_name.clone(),
-                results,
-                &map.input_manifest.page_lengths,
-                config.codec,
-            )?;
-            let manifest =
-                normalize_activity_map_result_manifest_for_storage(state, config, manifest)?;
-            (manifest, activity_outcome_counts(item_count))
+            let map = state
+                .activity_maps
+                .get(map_command_id)
+                .cloned()
+                .ok_or_else(|| Error::Backend("missing activity map".into()))?;
+            for &len in &map.input_manifest.page_lengths {
+                let end = first + len as u64;
+                let results = (first..end)
+                    .map(|ordinal| {
+                        map.results.get(&ordinal).cloned().ok_or_else(|| {
+                            Error::Backend(format!("missing result for item {ordinal}"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let page = output.activities(results)?;
+                output.push(normalize_payload_for_storage(state, config, page)?);
+                first = end;
+            }
+            (map.task.result_manifest_name.clone(), map.input_manifest)
         }
         MapKind::ChildWorkflow => {
-            let Some(map) = state.child_workflow_maps.get(map_command_id) else {
-                return Err(Error::Backend(format!(
-                    "child workflow map `{}`:{} not found",
-                    map_command_id.run_id, map_command_id.seq.0
-                )));
-            };
-            let outcomes = (0..item_count)
-                .map(|ordinal| {
-                    map.outcomes.get(&(ordinal as u64)).cloned().ok_or_else(|| {
-                        Error::Backend(format!(
-                            "missing child workflow map outcome for item {ordinal}"
-                        ))
+            let map = state
+                .child_workflow_maps
+                .get(map_command_id)
+                .cloned()
+                .ok_or_else(|| Error::Backend("missing child workflow map".into()))?;
+            for &len in &map.input_manifest.page_lengths {
+                let end = first + len as u64;
+                let outcomes = (first..end)
+                    .map(|ordinal| {
+                        map.outcomes.get(&ordinal).cloned().ok_or_else(|| {
+                            Error::Backend(format!(
+                                "missing child workflow map outcome for item {ordinal}"
+                            ))
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let counts = outcome_counts(&outcomes);
-            let manifest = encode_child_workflow_map_result_manifest_with_codec(
-                map.task.result_manifest_name.clone(),
-                outcomes,
-                &map.input_manifest.page_lengths,
-                config.codec,
-            )?;
-            let manifest =
-                normalize_child_workflow_map_result_manifest_for_storage(state, config, manifest)?;
-            (manifest, counts)
+                    .collect::<Result<Vec<_>>>()?;
+                let page = output.children(outcomes)?;
+                output.push(normalize_payload_for_storage(state, config, page)?);
+                first = end;
+            }
+            (map.task.result_manifest_name.clone(), map.input_manifest)
         }
     };
+    let (manifest, counts) = output.finish(name, item_count, index.page_lengths.clone())?;
+    let result_manifest = normalize_payload_for_storage(state, config, manifest)?;
 
     let (data, reason) = match kind {
         MapKind::Activity => (
@@ -2871,37 +2952,21 @@ fn cancel_child_workflow_map_children(
     map_command_id: &crate::CommandId,
     reason: &str,
 ) {
-    let children = state
-        .runs
-        .iter()
-        .filter_map(|(run_id, run)| {
-            run.parent
-                .as_ref()
-                .and_then(|parent| parent.child_map_item.as_ref())
-                .is_some_and(|item| item.map_command_id == *map_command_id)
-                .then_some((run_id.clone(), run.terminal))
-        })
-        .filter_map(|(run_id, terminal)| (!terminal).then_some(run_id))
-        .collect::<Vec<_>>();
-    for child_run_id in children {
-        if let Some(child) = state.runs.get_mut(&child_run_id) {
-            let event_id = child
-                .history
-                .last()
-                .map(|event| event.event_id.next())
-                .unwrap_or(EventId(1));
-            child.push_history(HistoryEvent {
-                event_id,
-                data: HistoryEventData::WorkflowCancelled {
-                    reason: reason.to_owned(),
-                },
-            });
-            child.terminal = true;
-            child.ready = None;
-            child.ready_at = None;
-            child.workflow_claim = None;
-        }
-        cleanup_run_operational_state(state, &child_run_id, TerminalCleanup::Closed);
+    loop {
+        let next = state.runs.iter().find_map(|(id, run)| {
+            (!run.terminal
+                && run
+                    .parent
+                    .as_ref()
+                    .and_then(|link| link.child_map_item.as_ref())
+                    .is_some_and(|item| item.map_command_id == *map_command_id))
+            .then(|| id.clone())
+        });
+        let Some(id) = next else {
+            break;
+        };
+        cancel_descendant(state, &id, reason.to_owned());
+        cancel_children_for_parent(state, &id);
     }
 }
 
@@ -3205,9 +3270,6 @@ fn collect_reachable_payload_blobs(
         )? {
             mark(&payload)?;
         }
-        for payload in crate::payload::input_manifest_page_refs(&map.input_manifest, &mut load)? {
-            mark(&payload)?;
-        }
         for result in map.results.values() {
             mark(result)?;
         }
@@ -3218,9 +3280,6 @@ fn collect_reachable_payload_blobs(
             &map.task.input_manifest,
             &mut load,
         )? {
-            mark(&payload)?;
-        }
-        for payload in crate::payload::input_manifest_page_refs(&map.input_manifest, &mut load)? {
             mark(&payload)?;
         }
         for outcome in map.outcomes.values() {
@@ -3693,6 +3752,8 @@ fn hydrate_payload_from_storage(state: &MemoryState, payload: PayloadRef) -> Res
                 unreachable!();
             };
             let blob = verify_payload_blob(state, &payload, false)?;
+            #[cfg(test)]
+            map_pages::record_load(blob.bytes.len());
             Ok(PayloadRef::Inline {
                 codec: *codec,
                 schema_fingerprint: schema_fingerprint.clone(),

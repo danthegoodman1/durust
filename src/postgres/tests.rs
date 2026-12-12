@@ -223,7 +223,7 @@ async fn start_inline_child_for_tests(
     )
 }
 
-async fn start_and_claim_for_terminal_guard(
+async fn start_and_claim_for_test(
     backend: &PostgresBackend,
     workflow_id: &str,
     queue: &str,
@@ -287,7 +287,7 @@ fn postgres_terminal_run_with_live_claim_rejects_every_mutating_commit_kind_when
         .await
         .unwrap();
 
-        let claimed = start_and_claim_for_terminal_guard(
+        let claimed = start_and_claim_for_test(
             &backend,
             "wf/postgres-terminal-guard",
             "postgres-terminal-guard",
@@ -322,13 +322,13 @@ fn postgres_terminal_run_with_live_claim_rejects_every_mutating_commit_kind_when
         // Batch path: two simple-eligible mutating commits on two forged
         // terminal runs route through the set-based batch apply and must both
         // be rejected per item.
-        let first = start_and_claim_for_terminal_guard(
+        let first = start_and_claim_for_test(
             &backend,
             "wf/postgres-terminal-guard-batch-1",
             "postgres-terminal-guard-batch",
         )
         .await;
-        let second = start_and_claim_for_terminal_guard(
+        let second = start_and_claim_for_test(
             &backend,
             "wf/postgres-terminal-guard-batch-2",
             "postgres-terminal-guard-batch",
@@ -371,6 +371,100 @@ fn postgres_terminal_run_with_live_claim_rejects_every_mutating_commit_kind_when
 }
 
 #[test]
+fn postgres_claim_prefetch_changes_only_the_hint() {
+    block_on_tokio(async {
+        let Some(url) = postgres_url_or_skip("Postgres claim history prefetch") else {
+            return;
+        };
+        let schema = test_schema("prefetch");
+        let config = PostgresBackendConfig::new(url).schema(schema);
+        let default = PostgresBackend::connect_with_config(config.clone())
+            .await
+            .unwrap();
+        let streamed = PostgresBackend::connect_with_config(config.claim_history_prefetch(false))
+            .await
+            .unwrap();
+        let original = start_and_claim_for_test(&default, "history", "history").await;
+        assert_eq!(original.prefetched_history.len(), 1);
+        let options = ClaimWorkflowTaskOptions {
+            namespace: Namespace::default(),
+            task_queue: crate::TaskQueue::new("history"),
+            registered_workflow_types: vec![original.workflow_type.clone()],
+            lease_duration: Duration::from_secs(30),
+            shard_filter: None,
+        };
+        default
+            .release_workflow_task(original.claim, crate::WorkflowTaskRelease::immediate())
+            .await
+            .unwrap();
+        for batch in [false, true] {
+            let worker = WorkerId::new("streamed");
+            let task = if batch {
+                streamed
+                    .claim_workflow_tasks(
+                        worker,
+                        ClaimWorkflowTasksOptions {
+                            claim: options.clone(),
+                            limit: 2,
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+            } else {
+                streamed
+                    .claim_workflow_task(worker, options.clone())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            assert!(task.prefetched_history.is_empty());
+            assert_eq!(task.replay_target_event_id, original.replay_target_event_id);
+            let chunk = streamed
+                .stream_history_for_replay(crate::StreamHistoryRequest {
+                    run_id: task.run_id,
+                    after_event_id: EventId::ZERO,
+                    up_to_event_id: task.replay_target_event_id,
+                    max_events: 1,
+                    max_bytes: 1024,
+                })
+                .await
+                .unwrap();
+            assert_eq!(chunk.events, original.prefetched_history);
+            streamed
+                .release_workflow_task(task.claim, crate::WorkflowTaskRelease::immediate())
+                .await
+                .unwrap();
+        }
+        default.drop_schema().await.unwrap();
+    });
+}
+
+#[test]
+fn postgres_map_blob_io_is_linear_when_configured() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let Some(url) = postgres_url_or_skip("Postgres paged map IO") else {
+                return;
+            };
+            let schema = format!("durust_map_io_{}", std::process::id());
+            let backend = PostgresBackend::connect_with_config(
+                PostgresBackendConfig::new(url)
+                    .schema(schema)
+                    .payload_storage(crate::PayloadStorageConfig::new().inline_threshold_bytes(1)),
+            )
+            .await
+            .unwrap();
+            crate::map_pages::assert_map_load_budget(&backend, 1).await;
+            backend.drop_schema().await.unwrap();
+        });
+}
+
+#[test]
 fn postgres_schema_migration_runs_when_configured() {
     block_on_tokio(async {
         let Some(url) = postgres_url_or_skip("Postgres schema migration test") else {
@@ -378,12 +472,67 @@ fn postgres_schema_migration_runs_when_configured() {
         };
         let schema = test_schema("schema_migration");
         let backend = PostgresBackend::connect_with_config(
-            PostgresBackendConfig::new(url).schema(schema.clone()),
+            PostgresBackendConfig::new(url.clone()).schema(schema.clone()),
         )
         .await
         .unwrap();
         assert_eq!(backend.schema(), schema);
-        assert_eq!(backend.schema_version().await.unwrap(), 6);
+        assert_eq!(backend.schema_version().await.unwrap(), 7);
+        let run = start_and_claim_for_test(&backend, "migration", "migration").await;
+        backend
+            .signal_workflow(crate::SignalWorkflowRequest {
+                namespace: Namespace::default(),
+                workflow_id: crate::WorkflowId::new("migration"),
+                signal_id: crate::SignalId::new("old"),
+                signal_name: crate::SignalName::new("gate"),
+                payload: crate::encode_payload(&42u64).unwrap(),
+            })
+            .await
+            .unwrap();
+        // Recreate the v6 global signal key while retaining a real accepted delivery.
+        backend
+            .client()
+            .await
+            .unwrap()
+            .batch_execute(&format!(
+                "insert into {schema}.active_waits values ('legacy:signal:1','default','legacy',1,'signal','go',null);
+             drop view {schema}.current_signals;
+             alter table {schema}.signals drop constraint signals_pkey, drop column workflow_id,
+                add primary key(signal_id);
+             update {schema}.meta set value=6 where key='schema_version';"
+            ))
+            .await
+            .unwrap();
+        drop(backend);
+        let backend = PostgresBackend::connect_with_config(
+            PostgresBackendConfig::new(url).schema(schema.clone()),
+        )
+        .await
+        .unwrap();
+        let inbox = backend
+            .read_signal_inbox(crate::ReadSignalInboxRequest {
+                run_id: run.run_id,
+                signal_name: crate::SignalName::new("gate"),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inbox.signal_id.0, "old");
+        assert_eq!(
+            backend
+                .client()
+                .await
+                .unwrap()
+                .query_one(
+                    &format!("select wait_id from {schema}.active_waits where run_id='legacy'"),
+                    &[]
+                )
+                .await
+                .unwrap()
+                .get::<_, String>(0),
+            "legacy:1:signal"
+        );
+        assert_eq!(backend.schema_version().await.unwrap(), 7);
         backend.drop_schema().await.unwrap();
     });
 }
@@ -2422,6 +2571,7 @@ fn postgres_payload_roots_and_gc_when_configured() {
         let dry_run = backend
             .gc_payload_blobs(PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: true,
                 ..Default::default()
             })
@@ -2432,6 +2582,7 @@ fn postgres_payload_roots_and_gc_when_configured() {
         let collected = backend
             .gc_payload_blobs(PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -2463,6 +2614,7 @@ fn postgres_payload_roots_and_gc_when_configured() {
         let collected = backend
             .gc_payload_blobs(PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -2472,6 +2624,7 @@ fn postgres_payload_roots_and_gc_when_configured() {
         let after = backend
             .gc_payload_blobs(PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: true,
                 min_age: Duration::ZERO,
             })
@@ -2689,6 +2842,7 @@ fn postgres_dedup_reput_restarts_gc_grace_period_when_configured() {
         let collected = backend
             .gc_payload_blobs(PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -2726,6 +2880,7 @@ fn postgres_dedup_reput_restarts_gc_grace_period_when_configured() {
         let collected = backend
             .gc_payload_blobs(PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })

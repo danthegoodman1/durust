@@ -14,10 +14,8 @@
  * the real `Worker` with the commit captured by a recording backend rather
  * than rebuilt from runtime state.
  *
- * Fields that are genuinely language-local (a payload's `schemaFingerprint`, a
- * retry policy beyond `maxAttempts`, an activity `optionsDigest`, a wait id's
- * string format, `SelectWinner.branchesDigest`) are projected into a neutral
- * form by `commitJson` below and declared in the corpus's `exclusions` list
+ * Payload schema labels and local manifest encodings are projected into a
+ * neutral form by `commitJson` and declared in the corpus exclusions
  * with the reason and the `kind` of exclusion it is. Behaviour no case reaches
  * is listed separately under `declaredGaps`, because "cannot be compared" and
  * "is not compared" are different claims.
@@ -360,9 +358,6 @@ const PROGRAMS = new Map<string, WorkflowDefinition<any, any, any, string>>([
 // ---------------------------------------------------------------------------
 
 const SCHEMA_PLACEHOLDER = "<schema-fingerprint>";
-const ACTIVITY_OPTIONS_PLACEHOLDER = "<activity-options-digest>";
-const SELECT_BRANCHES_PLACEHOLDER = "<select-branches-digest>";
-const MANIFEST_DIGEST_PLACEHOLDER = "<manifest-digest>";
 
 type Json = unknown;
 
@@ -402,26 +397,15 @@ function commandIdJson(commandId: CommandId): Json {
 }
 
 function retryPolicyJson(policy: RetryPolicy): Json {
-  return { maxAttempts: policy.maxAttempts };
+  return { ...policy, nonRetryableErrorTypes: [...policy.nonRetryableErrorTypes] };
 }
 
 function fingerprintJson(fingerprint: CommandFingerprint): Json {
-  const optionsDigest =
-    fingerprint.kind === "Activity" || fingerprint.kind === "ActivityMap"
-      ? ACTIVITY_OPTIONS_PLACEHOLDER
-      : fingerprint.optionsDigest;
-  // A map fingerprint's input digest hashes the *manifest* bytes, and the
-  // manifest wire encoding is itself excluded; the manifest's content is
-  // asserted separately by `activityMapManifestJson`.
-  const inputDigest =
-    fingerprint.kind === "ActivityMap" || fingerprint.kind === "ChildWorkflowMap"
-      ? MANIFEST_DIGEST_PLACEHOLDER
-      : fingerprint.inputDigest;
   return {
     kind: fingerprint.kind,
     name: fingerprint.name,
-    inputDigest,
-    optionsDigest
+    inputDigest: fingerprint.inputDigest,
+    optionsDigest: fingerprint.optionsDigest
   };
 }
 
@@ -505,7 +489,7 @@ function eventJson(data: HistoryEventData): Json {
         type: "SelectWinner",
         selectCommandId: commandIdJson(data.winner.selectCommandId),
         branchOrdinal: data.winner.branchOrdinal,
-        branchesDigest: SELECT_BRANCHES_PLACEHOLDER
+        branchesDigest: data.winner.branchesDigest
       };
     case "VersionMarker":
       return {
@@ -537,26 +521,11 @@ function eventJson(data: HistoryEventData): Json {
 
 function waitJson(wait: WaitRecord): Json {
   return {
+    waitId: String(wait.waitId),
     kind: wait.kind,
     commandId: commandIdJson(wait.commandId),
     key: wait.key,
     readyAtMs: wait.readyAt === null ? null : Number(wait.readyAt)
-  };
-}
-
-/**
- * `deleteWaits` carries bare ids, so the runner parses its own format —
- * `{runId}:timer:{seq}` / `{runId}:signal:{seq}`, which is *not* Rust's
- * `{runId}:{seq}:timer` — back into the neutral triple `upsertWaits` reports.
- */
-function waitIdJson(waitId: string): Json {
-  const match = /^(.*):(timer|signal):(\d+)$/.exec(waitId);
-  if (match === null) {
-    throw new Error(`unrecognised TypeScript wait id \`${waitId}\``);
-  }
-  return {
-    kind: match[2] === "timer" ? "Timer" : "Signal",
-    commandId: { runId: match[1], seq: Number(match[3]) }
   };
 }
 
@@ -626,7 +595,7 @@ function commitJson(commit: WorkflowTaskCommit): Json {
   return {
     appendEvents: (commit.appendEvents ?? []).map((event: NewHistoryEvent) => eventJson(event.data)),
     upsertWaits: (commit.upsertWaits ?? []).map(waitJson),
-    deleteWaits: (commit.deleteWaits ?? []).map((waitId) => waitIdJson(String(waitId))),
+    deleteWaits: (commit.deleteWaits ?? []).map(String),
     consumeSignals: (commit.consumeSignals ?? []).map((id) => String(id)),
     scheduleActivities: (commit.scheduleActivities ?? []).map(activityTaskJson),
     scheduleActivityMaps: (commit.scheduleActivityMaps ?? []).map(activityMapTaskJson),
@@ -746,10 +715,6 @@ const PRINT_ONLY = process.env.DURUST_CORPUS_PRINT === "1";
  */
 const DECLARED_EXCLUSIONS: readonly (readonly [string, string])[] = [
   ["PayloadRef.schemaFingerprint", "Projection"],
-  ["CommandFingerprint.optionsDigest for the Activity and ActivityMap kinds", "Projection"],
-  ["RetryPolicy beyond maxAttempts, including every retry delay value", "Projection"],
-  ["SelectWinner.branchesDigest", "Projection"],
-  ["WaitId string format", "Projection"],
   ["The activity-map manifest wire encoding", "Projection"],
   ["WorkflowTaskCommit.cancelCommands and the ParentCancelled event", "Assertion"],
   ["The execution mechanism", "Scope"]

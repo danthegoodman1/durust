@@ -382,7 +382,7 @@ activity maps, child workflow maps, and signal inboxes, and the shared
 conformance cases cover every root.
 
 Offload is a provider option. Payloads over the inline threshold go to the
-blob store and come back inline on every read:
+blob store and come back inline on inspection reads:
 
 ```ts
 import { NativeBackend } from "@durust/native";
@@ -398,8 +398,11 @@ const backend = NativeBackend.sqlite("durust.db", {
 `blobStore` is `{ kind: "LocalDirectory", root, prefix? }`, `{ kind: "S3",
 bucket, endpoint, region, prefix?, accessKeyId, secretAccessKey }`, or
 `{ kind: "Memory" }`. `backend.gcPayloadBlobs({ dryRun: true })` reports unreachable
-blobs online. Destructive collection requires stopping and draining every writer
-sharing the provider and blob store, then passing `{ writersQuiescent: true }`.
+blobs online. Only set `exclusiveStore` after verifying that this database alone owns every
+object in the dedicated prefix. Use dry runs for shared or unverified stores.
+
+Destructive collection requires stopping and draining every writer
+sharing the provider and blob store, then passing `{ writersQuiescent: true, exclusiveStore: true }`.
 Keep writers stopped until collection finishes. `minAgeMs` is optional retention
 (one hour by default), not protection against concurrent publication.
 
@@ -412,6 +415,20 @@ item payload through the optional schema adapter while keeping manifest
 container payloads in the default nested-payload-safe codec. Result helpers such
 as `decodeActivityMapResults(...)` and `decodeChildWorkflowMapSuccesses(...)`
 also accept an optional output schema for schema-transformed result refs.
+
+### Worker reads
+
+The worker asks for `demandDriven: true`. The native adapter echoes the
+flag and returns a compact claim. Postgres skips history prefetch in the
+claim transaction. The worker streams the needed history range,
+keeps scheduled arguments as refs and fetches only the inbox names the
+workflow requests after replay. The optional `readSignalInboxes` operation
+returns one FIFO head or `null` per request in input order. The worker
+requests up to 32 names at a time and falls back to `readSignalInbox`.
+
+Custom adapters can keep returning eager claims by omitting the response
+flag. Inspection calls without `forReplay` still return hydrated history.
+Map result helpers in TypeScript materialize the complete result tree.
 
 ## Providers
 
@@ -505,6 +522,12 @@ Benchmark threshold coverage:
 ```bash
 npm run test:benchmark-thresholds
 ```
+
+A single worker has exact history read counts. The four-worker mixed profiles
+cap history reads at 12 chunks and 32 events per started parent across all
+workers. Each parent and child pair takes eight activations. A worker may
+receive a stale cached frame, read its suffix and restart from a cold prefix
+when another worker has already produced commands.
 
 The threshold suite includes smoke baselines for memory `mixed`,
 `activity-heartbeat`, `child-map`, and `write-ceiling`, plus local
@@ -838,3 +861,23 @@ facade without its addon.
 Package dry-run validation is wired into `npm run check`; it verifies that
 publishable packages include only intended built JS, declaration files, source
 maps, JSON assets, package metadata, and allowed root docs.
+
+### Coordination during upgrades
+
+A race compares successful and failed durable facts by event ID and then
+branch order. Only its winning live signal is consumed. Recorded winners
+and older recorded signal consumptions remain authoritative. Joins report
+the earliest durable failure. Drain older runs that branch on the error of
+a multiply failed join before upgrading. Those histories have no marker
+that distinguishes a lexical choice from an event-ordered one.
+
+### Signal storage upgrade
+
+Deduplication is scoped to namespace, workflow ID and signal ID. Pending
+signals follow the workflow through continue-as-new in FIFO order per
+name. Only the current run can read them. Stop all old workers and writers
+before upgrading SQLite or Postgres (schema 6 to 7). Back up the database
+and open it with a single upgraded process first. Old rows whose run ID no
+longer matches a workflow stop the migration. Reconcile their run IDs
+against your delivery log or a verified backup before reopening. Restore
+the backup before downgrading. Do not run old and new writers together.

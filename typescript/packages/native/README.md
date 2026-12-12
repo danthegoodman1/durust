@@ -42,12 +42,15 @@ read at call time, by default): each call moves the Rust provider clock up to
 that reading first, so a stubbed clock drives leases, deadlines, retries, due
 scans, and `currentTime()`.
 
+Only set `exclusiveStore` after verifying that this database alone owns every
+object in the dedicated prefix. Use dry runs for shared or unverified stores.
+
 `payload` turns on offload through the Rust payload backend: payloads over
 `inlineThresholdBytes` go to `blobStore` (`LocalDirectory`, `S3`, or
 `Memory`) and come back inline on every read. Online collection is dry-run only:
 `gcPayloadBlobs({ dryRun: true })`. For deletion, stop and drain every writer
 sharing the store, keep them stopped throughout the sweep, and call
-`gcPayloadBlobs({ writersQuiescent: true, minAgeMs })`. Age is retention policy,
+`gcPayloadBlobs({ writersQuiescent: true, exclusiveStore: true, minAgeMs })`. Age is retention policy,
 not a concurrency guarantee.
 
 `postgres(url, options)` also takes `schema` (`durust` by default),

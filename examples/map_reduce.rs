@@ -20,7 +20,7 @@ struct PartitionOutput {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReduceInput {
-    manifest_ref: PayloadRef,
+    location: durust::MapResultLocation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +35,7 @@ async fn partition_input(input: WordCountInput) -> durust::Result<PartitionOutpu
         .into_iter()
         .map(|chunk| durust::encode_payload(&WorkInput { chunk }))
         .collect::<durust::Result<Vec<_>>>()?;
-    let manifest_ref = durust::provider::encode_activity_map_input_manifest(items, 128)?;
+    let manifest_ref = durust::provider::encode_activity_map_input_manifest(items, 2)?;
     Ok(PartitionOutput { manifest_ref })
 }
 
@@ -44,12 +44,29 @@ async fn count_words(input: WorkInput) -> durust::Result<u64> {
     Ok(input.chunk.split_whitespace().count() as u64)
 }
 
+// The reducer needs the same store as the worker. A deployed activity
+// would open its configured provider here. This example shares an in-process
+// provider between the client and the reducer, outside workflow execution.
+static STORE: std::sync::OnceLock<MemoryBackend> = std::sync::OnceLock::new();
+
 #[durust::activity(name = "examples.reduce-word-count")]
 async fn reduce_word_count(input: ReduceInput) -> durust::Result<WordCountOutput> {
-    let result_refs = durust::provider::decode_activity_map_result_refs(&input.manifest_ref)?;
-    let words = result_refs.iter().try_fold(0_u64, |sum, payload| {
-        Ok(sum + durust::decode_payload::<u64>(payload)?)
-    })?;
+    let backend = STORE.get().expect("example provider installed");
+    let root = input.location.read_manifest(backend).await?;
+    let manifest: durust::provider::ActivityMapResultManifest = durust::decode_payload(&root)?;
+    let mut words = 0;
+    let mut seen = 0;
+    for page in manifest.pages {
+        let page = backend.hydrate_payload(page).await?;
+        let page: durust::provider::ActivityMapResultPage = durust::decode_payload(&page)?;
+        for item in page.results {
+            words += durust::decode_payload::<u64>(&backend.hydrate_payload(item).await?)?;
+            seen += 1;
+        }
+    }
+    if seen != manifest.item_count {
+        return Err(durust::Error::PayloadDecode("missing map results".into()));
+    }
     Ok(WordCountOutput { words })
 }
 
@@ -65,12 +82,10 @@ async fn word_count(input: WordCountInput) -> durust::Result<WordCountOutput> {
         .result_manifest("partials")
         .spawn()
         .await?;
-    let partials = mapped.result_manifest().await?;
-    durust::call_activity!(reduce_word_count(ReduceInput {
-        manifest_ref: partials,
-    }))
-    .task_queue("reducers")
-    .await
+    let partials = mapped.result_location().await?;
+    durust::call_activity!(reduce_word_count(ReduceInput { location: partials }))
+        .task_queue("reducers")
+        .await
 }
 
 fn main() {
@@ -81,7 +96,13 @@ fn main() {
 }
 
 async fn run_example() -> durust::Result<WordCountOutput> {
-    let backend = MemoryBackend::new();
+    let backend = STORE
+        .get_or_init(|| {
+            MemoryBackend::with_payload_storage(
+                durust::PayloadStorageConfig::new().inline_threshold_bytes(1),
+            )
+        })
+        .clone();
     let client = Client::new(backend.clone());
     let run_id = client
         .start_workflow::<word_count>(
@@ -148,10 +169,12 @@ async fn run_example() -> durust::Result<WordCountOutput> {
         history[4].data,
         HistoryEventData::ActivityMapCompleted(_)
     ));
-    assert!(matches!(
-        history[5].data,
-        HistoryEventData::ActivityScheduled(_)
-    ));
+    let HistoryEventData::ActivityScheduled(reducer) = &history[5].data else {
+        panic!("missing reducer")
+    };
+    let request: ReduceInput = durust::decode_payload(&reducer.input)?;
+    assert_eq!(request.location.run_id, run_id);
+    assert_eq!(request.location.event_id, history[4].event_id);
     assert!(matches!(
         history[6].data,
         HistoryEventData::ActivityCompleted(_)

@@ -48,7 +48,7 @@ import {
   type TimerStarted
 } from "./history.js";
 import type { HistoryEvent } from "./history.js";
-import { assertMapInputManifest } from "./map-manifest.js";
+import { assertMapInputManifest, mapInputDigest } from "./map-manifest.js";
 import { RetryPolicy, type ActivityCallOptions, type ChildWorkflowOptions } from "./options.js";
 import { decodePayload, digestBytes, encodePayload, payloadDigest, type CodecId, type PayloadRef, type SchemaAdapter } from "./payload.js";
 import { commandId, eventId, timestampMs, waitId, type CommandId, type DurableInput, type EventId, type RunId, type WaitId, type WorkflowId } from "./types.js";
@@ -114,6 +114,8 @@ export interface PrepareWorkflowTaskOptions {
   readonly payloadCodec?: CodecId;
   readonly nowMs?: number;
   readonly liveSignals?: readonly SignalInboxRecord[];
+  /** Non-consuming reads made by the worker after replay reaches its target. */
+  readonly loadSignals?: (names: readonly string[]) => Promise<readonly (SignalInboxRecord | null)[]>;
   /**
    * Installs the process-global determinism guards when this execution is
    * constructed.
@@ -232,7 +234,7 @@ const NO_PREFETCHED_HISTORY: readonly HistoryEvent[] = [];
  * chunking, all of it — in a field nothing reads it from.
  */
 function withoutPrefetchedHistory(claimed: ClaimedWorkflowTask): ClaimedWorkflowTask {
-  return { ...claimed, prefetchedHistory: NO_PREFETCHED_HISTORY };
+  return { ...claimed, prefetchedHistory: NO_PREFETCHED_HISTORY, liveSignals: [] };
 }
 
 type HotWorkflowTaskOptions = PrepareWorkflowTaskOptions;
@@ -240,7 +242,7 @@ type HotWorkflowTaskOptions = PrepareWorkflowTaskOptions;
 type HotSuspendResolution<T> =
   | { readonly kind: "Pending" }
   | { readonly kind: "Resolved"; readonly value: T }
-  | { readonly kind: "Rejected"; readonly error: unknown };
+  | { readonly kind: "Rejected"; readonly error: unknown; readonly eventId?: EventId };
 
 interface HotWaiter {
   readonly key: string;
@@ -596,8 +598,19 @@ export class HotWorkflowExecution {
         this.#assertLive();
         continue;
       }
+      if (this.#context.hasSignalRequests()) {
+        await this.#context.loadRequestedSignals();
+        this.#assertLive();
+        continue;
+      }
       return this.#context.toCommit();
     }
+  }
+
+  /** Stage a validated ready-only chunk. No workflow waiter runs until advance. */
+  stageHotWake(events: readonly HistoryEvent[]): void {
+    this.#assertLive();
+    this.#context.stageHotWake(events);
   }
 
   async advance(
@@ -1156,6 +1169,9 @@ class WorkflowRuntimeContext {
   readonly #queryStateSchema: SchemaAdapter<unknown> | undefined;
   #nowMs: number;
   #liveSignals: SignalInboxRecord[];
+  readonly #loadSignals: PrepareWorkflowTaskOptions["loadSignals"];
+  readonly #requestedSignals = new Set<string>();
+  readonly #attemptedSignals = new Set<string>();
   // The replay window: the recorded *command* events loaded so far that the
   // workflow has not matched yet, plus the ones it already has, which are
   // dropped on the next refill.
@@ -1288,6 +1304,7 @@ class WorkflowRuntimeContext {
     this.#queryStateSchema = queryStateSchema;
     this.#nowMs = options.nowMs ?? 0;
     this.#liveSignals = [...(options.liveSignals ?? [])];
+    this.#loadSignals = options.loadSignals;
     this.#loadReplayHistory = options.loadReplayHistory ?? null;
     this.#lastLoadedEventId = eventId(0);
     this.#ingestReplayChunk(
@@ -1624,6 +1641,11 @@ class WorkflowRuntimeContext {
     return deferred.promise;
   }
 
+  stageHotWake(events: readonly HistoryEvent[]): void {
+    this.#ingestHistory(events);
+    this.#advanceLoadedWatermark(events.at(-1)?.eventId ?? this.#lastLoadedEventId);
+  }
+
   advanceHotClaim(
     claimed: ClaimedWorkflowTask,
     options: HotWorkflowTaskOptions
@@ -1631,22 +1653,10 @@ class WorkflowRuntimeContext {
     this.#claimed = withoutPrefetchedHistory(claimed);
     this.#nowMs = options.nowMs ?? this.#nowMs;
     this.#liveSignals = [...(options.liveSignals ?? [])];
-    // A hot wake carries the delta from what this execution has already
-    // ingested through the new replay target, contiguous and complete — the
-    // worker's `#claimWithHotWakeHistory` asserts exactly that, and admits a
-    // wake only when every event in it is a ready event. Chunking the cold
-    // path changed neither the delta the worker computes nor how it is
-    // applied: the delta is derived from the committed tail, not from the
-    // claim's prefetched array.
-    //
-    // Ready events only, deliberately. A hot execution produced its own
-    // command events and must never re-match them, so unlike a cold chunk this
-    // feeds the indexes and the loaded watermark but not the replay window.
+    this.#requestedSignals.clear();
+    this.#attemptedSignals.clear();
     this.#dropMatchedReplayEvents();
-    this.#ingestHistory(claimed.prefetchedHistory);
-    this.#advanceLoadedWatermark(
-      claimed.prefetchedHistory.at(-1)?.eventId ?? this.#lastLoadedEventId
-    );
+    this.stageHotWake(claimed.prefetchedHistory);
     if (this.#tryResolveHotWaiters() === 0) {
       // A wake that settles nothing still has to produce a commit.
       //
@@ -1674,6 +1684,11 @@ class WorkflowRuntimeContext {
     if (Number(newTailEventId) > Number(this.#lastLoadedEventId)) {
       this.#lastLoadedEventId = newTailEventId;
     }
+    // A losing branch may have fetched a large payload. Inbox snapshots
+    // expire with this claim and must never be reused by a cached frame.
+    this.#liveSignals.length = 0;
+    this.#requestedSignals.clear();
+    this.#attemptedSignals.clear();
     this.#appendEvents.length = 0;
     this.#upsertWaits.length = 0;
     this.#deleteWaits.length = 0;
@@ -1810,7 +1825,8 @@ class WorkflowRuntimeContext {
 
   resolveSignal<Payload extends object>(
     name: string,
-    payloadSchema?: SchemaAdapter<Payload>
+    payloadSchema?: SchemaAdapter<Payload>,
+    reserve = false
   ): SignalResolution<Payload> {
     this.#assertDurableApiAllowed("signal", name);
     const id = this.#nextCommandId();
@@ -1824,7 +1840,7 @@ class WorkflowRuntimeContext {
       };
     }
 
-    const live = this.#takeLiveSignal(name);
+    const live = reserve ? undefined : this.#takeLiveSignal(name);
     if (live) {
       const consumedEventId = this.#nextAppendEventId();
       // This append must stay above the decode below. `decodePayload` runs the
@@ -2025,15 +2041,21 @@ class WorkflowRuntimeContext {
     activityDefinition: A,
     id: CommandId
   ): HotSuspendResolution<ReadyJoinBranch<ActivityOutput<A>>> {
-    const resolution = this.resolveActivityHandleResult(activityDefinition, id);
-    if (resolution.kind === "Completed") {
+    const terminal = this.#takeReadyEvent(this.#activityCompletions, commandKey(id));
+    if (terminal?.data.kind === "ActivityCompleted") {
+      const payload = terminal.data.completed.result as PayloadRef<ActivityOutput<A>>;
       return {
         kind: "Resolved",
-        value: { kind: "Ready", value: resolution.value, eventId: resolution.eventId }
+        value: {
+          kind: "Ready",
+          eventId: terminal.eventId,
+          get value() { return decodePayload(payload, activityDefinition.outputSchema); }
+        }
       };
     }
-    if (resolution.kind === "Failed") {
-      return { kind: "Rejected", error: new ActivityFailureError(resolution.failure) };
+    const failed = this.#takeActivityTerminalFailure(commandKey(id));
+    if (failed !== undefined) {
+      return { kind: "Rejected", error: new ActivityFailureError(failed.failure), eventId: failed.event.eventId };
     }
     return { kind: "Pending" };
   }
@@ -2072,7 +2094,8 @@ class WorkflowRuntimeContext {
   resolveHotSignalBranch<Payload extends object>(
     name: string,
     id: CommandId,
-    payloadSchema?: SchemaAdapter<Payload>
+    payloadSchema?: SchemaAdapter<Payload>,
+    reserve = false
   ): HotSuspendResolution<ReadyJoinBranch<Payload>> {
     const recorded = this.#takeRecordedSignalConsumption(id, signalFingerprint(name));
     if (recorded !== undefined) {
@@ -2083,6 +2106,21 @@ class WorkflowRuntimeContext {
           value: decodePayload<Payload>(recorded.payload as PayloadRef<Payload>, payloadSchema),
           eventId: recorded.eventId
         }
+      };
+    }
+    if (reserve) {
+      if (!this.#liveSignals.some(signal => String(signal.signalName) === name)) {
+        this.#requestSignal(name);
+        return { kind: "Pending" };
+      }
+      const observe = () => {
+        const result = this.resolveHotSignalBranch(name, id, payloadSchema);
+        if (result.kind !== "Resolved") throw new Error("lost reserved signal");
+        return result.value.value;
+      };
+      return {
+        kind: "Resolved",
+        value: { kind: "Ready", eventId: this.#nextAppendEventId(), live: true, get value() { return observe(); } }
       };
     }
     const live = this.#takeLiveSignal(name);
@@ -2592,8 +2630,9 @@ class WorkflowRuntimeContext {
   resolveSelectWinner(
     selectCommandId: CommandId,
     readyBranches: readonly SelectReadyBranch[],
-    branchesDigest: string
-  ): SelectReadyBranch {
+    branchesDigest: string,
+    keys: readonly string[]
+  ): HotSuspendResolution<SelectRuntimeResult> {
     if (readyBranches.length === 0) {
       throw new Error("durust.select requires at least one ready branch");
     }
@@ -2610,7 +2649,8 @@ class WorkflowRuntimeContext {
           `nondeterminism: expected select command seq ${selectCommandId.seq}, found ${replayed.selectCommandId.seq}`
         );
       }
-      if (replayed.branchesDigest !== branchesDigest) {
+      // Pre-handoff TypeScript histories used an ordered key hash.
+      if (replayed.branchesDigest !== branchesDigest && replayed.branchesDigest !== selectBranchesDigest(keys)) {
         throw new Error("nondeterminism: select branches changed");
       }
       // Replay follows the recorded decision rather than recomputing it: the
@@ -2625,10 +2665,12 @@ class WorkflowRuntimeContext {
         );
       }
       this.#advanceReplay();
-      return recorded;
+      return observeSelect(recorded);
     }
 
-    const winner = [...readyBranches].sort(compareSelectReadyBranches)[0] as SelectReadyBranch;
+    const winner = readyBranches.reduce((a, b) => compareSelectReadyBranches(a, b) <= 0 ? a : b);
+    // A reserved signal appends SignalConsumed before SelectWinner.
+    const result = observeSelect(winner);
     this.#appendEvents.push({
       data: {
         kind: "SelectWinner",
@@ -2639,7 +2681,7 @@ class WorkflowRuntimeContext {
         }
       }
     });
-    return winner;
+    return result;
   }
 
   /**
@@ -2664,15 +2706,7 @@ class WorkflowRuntimeContext {
   /**
    * Withdraws a losing `select` branch's signal wait. See `cancelTimerBranch`.
    *
-   * Rust's `SignalFuture::__durust_cancel_branch` does one more thing here:
-   * `abandon_live_signal`, which un-reserves the live signal its context had
-   * bound to this command. That half is deliberately absent rather than
-   * missed. Rust reserves a live signal to a command id and releases it on
-   * cancel; TypeScript's `#takeLiveSignal` splices the record out of
-   * `#liveSignals` at the moment it is consumed and reserves nothing before
-   * then, so a branch still pending has bound no signal and there is nothing
-   * to give back. If signal delivery ever gains a reservation step, this is
-   * the site that has to gain the release.
+   * Select probes leave the inbox record available until the winner is observed.
    */
   cancelSignalBranch(id: CommandId): void {
     this.#deleteWaits.push(signalWaitId(id));
@@ -2793,6 +2827,10 @@ class WorkflowRuntimeContext {
     // once loading has finished, so "recorded command left unconsumed" is now
     // decidable and the run does not commit a terminal event that history
     // contradicts.
+    if (this.#signalConsumptions.size > 0) {
+      const first = this.#signalConsumptions.values().next().value;
+      throw new Error(`nondeterminism: SignalConsumed at event ${first?.eventId} was not replayed`);
+    }
     const pendingTerminal = this.#pendingTerminalReplayCheck;
     if (pendingTerminal !== null) {
       this.#pendingTerminalReplayCheck = null;
@@ -2867,6 +2905,15 @@ class WorkflowRuntimeContext {
     }
   }
 
+  #mapInputDigest(input: PayloadRef): string {
+    const recorded = this.#peekReplayEvent()?.data;
+    if ((recorded?.kind === "ActivityMapScheduled" || recorded?.kind === "ChildWorkflowMapScheduled") &&
+        recorded.scheduled.fingerprint.inputDigest?.startsWith("sha256:")) {
+      return payloadDigest(input);
+    }
+    return mapInputDigest(input);
+  }
+
   #activityMapScheduledEvent<A extends ActivityDefinition<any, any, string>>(
     activityDefinition: A,
     options: ActivityMapOptions<ActivityInput<A>>
@@ -2891,7 +2938,7 @@ class WorkflowRuntimeContext {
       const heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? null;
       const fingerprint = activityMapFingerprint(
         activityDefinition.name,
-        payloadDigest(options.inputManifest),
+        this.#mapInputDigest(options.inputManifest),
         options.resultManifest,
         options.maxInFlight,
         activityOptionsDigest({
@@ -2939,7 +2986,7 @@ class WorkflowRuntimeContext {
       const failureMode = options.failureMode ?? "FailFast";
       const fingerprint = childWorkflowMapFingerprint(
         workflowDefinition.workflowType,
-        payloadDigest(options.inputManifest),
+        this.#mapInputDigest(options.inputManifest),
         options.resultManifest,
         options.workflowIdPrefix,
         options.maxInFlight,
@@ -3085,9 +3132,47 @@ class WorkflowRuntimeContext {
     return { payload: consumed.payload, eventId: event.eventId };
   }
 
+  #requestSignal(name: string): void {
+    // Every chunk probes the parked waiters again. A later chunk may
+    // supply the recorded consumption and remove the need for a live read.
+    if (this.replayHistoryComplete() && this.#claimed.demandDriven &&
+        this.#loadSignals && !this.#attemptedSignals.has(name)) {
+      this.#requestedSignals.add(name);
+    }
+  }
+
+  hasSignalRequests(): boolean {
+    return this.#requestedSignals.size > 0 && this.#hotWaiters.size > 0;
+  }
+
+  async loadRequestedSignals(): Promise<void> {
+    const load = this.#loadSignals;
+    if (!load) throw new Error("missing workflow signal loader");
+    // A read is non-consuming. Reading the same name twice before commit
+    // would offer the same signal to two receivers. Preserve registration
+    // order and publish the complete set to the waiters in one pass.
+    const names = [...this.#requestedSignals];
+    for (let i = 0; i < names.length; i += 32) {
+      const batch = names.slice(i, i + 32);
+      const records = await load(batch);
+      if (this.#disposalError !== null) throw this.#disposalError;
+      if (records.length !== batch.length) throw new Error("incomplete signal inbox response");
+      for (const [index, name] of batch.entries()) {
+        this.#attemptedSignals.add(name);
+        const signal = records[index];
+        if (signal === null) continue;
+        if (!signal || String(signal.signalName) !== name) throw new Error("signal inbox returned a different name");
+        this.#liveSignals.push(signal);
+      }
+    }
+    this.#requestedSignals.clear();
+    if (this.#tryResolveHotWaiters() === 0) this.notifyHotProgress();
+  }
+
   #takeLiveSignal(name: string): SignalInboxRecord | undefined {
     const index = this.#liveSignals.findIndex((signal) => String(signal.signalName) === name);
     if (index < 0) {
+      this.#requestSignal(name);
       return undefined;
     }
     const [signal] = this.#liveSignals.splice(index, 1);
@@ -3173,8 +3258,9 @@ type SignalResolution<Payload> =
 interface SelectReadyBranch {
   readonly ordinal: number;
   readonly key: string;
-  readonly value: unknown;
   readonly eventId: EventId;
+  readonly outcome: { readonly kind: "Resolved"; readonly value: ReadyJoinBranch<unknown> }
+    | { readonly kind: "Rejected"; readonly error: unknown };
 }
 
 interface SelectRuntimeResult {
@@ -3240,17 +3326,9 @@ class ActivityDurablePromise<A extends ActivityDefinition<any, any, string>>
   }
 
   __durustRegisterJoinBranch(context: WorkflowRuntimeContext): JoinBranchResolution<ActivityOutput<A>> {
-    const resolution = context.resolveActivity(
-      this.#activityDefinition,
-      this.#input,
-      this.#options
-    );
-    if (resolution.kind === "Completed") {
-      return { kind: "Ready", value: resolution.value, eventId: resolution.eventId };
-    }
-    if (resolution.kind === "Failed") {
-      throw new ActivityFailureError(resolution.failure);
-    }
+    // Register before looking at terminal facts, so hot and cold execution
+    // use the same ordering and observe only the selected payload.
+    const resolution = context.resolveActivity(this.#activityDefinition, this.#input, this.#options, false);
     return {
       kind: "Pending",
       key: commandKey(resolution.commandId),
@@ -3734,6 +3812,7 @@ class TimerDurablePromise implements DurableBranch<void> {
           kind: "Pending",
           key: commandKey(resolution.commandId),
           resolve: () => context.resolveHotTimerBranch(resolution.commandId),
+          releaseWait: () => context.cancelTimerBranch(resolution.commandId),
           cancel: () => context.cancelTimerBranch(resolution.commandId)
         };
   }
@@ -3786,8 +3865,8 @@ class SignalDurablePromise<Payload extends object, const Name extends string = s
     ).then(onfulfilled, _onrejected);
   }
 
-  __durustRegisterJoinBranch(context: WorkflowRuntimeContext): JoinBranchResolution<Payload> {
-    const resolution = context.resolveSignal<Payload>(this.name, this.payloadSchema);
+  __durustRegisterJoinBranch(context: WorkflowRuntimeContext, reserve = false): JoinBranchResolution<Payload> {
+    const resolution = context.resolveSignal<Payload>(this.name, this.payloadSchema, reserve);
     return resolution.kind === "Consumed"
       ? { kind: "Ready", value: resolution.value, eventId: resolution.eventId }
       : {
@@ -3796,8 +3875,10 @@ class SignalDurablePromise<Payload extends object, const Name extends string = s
           resolve: () => context.resolveHotSignalBranch<Payload>(
             this.name,
             resolution.commandId,
-            this.payloadSchema
+            this.payloadSchema,
+            reserve
           ),
+          releaseWait: () => context.cancelSignalBranch(resolution.commandId),
           cancel: () => context.cancelSignalBranch(resolution.commandId)
         };
   }
@@ -3826,40 +3907,9 @@ class JoinDurablePromise implements PromiseLike<Record<string, unknown>> {
         _onrejected
       );
     }
-    const values: Record<string, unknown> = {};
-    const pending: PendingJoinBranch<unknown>[] = [];
-    for (const key of Object.keys(this.#branches)) {
-      const branch = this.#branches[key];
-      const durableBranch = asDurableJoinBranch(branch);
-      const result = durableBranch.__durustRegisterJoinBranch(context);
-      if (result.kind === "Pending") {
-        pending.push(memoizeJoinBranch({
-          ...result,
-          resolve: () => {
-            const resolved = result.resolve();
-            if (resolved.kind === "Resolved") {
-              return {
-                kind: "Resolved",
-                value: {
-                  ...resolved.value,
-                  value: { key, value: resolved.value.value }
-                }
-              };
-            }
-            return resolved as HotSuspendResolution<ReadyJoinBranch<unknown>>;
-          }
-        }));
-      } else {
-        values[key] = result.value;
-      }
-    }
-    if (pending.length > 0) {
-      return context.hotSuspendByKey(
-        hotCompositeWaitKey("join", pending),
-        () => resolveHotJoin(values, pending)
-      ).then(onfulfilled, _onrejected);
-    }
-    return Promise.resolve(onfulfilled ? onfulfilled(values) : (values as TResult1));
+    return coordinate<Record<string, unknown>>(
+      context, "join", Object.keys(this.#branches), Object.values(this.#branches)
+    ).then(onfulfilled, _onrejected);
   }
 }
 
@@ -3886,39 +3936,9 @@ class JoinAllDurablePromise implements PromiseLike<readonly unknown[]> {
         _onrejected
       );
     }
-    const values: unknown[] = [];
-    const pending: PendingJoinBranch<unknown>[] = [];
-    this.#branches.forEach((branch, index) => {
-      const durableBranch = asDurableJoinBranch(branch);
-      const result = durableBranch.__durustRegisterJoinBranch(context);
-      if (result.kind === "Pending") {
-        pending.push(memoizeJoinBranch({
-          ...result,
-          resolve: () => {
-            const resolved = result.resolve();
-            if (resolved.kind === "Resolved") {
-              return {
-                kind: "Resolved",
-                value: {
-                  ...resolved.value,
-                  value: { index, value: resolved.value.value }
-                }
-              };
-            }
-            return resolved as HotSuspendResolution<ReadyJoinBranch<unknown>>;
-          }
-        }));
-      } else {
-        values[index] = result.value;
-      }
-    });
-    if (pending.length > 0) {
-      return context.hotSuspendByKey(
-        hotCompositeWaitKey("joinAll", pending),
-        () => resolveHotJoinAll(values, pending)
-      ).then(onfulfilled, _onrejected);
-    }
-    return Promise.resolve(onfulfilled ? onfulfilled(values) : (values as TResult1));
+    return coordinate<readonly unknown[]>(
+      context, "joinAll", this.#branches.map((_, i) => String(i)), this.#branches
+    ).then(onfulfilled, _onrejected);
   }
 }
 
@@ -3945,62 +3965,9 @@ class SelectDurablePromise implements PromiseLike<SelectRuntimeResult> {
         _onrejected
       );
     }
-    // Before any branch registers, matching Rust's macro. See
-    // `WorkflowRuntimeContext.beginSelect`.
-    const selectCommandId = context.beginSelect();
-    const keys = Object.keys(this.#branches);
-    const ready: SelectReadyBranch[] = [];
-    const pending: PendingJoinBranch<unknown>[] = [];
-    keys.forEach((key, ordinal) => {
-      const branch = this.#branches[key];
-      const durableBranch = asDurableJoinBranch(branch);
-      const result = durableBranch.__durustRegisterJoinBranch(context);
-      if (result.kind === "Ready") {
-        ready.push({
-          ordinal,
-          key,
-          value: result.value,
-          eventId: result.eventId
-        });
-      } else {
-        pending.push(memoizeJoinBranch({
-          ...result,
-          resolve: () => {
-            const resolved = result.resolve();
-            if (resolved.kind === "Resolved") {
-              return {
-                kind: "Resolved",
-                value: {
-                  ...resolved.value,
-                  value: {
-                    ordinal,
-                    key,
-                    value: resolved.value.value,
-                    eventId: resolved.value.eventId
-                  }
-                }
-              };
-            }
-            return resolved as HotSuspendResolution<ReadyJoinBranch<unknown>>;
-          }
-        }));
-      }
-    });
-
-    if (ready.length === 0) {
-      return context.hotSuspendByKey(
-        hotCompositeWaitKey("select", pending),
-        () => resolveHotSelect(context, selectCommandId, keys, ready, pending)
-      ).then(onfulfilled, _onrejected);
-    }
-
-    const winner = context.resolveSelectWinner(selectCommandId, ready, selectBranchesDigest(keys));
-    // Every branch still in `pending` lost without producing a value: nothing
-    // resolves here, so this list is exactly Rust's `outputs[i].is_none()`
-    // losers.
-    cancelLosingSelectBranches(pending);
-    const result = { branch: winner.key, value: winner.value };
-    return Promise.resolve(onfulfilled ? onfulfilled(result) : (result as TResult1));
+    return coordinate<SelectRuntimeResult>(
+      context, "select", Object.keys(this.#branches), Object.values(this.#branches)
+    ).then(onfulfilled, _onrejected);
   }
 }
 
@@ -4027,59 +3994,9 @@ class SelectAllDurablePromise implements PromiseLike<SelectAllRuntimeResult> {
         _onrejected
       );
     }
-    // Before any branch registers, matching Rust's macro. See
-    // `WorkflowRuntimeContext.beginSelect`.
-    const selectCommandId = context.beginSelect();
-    const ready: SelectReadyBranch[] = [];
-    const pending: PendingJoinBranch<unknown>[] = [];
-    this.#branches.forEach((branch, ordinal) => {
-      const durableBranch = asDurableJoinBranch(branch);
-      const result = durableBranch.__durustRegisterJoinBranch(context);
-      if (result.kind === "Ready") {
-        ready.push({
-          ordinal,
-          key: String(ordinal),
-          value: result.value,
-          eventId: result.eventId
-        });
-      } else {
-        pending.push(memoizeJoinBranch({
-          ...result,
-          resolve: () => {
-            const resolved = result.resolve();
-            if (resolved.kind === "Resolved") {
-              return {
-                kind: "Resolved",
-                value: {
-                  ...resolved.value,
-                  value: {
-                    ordinal,
-                    key: String(ordinal),
-                    value: resolved.value.value,
-                    eventId: resolved.value.eventId
-                  }
-                }
-              };
-            }
-            return resolved as HotSuspendResolution<ReadyJoinBranch<unknown>>;
-          }
-        }));
-      }
-    });
-
-    if (ready.length === 0) {
-      const keys = this.#branches.map((_, index) => String(index));
-      return context.hotSuspendByKey(
-        hotCompositeWaitKey("selectAll", pending),
-        () => resolveHotSelectAll(context, selectCommandId, keys, ready, pending)
-      ).then(onfulfilled, _onrejected);
-    }
-
-    const keys = this.#branches.map((_, index) => String(index));
-    const winner = context.resolveSelectWinner(selectCommandId, ready, selectBranchesDigest(keys));
-    cancelLosingSelectBranches(pending);
-    const result = { index: Number(winner.key), value: winner.value };
-    return Promise.resolve(onfulfilled ? onfulfilled(result) : (result as TResult1));
+    return coordinate<SelectAllRuntimeResult>(
+      context, "selectAll", this.#branches.map((_, i) => String(i)), this.#branches
+    ).then(onfulfilled, _onrejected);
   }
 }
 
@@ -4155,14 +4072,15 @@ interface PendingJoinBranch<T> {
    * Withdraws whatever this branch registered with the provider — a wait, or
    * a scheduled activity.
    *
-   * Called by `select` and `selectAll` on every branch that lost without
-   * producing a value, and by nothing else: `join` and `joinAll` wait for
-   * every branch, so no branch of theirs is ever abandoned.
+   * A race cancels pending losers. A failed join only releases outstanding
+   * waits, leaving already scheduled activities intact.
    */
   cancel(): void;
+  releaseWait?(): void;
 }
 
 interface ReadyJoinBranch<T> {
+  readonly live?: boolean;
   readonly kind: "Ready";
   readonly value: T;
   readonly eventId: EventId;
@@ -4194,6 +4112,7 @@ function memoizeJoinBranch<T>(branch: PendingJoinBranch<T>): PendingJoinBranch<T
   return {
     kind: "Pending",
     key: branch.key,
+    releaseWait: () => branch.releaseWait?.(),
     cancel: () => {
       branch.cancel();
     },
@@ -4211,7 +4130,7 @@ function memoizeJoinBranch<T>(branch: PendingJoinBranch<T>): PendingJoinBranch<T
 }
 
 interface DurableJoinBranch<T> {
-  __durustRegisterJoinBranch(context: WorkflowRuntimeContext): JoinBranchResolution<T>;
+  __durustRegisterJoinBranch(context: WorkflowRuntimeContext, reserve?: boolean): JoinBranchResolution<T>;
 }
 
 function asDurableJoinBranch(branch: unknown): DurableJoinBranch<unknown> {
@@ -4234,99 +4153,74 @@ function hotCompositeWaitKey(
   return `${kind}:${pending.map((branch) => branch.key).join("|")}`;
 }
 
-function resolveHotJoin(
-  initialValues: Record<string, unknown>,
-  pending: readonly PendingJoinBranch<unknown>[]
-): HotSuspendResolution<Record<string, unknown>> {
-  const values = { ...initialValues };
-  for (const branch of pending) {
-    const resolution = branch.resolve();
-    if (resolution.kind !== "Resolved") {
-      return resolution as HotSuspendResolution<Record<string, unknown>>;
-    }
-    const joined = resolution.value.value as { readonly key: string; readonly value: unknown };
-    values[joined.key] = joined.value;
-  }
-  return { kind: "Resolved", value: values };
-}
-
-function resolveHotJoinAll(
-  initialValues: readonly unknown[],
-  pending: readonly PendingJoinBranch<unknown>[]
-): HotSuspendResolution<readonly unknown[]> {
-  const values = [...initialValues];
-  for (const branch of pending) {
-    const resolution = branch.resolve();
-    if (resolution.kind !== "Resolved") {
-      return resolution as HotSuspendResolution<readonly unknown[]>;
-    }
-    const joined = resolution.value.value as { readonly index: number; readonly value: unknown };
-    values[joined.index] = joined.value;
-  }
-  return { kind: "Resolved", value: values };
-}
-
-function resolveHotSelect(
-  context: WorkflowRuntimeContext,
-  selectCommandId: CommandId,
-  keys: readonly string[],
-  initialReady: readonly SelectReadyBranch[],
-  pending: readonly PendingJoinBranch<unknown>[]
-): HotSuspendResolution<SelectRuntimeResult> {
-  const ready = [...initialReady];
-  // The branches that are still pending on the pass that settles the select.
-  // A branch that resolved is not cancelled even when it loses: it already
-  // consumed its ready event, so there is nothing left with the provider to
-  // withdraw. Rust draws the same line with `outputs[i].is_none()`.
-  const unresolved: PendingJoinBranch<unknown>[] = [];
-  for (const branch of pending) {
-    const resolution = branch.resolve();
-    if (resolution.kind === "Rejected") {
-      return resolution as HotSuspendResolution<SelectRuntimeResult>;
-    }
-    if (resolution.kind === "Resolved") {
-      ready.push(resolution.value.value as SelectReadyBranch);
-    } else {
-      unresolved.push(branch);
-    }
-  }
-  if (ready.length === 0) {
-    return { kind: "Pending" };
-  }
-  const winner = context.resolveSelectWinner(selectCommandId, ready, selectBranchesDigest(keys));
-  cancelLosingSelectBranches(unresolved);
-  return { kind: "Resolved", value: { branch: winner.key, value: winner.value } };
-}
-
-/**
- * Withdraws every branch that lost a `select` without producing a value.
- *
- * Runs *after* the winner is recorded, never before, so a select that fails
- * its nondeterminism check leaves the losing branches alone — the same order
- * Rust's macro uses, where the cancel loop sits inside the `Ok(())` arm of
- * `__durust_select_record_winner`.
- */
-function cancelLosingSelectBranches(losers: readonly PendingJoinBranch<unknown>[]): void {
-  for (const loser of losers) {
-    loser.cancel();
-  }
-}
-
-function resolveHotSelectAll(
-  context: WorkflowRuntimeContext,
-  selectCommandId: CommandId,
-  keys: readonly string[],
-  initialReady: readonly SelectReadyBranch[],
-  pending: readonly PendingJoinBranch<unknown>[]
-): HotSuspendResolution<SelectAllRuntimeResult> {
-  const resolution = resolveHotSelect(context, selectCommandId, keys, initialReady, pending);
-  if (resolution.kind !== "Resolved") {
-    return resolution as HotSuspendResolution<SelectAllRuntimeResult>;
-  }
-  return {
-    kind: "Resolved",
-    value: { index: Number(resolution.value.branch), value: resolution.value.value }
+function observeSelect(winner: SelectReadyBranch): HotSuspendResolution<SelectRuntimeResult> {
+  const outcome = winner.outcome;
+  return outcome.kind === "Rejected" ? outcome : {
+    kind: "Resolved", value: { branch: winner.key, value: outcome.value.value }
   };
+}
+
+// Register once in input order. Re-probe only unsettled branches on each
+// wake. Both durable failures and successes participate in event ordering.
+function coordinate<T>(
+  context: WorkflowRuntimeContext,
+  kind: "select" | "selectAll" | "join" | "joinAll",
+  keys: readonly string[],
+  inputs: readonly unknown[]
+): Promise<T> {
+  const selectId = kind === "select" || kind === "selectAll" ? context.beginSelect() : undefined;
+  const branches = inputs.map(input => {
+    const branch = asDurableJoinBranch(input).__durustRegisterJoinBranch(context, selectId !== undefined);
+    return branch.kind === "Ready" ? branch : memoizeJoinBranch(branch);
+  });
+  const pending = branches.filter((b): b is PendingJoinBranch<unknown> => b.kind === "Pending");
+  return context.hotSuspendByKey<T>(hotCompositeWaitKey(kind, pending), () => {
+    const ready: SelectReadyBranch[] = [];
+    const unresolved: PendingJoinBranch<unknown>[] = [];
+    for (const [ordinal, branch] of branches.entries()) {
+      const outcome = branch.kind === "Ready" ? { kind: "Resolved" as const, value: branch } : branch.resolve();
+      if (outcome.kind === "Pending") {
+        if (branch.kind === "Pending") unresolved.push(branch);
+        continue;
+      }
+      const id = outcome.kind === "Rejected" ? outcome.eventId : outcome.value.eventId;
+      if (id === undefined) {
+        if (outcome.kind === "Rejected") return outcome;
+        throw new Error("missing ready event ID");
+      }
+      ready.push({ ordinal, key: keys[ordinal]!, eventId: id, outcome });
+    }
+    if (selectId !== undefined) {
+      if (ready.length === 0) return { kind: "Pending" };
+      const shape = `${kind === "select" ? "select" : "select_all"}:${keys.length}`;
+      const winner = context.resolveSelectWinner(selectId, ready, shape, keys);
+      for (const branch of unresolved) branch.cancel();
+      for (const candidate of ready) {
+        if (candidate.outcome.kind === "Resolved" && candidate.outcome.value.live &&
+            (winner.kind !== "Resolved" || candidate.key !== winner.value.branch)) {
+          const branch = branches[candidate.ordinal]!;
+          if (branch.kind === "Pending") branch.cancel();
+        }
+      }
+      if (winner.kind !== "Resolved") return winner;
+      const value = kind === "select" ? winner.value : { index: Number(winner.value.branch), value: winner.value.value };
+      return { kind: "Resolved", value: value as T };
+    }
+    let failure: SelectReadyBranch | undefined;
+    for (const candidate of ready) {
+      if (candidate.outcome.kind === "Rejected" && (!failure || compareSelectReadyBranches(candidate, failure) < 0)) {
+        failure = candidate;
+      }
+    }
+    if (failure?.outcome.kind === "Rejected") {
+      for (const branch of unresolved) branch.releaseWait?.();
+      return failure.outcome;
+    }
+    if (unresolved.length > 0) return { kind: "Pending" };
+    const values = ready.map(({ outcome }) => outcome.kind === "Resolved" ? outcome.value.value : undefined);
+    const value = kind === "joinAll" ? values : Object.fromEntries(keys.map((key, i) => [key, values[i]]));
+    return { kind: "Resolved", value: value as T };
+  });
 }
 
 function createDeferred<T>(): Deferred<T> {
@@ -4599,9 +4493,9 @@ function resolveTimerTimes(
 }
 
 function timerWaitId(id: CommandId): WaitId {
-  return waitId(`${id.runId}:timer:${id.seq}`);
+  return waitId(`${id.runId}:${id.seq}:timer`);
 }
 
 function signalWaitId(id: CommandId): WaitId {
-  return waitId(`${id.runId}:signal:${id.seq}`);
+  return waitId(`${id.runId}:${id.seq}:signal`);
 }

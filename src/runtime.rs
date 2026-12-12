@@ -214,6 +214,8 @@ pub(crate) struct RuntimeContext {
     replay_target_event_id: crate::EventId,
     needs_more_history: bool,
     last_ready_event_id: Option<crate::EventId>,
+    probing_select: bool,
+    select_offer: Option<SelectOffer>,
     next_command_seq: u64,
     indexes: ReadyEventIndexes,
     live_signals: BTreeMap<CommandSeq, SignalInboxRecordForRuntime>,
@@ -222,16 +224,7 @@ pub(crate) struct RuntimeContext {
     payload_hydration_requests: BTreeMap<String, PayloadHydrationRequest>,
     hydrated_payloads: BTreeMap<String, (usize, PayloadRef)>,
     signal_requests: Vec<LiveSignalRequest>,
-    append_events: Vec<NewHistoryEvent>,
-    upsert_waits: Vec<WaitRecord>,
-    schedule_activities: Vec<ActivityTask>,
-    schedule_activity_maps: Vec<ActivityMapTask>,
-    schedule_child_workflow_maps: Vec<ChildWorkflowMapTask>,
-    start_child_workflows: Vec<ChildStartOutboxMessage>,
-    consume_signals: Vec<SignalId>,
-    delete_waits: Vec<WaitId>,
-    cancel_commands: Vec<CommandId>,
-    query_projection: Option<PayloadRef>,
+    commit: crate::WorkflowTaskCommit,
 }
 
 /// Per-command-seq indexes over ready events (completions, failures, timer
@@ -429,20 +422,6 @@ pub(crate) struct SignalInboxRecordForRuntime {
     pub payload: PayloadRef,
 }
 
-pub(crate) struct RuntimeCommitParts {
-    pub append_events: Vec<NewHistoryEvent>,
-    pub upsert_waits: Vec<WaitRecord>,
-    pub schedule_activities: Vec<ActivityTask>,
-    pub schedule_activity_maps: Vec<ActivityMapTask>,
-    pub schedule_child_workflow_maps: Vec<ChildWorkflowMapTask>,
-    pub start_child_workflows: Vec<ChildStartOutboxMessage>,
-    pub consume_signals: Vec<SignalId>,
-    pub delete_waits: Vec<WaitId>,
-    pub cancel_commands: Vec<CommandId>,
-    pub query_projection: Option<PayloadRef>,
-    pub default_activity_options: ActivityOptions,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PayloadHydrationKind {
     Payload,
@@ -543,39 +522,20 @@ impl RuntimeContext {
             replay_target_event_id,
             needs_more_history: false,
             last_ready_event_id: None,
+            probing_select: false,
+            select_offer: None,
             next_command_seq,
             indexes,
             live_signals: BTreeMap::new(),
             payload_hydration_requests: BTreeMap::new(),
             hydrated_payloads: BTreeMap::new(),
             signal_requests: Vec::new(),
-            append_events: Vec::new(),
-            upsert_waits: Vec::new(),
-            schedule_activities: Vec::new(),
-            schedule_activity_maps: Vec::new(),
-            schedule_child_workflow_maps: Vec::new(),
-            start_child_workflows: Vec::new(),
-            consume_signals: Vec::new(),
-            delete_waits: Vec::new(),
-            cancel_commands: Vec::new(),
-            query_projection: None,
+            commit: crate::WorkflowTaskCommit::default(),
         }
     }
 
-    pub(crate) fn into_commit_parts(self) -> RuntimeCommitParts {
-        RuntimeCommitParts {
-            append_events: self.append_events,
-            upsert_waits: self.upsert_waits,
-            schedule_activities: self.schedule_activities,
-            schedule_activity_maps: self.schedule_activity_maps,
-            schedule_child_workflow_maps: self.schedule_child_workflow_maps,
-            start_child_workflows: self.start_child_workflows,
-            consume_signals: self.consume_signals,
-            delete_waits: self.delete_waits,
-            cancel_commands: self.cancel_commands,
-            query_projection: self.query_projection,
-            default_activity_options: self.default_activity_options,
-        }
+    pub(crate) fn into_commit(self) -> (crate::WorkflowTaskCommit, ActivityOptions) {
+        (self.commit, self.default_activity_options)
     }
 
     pub(crate) fn next_command_seq(&self) -> u64 {
@@ -638,7 +598,7 @@ impl RuntimeContext {
         let Some(signal) = signal else {
             return false;
         };
-        let consumed_by_task = self.consume_signals.contains(&signal.signal_id);
+        let consumed_by_task = self.commit.consume_signals.contains(&signal.signal_id);
         let handed_to_other_waiter = self
             .live_signals
             .values()
@@ -681,7 +641,7 @@ impl RuntimeContext {
     }
 
     fn record_next_appended_ready_event_id(&mut self) {
-        let offset = u64::try_from(self.append_events.len()).unwrap_or(u64::MAX);
+        let offset = u64::try_from(self.commit.append_events.len()).unwrap_or(u64::MAX);
         self.last_ready_event_id = Some(crate::EventId(
             self.replay_target_event_id.0.saturating_add(offset),
         ));
@@ -693,11 +653,12 @@ impl RuntimeContext {
 
     fn cancel_command(&mut self, command_id: CommandId) {
         if !self
+            .commit
             .cancel_commands
             .iter()
             .any(|existing| existing == &command_id)
         {
-            self.cancel_commands.push(command_id);
+            self.commit.cancel_commands.push(command_id);
         }
     }
 
@@ -722,6 +683,18 @@ impl RuntimeContext {
     ) -> Option<(crate::EventId, crate::HistoryEventType)> {
         self.peek_replay_command_event()
             .map(|event| (event.event_id, event.event_type()))
+    }
+
+    // A recorded receive is mandatory even though it was indexed by command
+    // for out-of-order replay. Other ready facts may belong to unused handles.
+    pub(crate) fn check_received_signals(&self) -> Result<()> {
+        if let Some((seq, (id, _))) = self.indexes.consumed_signals.first_key_value() {
+            return Err(Error::Nondeterminism(format!(
+                "SignalConsumed for command {} at event {id} was not replayed",
+                seq.0
+            )));
+        }
+        Ok(())
     }
 
     /// Where loading must resume when events up to the replay target are not
@@ -872,6 +845,15 @@ impl RuntimeContext {
         index: impl Fn(&mut ReadyEventIndexes) -> &mut BTreeMap<CommandSeq, (crate::EventId, V)>,
         hydrate: impl FnOnce(&mut Self, V) -> std::result::Result<V, V>,
     ) -> Option<V> {
+        if self.probing_select {
+            if let Some((id, _)) = index(&mut self.indexes).get(&command_id.seq) {
+                self.select_offer = Some(SelectOffer {
+                    id: *id,
+                    source: OfferSource::History(command_id.seq),
+                });
+            }
+            return None;
+        }
         let (event_id, value) = index(&mut self.indexes).remove(&command_id.seq)?;
         match hydrate(self, value) {
             Ok(value) => {
@@ -1009,6 +991,13 @@ impl RuntimeContext {
         if !self.replay_drained_for_live_events() {
             return None;
         }
+        if self.probing_select && self.live_signals.contains_key(&command_id.seq) {
+            self.select_offer = Some(SelectOffer {
+                id: crate::EventId(self.replay_target_event_id.0.saturating_add(1)),
+                source: OfferSource::Inbox,
+            });
+            return None;
+        }
         let mut signal = self.live_signals.remove(&command_id.seq)?;
         match self.ready_payload_or_request(PayloadHydrationKind::Payload, signal.payload) {
             Ok(payload) => {
@@ -1021,6 +1010,19 @@ impl RuntimeContext {
                 None
             }
         }
+    }
+
+    fn check_offered_signal(&self, id: &CommandId, name: &SignalName) -> Result<()> {
+        if self.probing_select
+            && let Some((_, consumed)) = self.indexes.consumed_signals.get(&id.seq)
+            && consumed.fingerprint != signal_fingerprint(name.clone())
+        {
+            return Err(Error::Nondeterminism(format!(
+                "signal command fingerprint changed for command {}",
+                id.seq.0
+            )));
+        }
+        Ok(())
     }
 
     fn take_consumed_signal(&mut self, command_id: &CommandId) -> Option<SignalConsumed> {
@@ -1051,6 +1053,9 @@ impl RuntimeContext {
         // the waiter a fresh record while its recorded consumption still sits
         // in a not-yet-loaded chunk, consuming two records for one wait.
         if !self.replay_drained_for_live_events() {
+            return;
+        }
+        if self.live_signals.contains_key(&command_id.seq) {
             return;
         }
         // Every pending waiter reads its inbox on every wake, whatever woke
@@ -1093,63 +1098,9 @@ impl RuntimeContext {
             .merge_overrides(overrides)
     }
 
-    /// The options an activity (or activity-map) command's `options_digest`
-    /// hashes.
-    ///
-    /// Identical to the scheduled options except for the task queue: this
-    /// hashes the queue the **caller asked for**, defaulted to
-    /// `TaskQueue::default()`, never this worker's configured
-    /// `activity_task_queue`. Folding the worker's fallback in made a command's
-    /// identity readable from the configuration of whichever worker happened to
-    /// schedule it — two workflow workers with different activity queues
-    /// fingerprinted the same unqueued `call_activity!` differently, and a run
-    /// scheduled by one failed replay on the other. A fingerprint answers "is
-    /// this the same command the workflow issued last time", and the workflow
-    /// issued the same call either way.
-    ///
-    /// **This is a breaking history-format change for Rust, and it is accepted
-    /// deliberately.** It is not a retraction: 0.2.0 and 0.2.1 both shipped the
-    /// resolved queue inside the digest, so there is no earlier behaviour to
-    /// return to. Measured over the two formulas, unqueued `call_activity!`
-    /// with default options:
-    ///
-    /// | worker `activity_task_queue` | 0.2.1 digest | this digest |
-    /// | --- | --- | --- |
-    /// | `default` | `sha256:619ac156…` | `sha256:619ac156…` |
-    /// | `activities` | `sha256:6ceafc6e…` | `sha256:619ac156…` |
-    /// | `queue-a` | `sha256:c41e6973…` | `sha256:619ac156…` |
-    ///
-    /// So a worker left on the default queue is byte-identical and unaffected,
-    /// and **every worker configured with any other activity queue fails its
-    /// in-flight runs' next replay** with `nondeterministic replay: activity
-    /// command fingerprint changed for command N` — or `activity map command
-    /// fingerprint changed` from the map site below, which shares this helper
-    /// and therefore moves identically. `README.md`'s own canonical setup is
-    /// `.activity_task_queue("payments")`, so this is a common shape, not an
-    /// exotic one.
-    ///
-    /// It is taken anyway because the alternative is permanent: while the
-    /// resolved queue is in the digest, *every future change* to a worker's
-    /// activity queue silently breaks replay for runs in flight, and a fleet
-    /// whose workers disagree can never replay each other's runs at all. One
-    /// documented break ends an unbounded series of undocumented ones. The
-    /// repair is in `README.md`'s `## Upgrading` section and is a **source**
-    /// change — naming the queue explicitly at every unqueued `call_activity!`
-    /// *and* `activity_map` site — because the old digest was a function of
-    /// the worker's own queue and no worker configuration can reproduce it.
-    ///
-    /// Defaulting to `TaskQueue::default()` rather than dropping the field is
-    /// what keeps the default configuration byte-identical, and it is the same
-    /// string `typescript/packages/core/src/runtime.ts` narrows against. On the
-    /// TypeScript side the same edit *is* a pure retraction, because the worker
-    /// there never passed its queue into the runtime before the change this
-    /// one accompanies.
-    ///
-    /// `default_activity_options` deliberately stays inside the digest. It is
-    /// an explicit statement about which options activities get, not about
-    /// which queue this worker claims from, and TypeScript has no equivalent
-    /// knob, so removing it here would be a separate decision with its own
-    /// fingerprint change.
+    /// Fingerprint the explicit options with the logical default queue.
+    /// The worker's local routing fallback only affects scheduling. The same
+    /// normalized options drive the portable and legacy digest comparisons.
     fn activity_fingerprint_options(&self, merged: &ActivityOptions) -> ActivityOptions {
         ActivityOptions {
             task_queue: Some(merged.task_queue.clone().unwrap_or_default()),
@@ -1157,6 +1108,42 @@ impl RuntimeContext {
             start_to_close_timeout: merged.start_to_close_timeout,
             heartbeat_timeout: merged.heartbeat_timeout,
         }
+    }
+
+    fn map_input_digest(&mut self, kind: CommandEventKind, input: &PayloadRef) -> Result<String> {
+        if self
+            .peek_replay_command_event()
+            .and_then(|event| kind.recorded(&event.data))
+            .and_then(|(_, fp)| fp.input_digest.as_deref())
+            .is_some_and(|d| d.starts_with("sha256:"))
+        {
+            return Ok(payload_digest(input));
+        }
+        crate::history::map_input_digest(input)
+    }
+
+    // Before the shared JSON representation, Rust hashed named MessagePack.
+    // Only accept the exact old encoding of the current options. The ordinary
+    // command comparison still checks the name, input and any map suffix.
+    fn activity_options_digest(
+        &mut self,
+        kind: CommandEventKind,
+        options: &ActivityOptions,
+    ) -> Result<String> {
+        let digest = options.digest()?;
+        if let Some((_, recorded)) = self
+            .peek_replay_command_event()
+            .and_then(|event| kind.recorded(&event.data))
+        {
+            let old = recorded
+                .options_digest
+                .split_once(":result=")
+                .map_or(recorded.options_digest.as_str(), |(hash, _)| hash);
+            if old != digest && old == options.legacy_digest()? {
+                return Ok(old.to_owned());
+            }
+        }
+        Ok(digest)
     }
 
     fn get_version(
@@ -1213,7 +1200,8 @@ impl RuntimeContext {
             change_id,
             version: max_supported,
         };
-        self.append_events
+        self.commit
+            .append_events
             .push(NewHistoryEvent::new(HistoryEventData::VersionMarker(
                 marker,
             )));
@@ -1264,7 +1252,7 @@ impl RuntimeContext {
         }
 
         let command_id = self.next_command_id();
-        self.append_events.push(NewHistoryEvent::new(
+        self.commit.append_events.push(NewHistoryEvent::new(
             HistoryEventData::DeprecatedPatchMarker(DeprecatedPatchMarker {
                 command_id,
                 patch_id,
@@ -1521,7 +1509,7 @@ where
                 if let Err(err) = crate::validate_inline_side_effect_payload(&payload) {
                     return Poll::Ready(Err(err));
                 }
-                runtime.append_events.push(NewHistoryEvent::new(
+                runtime.commit.append_events.push(NewHistoryEvent::new(
                     HistoryEventData::SideEffectMarker(SideEffectMarker {
                         command_id,
                         key: self.key.clone(),
@@ -1570,7 +1558,7 @@ where
     T: serde::Serialize + ?Sized,
 {
     with_context(|runtime| {
-        runtime.query_projection = Some(runtime.encode_payload(view)?);
+        runtime.commit.query_projection = Some(runtime.encode_payload(view)?);
         Ok(())
     })
 }
@@ -1623,9 +1611,14 @@ impl Future for ActivityHeartbeatFuture {
 pub trait DurableSelectBranch: Future + Unpin {
     #[doc(hidden)]
     fn __durust_cancel_branch(&self);
+    #[doc(hidden)]
+    fn __durust_release_join_wait(&self) {}
 }
 
-pub trait DurableJoinBranch: Future + Unpin {}
+pub trait DurableJoinBranch: Future + Unpin {
+    #[doc(hidden)]
+    fn __durust_release_wait(&self) {}
+}
 
 pub trait DurableBranchExt: DurableSelectBranch + Sized {
     fn map_ok<T, U, M>(self, mapper: M) -> MapOkBranch<Self, M>
@@ -1694,6 +1687,10 @@ where
     fn __durust_cancel_branch(&self) {
         self.branch.__durust_cancel_branch();
     }
+
+    fn __durust_release_join_wait(&self) {
+        self.branch.__durust_release_join_wait();
+    }
 }
 
 impl<B, M, T, U> DurableJoinBranch for MapOkBranch<B, M>
@@ -1701,6 +1698,9 @@ where
     B: DurableSelectBranch + DurableJoinBranch + Future<Output = Result<T>>,
     M: FnOnce(T) -> U + Unpin,
 {
+    fn __durust_release_wait(&self) {
+        self.branch.__durust_release_wait();
+    }
 }
 
 pub struct BoxSelectBranch<T> {
@@ -1721,9 +1721,17 @@ impl<T> DurableSelectBranch for BoxSelectBranch<T> {
     fn __durust_cancel_branch(&self) {
         self.branch.__durust_cancel_branch();
     }
+
+    fn __durust_release_join_wait(&self) {
+        self.branch.__durust_release_join_wait();
+    }
 }
 
-impl<T> DurableJoinBranch for BoxSelectBranch<T> {}
+impl<T> DurableJoinBranch for BoxSelectBranch<T> {
+    fn __durust_release_wait(&self) {
+        self.branch.__durust_release_join_wait();
+    }
+}
 
 pub fn join_all<I, B, T>(branches: I) -> JoinAllFuture<B, T>
 where
@@ -1777,6 +1785,7 @@ where
         }
 
         let mut made_progress = false;
+        let mut first_error = None;
         for index in 0..self.branches.len() {
             if self.outputs[index].is_some() {
                 continue;
@@ -1784,20 +1793,25 @@ where
             let Some(branch) = self.branches[index].as_mut() else {
                 continue;
             };
+            __durust_select_clear_ready_event_id();
             match Pin::new(branch).poll(cx) {
                 Poll::Ready(Ok(value)) => {
                     self.outputs[index] = Some(value);
                     self.branches[index] = None;
                     made_progress = true;
                 }
-                Poll::Ready(Err(err)) => {
-                    self.done = true;
-                    return Poll::Ready(Err(err));
-                }
+                Poll::Ready(Err(err)) => __durust_join_error(&mut first_error, err),
                 Poll::Pending => {}
             }
         }
 
+        if let Some((_, error)) = first_error {
+            for branch in self.branches.iter().flatten() {
+                branch.__durust_release_wait();
+            }
+            self.done = true;
+            return Poll::Ready(Err(error));
+        }
         if self.outputs.iter().all(Option::is_some) {
             self.done = true;
             let outputs = self
@@ -1839,7 +1853,7 @@ where
         branches_digest: format!("select_all:{}", branches.len()),
         branches,
         outputs,
-        command_id: None,
+        select: __DurustSelect::default(),
         done: false,
     }
 }
@@ -1850,8 +1864,8 @@ where
     T: Unpin,
 {
     branches: Vec<Option<B>>,
-    outputs: Vec<Option<(crate::EventId, Result<T>)>>,
-    command_id: Option<CommandId>,
+    outputs: Vec<Option<Result<T>>>,
+    select: __DurustSelect,
     branches_digest: String,
     done: bool,
 }
@@ -1882,97 +1896,42 @@ where
                 "select_all requires at least one durable branch".to_owned(),
             )));
         }
-        if self.command_id.is_none() {
-            self.command_id = Some(with_context(|runtime| runtime.next_command_id()));
+        let this = self.as_mut().get_mut();
+        this.select.begin();
+        for (index, branch) in this.branches.iter_mut().enumerate() {
+            let branch = branch.as_mut().expect("select branch");
+            this.select
+                .probe(index as u32, branch, cx, &mut this.outputs[index])?;
         }
-
-        for index in 0..self.branches.len() {
-            if self.outputs[index].is_some() {
-                continue;
-            }
-            let Some(branch) = self.branches[index].as_mut() else {
-                continue;
+        let Poll::Ready(winner) = this.select.choose(&this.branches_digest)? else {
+            return Poll::Pending;
+        };
+        let index = winner as usize;
+        if this.outputs[index].is_none() {
+            let branch = this.branches[index].as_mut().expect("selected branch");
+            let Poll::Ready(value) = Pin::new(branch).poll(cx) else {
+                return Poll::Pending;
             };
-            with_context(|runtime| {
-                runtime.take_last_ready_event_id();
-            });
-            match Pin::new(branch).poll(cx) {
-                Poll::Ready(Ok(value)) => {
-                    let event_id = with_context(|runtime| runtime.take_last_ready_event_id())
-                        .unwrap_or(crate::EventId::ZERO);
-                    self.outputs[index] = Some((event_id, Ok(value)));
-                }
-                Poll::Ready(Err(err)) => {
-                    if let Some(event_id) =
-                        with_context(|runtime| runtime.take_last_ready_event_id())
-                    {
-                        self.outputs[index] = Some((event_id, Err(err)));
-                    } else {
-                        self.done = true;
-                        return Poll::Ready(Err(err));
-                    }
-                }
-                Poll::Pending => {}
+            this.outputs[index] = Some(value);
+        }
+        this.select.finish(winner, &this.branches_digest);
+        for (ordinal, branch) in this.branches.iter().enumerate() {
+            if ordinal != index
+                && let Some(branch) = branch
+            {
+                this.select.cancel_loser(ordinal as u32, branch);
             }
         }
-
-        // The branch this poll would pick with nothing recorded: earliest
-        // observed fact first, ties broken by ordinal.
-        let mut live_choice: Option<(usize, crate::EventId)> = None;
-        for (index, output) in self.outputs.iter().enumerate() {
-            if let Some((event_id, _)) = output {
-                match live_choice {
-                    Some((choice_index, choice_event_id))
-                        if (choice_event_id, choice_index) <= (*event_id, index) => {}
-                    _ => live_choice = Some((index, *event_id)),
-                }
-            }
-        }
-        let command_id = self
-            .command_id
-            .as_ref()
-            .expect("select_all command id initialized")
-            .clone();
-        let outputs = &self.outputs;
-        let resolved = __durust_select_resolve(
-            &command_id,
-            &self.branches_digest,
-            |ordinal| {
-                outputs
-                    .get(ordinal as usize)
-                    .is_some_and(|output| output.is_some())
-            },
-            live_choice.map(|(index, _)| index as u32),
-        );
-        match resolved {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(err)) => {
-                self.done = true;
-                Poll::Ready(Err(err))
-            }
-            Poll::Ready(Ok(winner_ordinal)) => {
-                let winner_index = winner_ordinal as usize;
-                for index in 0..self.branches.len() {
-                    if index != winner_index
-                        && self.outputs[index].is_none()
-                        && let Some(branch) = self.branches[index].as_ref()
-                    {
-                        branch.__durust_cancel_branch();
-                    }
-                }
-                self.done = true;
-                let (_, value) = self.outputs[winner_index]
-                    .take()
-                    .expect("select_all winner completed without output");
-                match value {
-                    Ok(value) => Poll::Ready(Ok(SelectAllWinner {
-                        branch_index: winner_index,
-                        value,
-                    })),
-                    Err(err) => Poll::Ready(Err(err)),
-                }
-            }
-        }
+        this.done = true;
+        Poll::Ready(
+            this.outputs[index]
+                .take()
+                .expect("selected output")
+                .map(|value| SelectAllWinner {
+                    branch_index: index,
+                    value,
+                }),
+        )
     }
 }
 
@@ -1983,97 +1942,190 @@ where
 {
 }
 
+#[derive(Debug, Clone, Copy)]
+enum OfferSource {
+    History(CommandSeq),
+    Inbox,
+    Immediate,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SelectOffer {
+    id: crate::EventId,
+    source: OfferSource,
+}
+
+/// Shared by the heterogeneous macro and the dynamic selector. Probing a
+/// branch registers its command but leaves the value in the ready index.
+/// Only the chosen branch gets a normal poll, which can suspend for I/O.
 #[doc(hidden)]
-pub fn __durust_select_ensure_command_id(command_id: &mut Option<CommandId>) {
-    if command_id.is_none() {
-        *command_id = Some(with_context(|runtime| runtime.next_command_id()));
+#[derive(Default)]
+pub struct __DurustSelect {
+    command: Option<CommandId>,
+    offers: BTreeMap<u32, SelectOffer>,
+    chosen: Option<u32>,
+}
+
+impl __DurustSelect {
+    pub fn begin(&mut self) {
+        self.command
+            .get_or_insert_with(|| with_context(|r| r.next_command_id()));
+    }
+
+    pub fn probe<B: DurableSelectBranch<Output = Result<T>>, T>(
+        &mut self,
+        ordinal: u32,
+        branch: &mut B,
+        cx: &mut Context<'_>,
+        output: &mut Option<Result<T>>,
+    ) -> Result<()> {
+        if self.chosen.is_some() || self.offers.contains_key(&ordinal) {
+            return Ok(());
+        }
+        with_context(|r| {
+            r.probing_select = true;
+            r.last_ready_event_id = None;
+        });
+        let poll = Pin::new(branch).poll(cx);
+        let (offer, id) = with_context(|r| {
+            r.probing_select = false;
+            (r.select_offer.take(), r.take_last_ready_event_id())
+        });
+        if let Poll::Ready(value) = poll {
+            if id.is_none()
+                && let Err(err) = value
+            {
+                return Err(err);
+            }
+            *output = Some(value);
+            self.offers.insert(
+                ordinal,
+                SelectOffer {
+                    id: id.unwrap_or(crate::EventId::ZERO),
+                    source: OfferSource::Immediate,
+                },
+            );
+        } else if let Some(offer) = offer {
+            self.offers.insert(ordinal, offer);
+        }
+        Ok(())
+    }
+
+    pub fn choose(&mut self, digest: &str) -> Poll<Result<u32>> {
+        if let Some(winner) = self.chosen {
+            return Poll::Ready(Ok(winner));
+        }
+        let command = self.command.as_ref().expect("select command");
+        with_context(|r| {
+            let ordinal = if let Some(event) = r.peek_replay_command_event()
+                && let HistoryEventData::SelectWinner(winner) = &event.data
+            {
+                if winner.select_command_id != *command {
+                    return Poll::Ready(Err(Error::Nondeterminism(format!(
+                        "expected SelectWinner command {}, found {}",
+                        command.seq.0, winner.select_command_id.seq.0
+                    ))));
+                }
+                if winner.branches_digest != digest {
+                    return Poll::Ready(Err(Error::Nondeterminism(format!(
+                        "select branch set changed for command {}: recorded digest `{}`, current `{}`",
+                        command.seq.0, winner.branches_digest, digest
+                    ))));
+                }
+                let ordinal = winner.branch_ordinal;
+                if !self.offers.contains_key(&ordinal) {
+                    if r.request_more_history_if_available() {
+                        return Poll::Pending;
+                    }
+                    return Poll::Ready(Err(Error::Nondeterminism(format!(
+                        "select command {} recorded branch {ordinal} as the winner, but replay never produced that branch's result",
+                        command.seq.0
+                    ))));
+                }
+                ordinal
+            } else {
+                if r.request_more_history_if_available() {
+                    return Poll::Pending;
+                }
+                let Some((&ordinal, _)) = self
+                    .offers
+                    .iter()
+                    .min_by_key(|(ordinal, offer)| (offer.id, **ordinal))
+                else {
+                    return Poll::Pending;
+                };
+                ordinal
+            };
+            self.chosen = Some(ordinal);
+            Poll::Ready(Ok(ordinal))
+        })
+    }
+
+    pub fn finish(&mut self, ordinal: u32, digest: &str) {
+        with_context(|r| {
+            if r.peek_replay_command_event()
+                .is_some_and(|e| matches!(e.data, HistoryEventData::SelectWinner(_)))
+            {
+                r.advance_replay();
+            } else {
+                r.commit
+                    .append_events
+                    .push(NewHistoryEvent::new(HistoryEventData::SelectWinner(
+                        SelectWinner {
+                            select_command_id: self.command.take().expect("select command"),
+                            branch_ordinal: ordinal,
+                            branches_digest: digest.to_owned(),
+                        },
+                    )));
+            }
+        })
+    }
+
+    pub fn cancel_loser<B: DurableSelectBranch>(&self, ordinal: u32, branch: &B) {
+        match self.offers.get(&ordinal).map(|offer| offer.source) {
+            Some(OfferSource::History(seq)) => with_context(|r| {
+                let indexes = &mut r.indexes;
+                let id = self.offers[&ordinal].id;
+                // A child start and result can share a sequence. Retire only the offered fact.
+                fn retire<T>(
+                    index: &mut BTreeMap<CommandSeq, (crate::EventId, T)>,
+                    seq: CommandSeq,
+                    id: crate::EventId,
+                ) {
+                    if index.get(&seq).is_some_and(|(event, _)| *event == id) {
+                        index.remove(&seq);
+                    }
+                }
+                retire(&mut indexes.completions, seq, id);
+                retire(&mut indexes.failures, seq, id);
+                retire(&mut indexes.child_starts, seq, id);
+                retire(&mut indexes.child_completions, seq, id);
+                retire(&mut indexes.child_failures, seq, id);
+                retire(&mut indexes.child_cancellations, seq, id);
+                retire(&mut indexes.timers, seq, id);
+                retire(&mut indexes.consumed_signals, seq, id);
+            }),
+            Some(OfferSource::Immediate) => {}
+            Some(OfferSource::Inbox) | None => branch.__durust_cancel_branch(),
+        }
     }
 }
 
 #[doc(hidden)]
 pub fn __durust_select_clear_ready_event_id() {
-    with_context(|runtime| {
-        runtime.take_last_ready_event_id();
+    with_context(|r| {
+        r.take_last_ready_event_id();
     });
 }
 
 #[doc(hidden)]
-pub fn __durust_select_take_ready_event_id() -> Option<crate::EventId> {
-    with_context(|runtime| runtime.take_last_ready_event_id())
-}
-
-/// Settles which branch of a `select!` or `select_all` wins.
-///
-/// Replay **follows** the recorded decision rather than recomputing it. That
-/// is what lets the commit fence be the claim token alone: recomputing meant
-/// comparing the arrival order of the winning fact against every other
-/// branch's, which only held if no unrelated fact had been appended to the run
-/// since the task was claimed.
-///
-/// `ready` reports whether a branch already produced an output this poll, and
-/// `live_choice` is the branch this poll would pick with nothing recorded —
-/// earliest observed fact first, ties broken by ordinal. Neither closure may
-/// call a durable API; both run under the context borrow.
-#[doc(hidden)]
-pub fn __durust_select_resolve(
-    select_command_id: &CommandId,
-    branches_digest: &str,
-    ready: impl Fn(u32) -> bool,
-    live_choice: Option<u32>,
-) -> Poll<Result<u32>> {
-    with_context(|runtime| {
-        // Borrowed, not cloned: the recorded winner is only compared field by
-        // field against what this select just observed.
-        if let Some(event) = runtime.peek_replay_command_event()
-            && let HistoryEventData::SelectWinner(winner) = &event.data
-        {
-            if winner.select_command_id.seq != select_command_id.seq {
-                return Poll::Ready(Err(Error::Nondeterminism(format!(
-                    "expected SelectWinner command {}, found {}",
-                    select_command_id.seq.0, winner.select_command_id.seq.0
-                ))));
-            }
-            if winner.branches_digest != branches_digest {
-                return Poll::Ready(Err(Error::Nondeterminism(format!(
-                    "select branch set changed for command {}: recorded digest `{}`, current `{}`",
-                    select_command_id.seq.0, winner.branches_digest, branches_digest
-                ))));
-            }
-            let recorded = winner.branch_ordinal;
-            if ready(recorded) {
-                runtime.advance_replay();
-                return Poll::Ready(Ok(recorded));
-            }
-            // The recorded winner has not produced its output yet. Its fact was
-            // committed no later than this `SelectWinner`, so more history must
-            // still be loading; with all of it loaded the history contradicts
-            // itself.
-            if runtime.request_more_history_if_available() {
-                return Poll::Pending;
-            }
-            return Poll::Ready(Err(Error::Nondeterminism(format!(
-                "select command {} recorded branch {recorded} as the winner, but replay never \
-                 produced that branch's result",
-                select_command_id.seq.0
-            ))));
-        }
-        if runtime.request_more_history_if_available() {
-            return Poll::Pending;
-        }
-        let Some(branch_ordinal) = live_choice else {
-            return Poll::Pending;
-        };
-        runtime
-            .append_events
-            .push(NewHistoryEvent::new(HistoryEventData::SelectWinner(
-                SelectWinner {
-                    select_command_id: select_command_id.clone(),
-                    branch_ordinal,
-                    branches_digest: branches_digest.to_owned(),
-                },
-            )));
-        Poll::Ready(Ok(branch_ordinal))
-    })
+pub fn __durust_join_error(current: &mut Option<(crate::EventId, Error)>, error: Error) {
+    // Poll order already supplies the ordinal tie break. Task faults have
+    // no durable ID and must escape the race ahead of recorded failures.
+    let id = with_context(|r| r.take_last_ready_event_id()).unwrap_or(crate::EventId::ZERO);
+    if current.as_ref().is_none_or(|(earlier, _)| id < *earlier) {
+        *current = Some((id, error));
+    }
 }
 
 pub struct ActivityFuture<A>
@@ -2322,52 +2374,53 @@ fn poll_activity_schedule<A>(
 where
     A: Activity,
 {
-    let Poll::Ready((command_id, _)) =
-        runtime.match_or_append_command(
-            CommandEventKind::Activity,
-            |runtime| {
-                let merged = runtime.merged_activity_options(options);
-                let fingerprint_options = runtime.activity_fingerprint_options(&merged);
-                let options =
-                    merged.with_task_queue_fallback(runtime.worker_activity_task_queue.clone());
-                let task_queue = options
-                    .task_queue
-                    .clone()
-                    .expect("effective activity options include task queue fallback");
-                let retry_policy = options.effective_retry_policy();
-                let activity_input = input
-                    .as_ref()
-                    .expect("activity input exists before schedule");
-                let input_ref = runtime.encode_payload(activity_input)?;
-                let fingerprint = activity_fingerprint(
-                    A::activity_name(),
-                    payload_digest(&input_ref),
-                    fingerprint_options.digest()?,
-                );
-                Ok((fingerprint, (options, task_queue, retry_policy, input_ref)))
-            },
-            |runtime, command_id, fingerprint, (options, task_queue, retry_policy, input_ref)| {
-                let scheduled = ActivityScheduled {
-                    command_id: command_id.clone(),
-                    activity_name: A::activity_name(),
-                    task_queue,
-                    retry_policy,
-                    start_to_close_timeout: options.start_to_close_timeout,
-                    heartbeat_timeout: options.heartbeat_timeout,
-                    input: input_ref,
-                    fingerprint,
-                };
-                // Derive the task from the borrow, then move the event in. The
-                // reverse order cloned the whole `ActivityScheduled` — including
-                // the encoded input — for every scheduled activity.
+    let Poll::Ready((command_id, _)) = runtime.match_or_append_command(
+        CommandEventKind::Activity,
+        |runtime| {
+            let merged = runtime.merged_activity_options(options);
+            let fingerprint_options = runtime.activity_fingerprint_options(&merged);
+            let options =
+                merged.with_task_queue_fallback(runtime.worker_activity_task_queue.clone());
+            let task_queue = options
+                .task_queue
+                .clone()
+                .expect("effective activity options include task queue fallback");
+            let retry_policy = options.effective_retry_policy();
+            let activity_input = input
+                .as_ref()
+                .expect("activity input exists before schedule");
+            let input_ref = runtime.encode_payload(activity_input)?;
+            let fingerprint = activity_fingerprint(
+                A::activity_name(),
+                payload_digest(&input_ref),
                 runtime
-                    .schedule_activities
-                    .push(ActivityTask::from_scheduled(&scheduled));
-                runtime.append_events.push(NewHistoryEvent::new(
-                    HistoryEventData::ActivityScheduled(scheduled),
-                ));
-            },
-        )?
+                    .activity_options_digest(CommandEventKind::Activity, &fingerprint_options)?,
+            );
+            Ok((fingerprint, (options, task_queue, retry_policy, input_ref)))
+        },
+        |runtime, command_id, fingerprint, (options, task_queue, retry_policy, input_ref)| {
+            let scheduled = ActivityScheduled {
+                command_id: command_id.clone(),
+                activity_name: A::activity_name(),
+                task_queue,
+                retry_policy,
+                start_to_close_timeout: options.start_to_close_timeout,
+                heartbeat_timeout: options.heartbeat_timeout,
+                input: input_ref,
+                fingerprint,
+            };
+            // Derive the task from the borrow, then move the event in. The
+            // reverse order cloned the whole `ActivityScheduled` — including
+            // the encoded input — for every scheduled activity.
+            runtime
+                .commit
+                .schedule_activities
+                .push(ActivityTask::from_scheduled(&scheduled));
+            runtime.commit.append_events.push(NewHistoryEvent::new(
+                HistoryEventData::ActivityScheduled(scheduled),
+            ));
+        },
+    )?
     else {
         return Poll::Pending;
     };
@@ -2499,7 +2552,73 @@ pub struct ActivityMapHandle {
     command_id: CommandId,
 }
 
+/// Stable address of a successful map result in the append history. Pass
+/// this to an activity to avoid expanding the results during workflow replay.
+/// It is valid for the retention lifetime of the original run.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapResultLocation {
+    pub run_id: RunId,
+    pub event_id: crate::EventId,
+}
+
+impl MapResultLocation {
+    /// Read only the root in activity or client code. Decode the root as
+    /// `ActivityMapResultManifest` or `ChildWorkflowMapResultManifest` and
+    /// call `DurableBackend::hydrate_payload` on each page and item in turn.
+    pub async fn read_manifest<B: crate::DurableBackend>(&self, backend: &B) -> Result<PayloadRef> {
+        let chunk = backend
+            .stream_history_for_replay(crate::StreamHistoryRequest {
+                run_id: self.run_id.clone(),
+                after_event_id: crate::EventId(self.event_id.0.saturating_sub(1)),
+                up_to_event_id: self.event_id,
+                max_events: 1,
+                max_bytes: usize::MAX,
+            })
+            .await?;
+        let root = match chunk
+            .events
+            .into_iter()
+            .next()
+            .filter(|e| e.event_id == self.event_id)
+            .map(|e| e.data)
+        {
+            Some(HistoryEventData::ActivityMapCompleted(done)) => done.result_manifest,
+            Some(HistoryEventData::ChildWorkflowMapCompleted(done)) => done.result_manifest,
+            _ => {
+                return Err(Error::PayloadDecode(
+                    "map completion missing at result location".into(),
+                ));
+            }
+        };
+        backend.hydrate_payload(root).await
+    }
+}
+
 impl ActivityMapHandle {
+    /// Await the same outcome as `result_manifest`, leaving the results in
+    /// storage for a reducer. Observe the handle once, through either method.
+    pub async fn result_location(&self) -> Result<MapResultLocation> {
+        std::future::poll_fn(|_| {
+            with_context(|runtime| {
+                let id = &self.command_id;
+                if let Some((event_id, _)) = runtime.indexes.map_completions.remove(&id.seq) {
+                    runtime.record_ready_event_id(event_id);
+                    return Poll::Ready(Ok(MapResultLocation {
+                        run_id: id.run_id.clone(),
+                        event_id,
+                    }));
+                }
+                if let Some(failure) = runtime.take_map_failure(id) {
+                    return Poll::Ready(Err(Error::ActivityFailed(failure)));
+                }
+                runtime.request_more_history_if_available();
+                Poll::Pending
+            })
+        })
+        .await
+    }
+
     pub fn result_manifest(&self) -> ActivityMapResultFuture {
         ActivityMapResultFuture {
             command_id: self.command_id.clone(),
@@ -2563,7 +2682,8 @@ where
                     .clone()
                     .expect("effective activity options include task queue fallback");
                 let retry_policy = options.effective_retry_policy();
-                let options_digest = fingerprint_options.digest()?;
+                let options_digest = runtime
+                    .activity_options_digest(CommandEventKind::ActivityMap, &fingerprint_options)?;
                 // Taken, not cloned, so a replayed map does not copy the
                 // manifest root it never uses. Taken only after every fallible
                 // step above has passed, so a rejected build leaves the future
@@ -2575,7 +2695,7 @@ where
                     .expect("input manifest checked above");
                 let fingerprint = activity_map_fingerprint(
                     A::activity_name(),
-                    payload_digest(&input_manifest),
+                    runtime.map_input_digest(CommandEventKind::ActivityMap, &input_manifest)?,
                     result_manifest_name.clone(),
                     max_in_flight,
                     options_digest,
@@ -2594,7 +2714,7 @@ where
             |runtime, command_id, fingerprint, prepared| {
                 let (options, task_queue, retry_policy, input_manifest, result_manifest_name) =
                     prepared;
-                runtime.schedule_activity_maps.push(ActivityMapTask {
+                runtime.commit.schedule_activity_maps.push(ActivityMapTask {
                     map_command_id: command_id.clone(),
                     activity_name: A::activity_name(),
                     task_queue: task_queue.clone(),
@@ -2605,7 +2725,7 @@ where
                     result_manifest_name: result_manifest_name.clone(),
                     max_in_flight,
                 });
-                runtime.append_events.push(NewHistoryEvent::new(
+                runtime.commit.append_events.push(NewHistoryEvent::new(
                     HistoryEventData::ActivityMapScheduled(ActivityMapScheduled {
                         command_id: command_id.clone(),
                         activity_name: A::activity_name(),
@@ -2797,6 +2917,29 @@ pub struct ChildWorkflowMapHandle {
 }
 
 impl ChildWorkflowMapHandle {
+    /// Await the same outcome as `result_manifest`, leaving the results in
+    /// storage for a reducer. Observe the handle once, through either method.
+    pub async fn result_location(&self) -> Result<MapResultLocation> {
+        std::future::poll_fn(|_| {
+            with_context(|runtime| {
+                let id = &self.command_id;
+                if let Some((event_id, _)) = runtime.indexes.child_map_completions.remove(&id.seq) {
+                    runtime.record_ready_event_id(event_id);
+                    return Poll::Ready(Ok(MapResultLocation {
+                        run_id: id.run_id.clone(),
+                        event_id,
+                    }));
+                }
+                if let Some(failure) = runtime.take_child_map_failure(id) {
+                    return Poll::Ready(Err(Error::ChildWorkflowMapFailed(failure)));
+                }
+                runtime.request_more_history_if_available();
+                Poll::Pending
+            })
+        })
+        .await
+    }
+
     pub fn result_manifest(&self) -> ChildWorkflowMapResultFuture {
         ChildWorkflowMapResultFuture {
             command_id: self.command_id.clone(),
@@ -2862,7 +3005,8 @@ where
                     .unwrap_or_else(|| runtime.worker_workflow_task_queue.clone());
                 let fingerprint = child_workflow_map_fingerprint(
                     W::workflow_type(),
-                    payload_digest(&input_manifest),
+                    runtime
+                        .map_input_digest(CommandEventKind::ChildWorkflowMap, &input_manifest)?,
                     result_manifest_name.clone(),
                     workflow_id_prefix.clone(),
                     max_in_flight,
@@ -2884,6 +3028,7 @@ where
                 let (task_queue, input_manifest, result_manifest_name, workflow_id_prefix) =
                     prepared;
                 runtime
+                    .commit
                     .schedule_child_workflow_maps
                     .push(ChildWorkflowMapTask {
                         map_command_id: command_id.clone(),
@@ -2896,7 +3041,7 @@ where
                         parent_close_policy,
                         failure_mode,
                     });
-                runtime.append_events.push(NewHistoryEvent::new(
+                runtime.commit.append_events.push(NewHistoryEvent::new(
                     HistoryEventData::ChildWorkflowMapScheduled(ChildWorkflowMapScheduled {
                         command_id: command_id.clone(),
                         workflow_type: W::workflow_type(),
@@ -3150,9 +3295,10 @@ where
                 // Derive the outbox message from the borrow, then move the
                 // event in, so the encoded child input is not deep-cloned.
                 runtime
+                    .commit
                     .start_child_workflows
                     .push(ChildStartOutboxMessage::from_requested(&requested));
-                runtime.append_events.push(NewHistoryEvent::new(
+                runtime.commit.append_events.push(NewHistoryEvent::new(
                     HistoryEventData::ChildWorkflowStartRequested(requested),
                 ));
                 self.state = ChildWorkflowSpawnState::Waiting(command_id.clone(), workflow_id);
@@ -3318,40 +3464,46 @@ impl Future for TimerFuture {
 }
 
 impl DurableSelectBranch for TimerFuture {
+    fn __durust_release_join_wait(&self) {
+        self.__durust_cancel_branch();
+    }
     fn __durust_cancel_branch(&self) {
         if let TimerFutureState::Waiting(command_id) = &self.state {
-            with_context(|runtime| runtime.delete_waits.push(timer_wait_id(command_id)));
+            with_context(|runtime| runtime.commit.delete_waits.push(timer_wait_id(command_id)));
         }
     }
 }
 
-impl DurableJoinBranch for TimerFuture {}
+impl DurableJoinBranch for TimerFuture {
+    fn __durust_release_wait(&self) {
+        self.__durust_cancel_branch();
+    }
+}
 
 impl TimerFuture {
     fn poll_init(&mut self, runtime: &mut RuntimeContext) -> Poll<Result<()>> {
         let timer = self.timer;
-        let Poll::Ready((command_id, disposition)) =
-            runtime.match_or_append_command(
-                CommandEventKind::Timer,
-                |runtime| Ok(timer.fingerprint_and_fire_at(runtime.now)),
-                |runtime, command_id, fingerprint, fire_at| {
-                    runtime.append_events.push(NewHistoryEvent::new(
-                        HistoryEventData::TimerStarted(TimerStarted {
-                            command_id: command_id.clone(),
-                            fire_at,
-                            fingerprint,
-                        }),
-                    ));
-                    runtime.upsert_waits.push(WaitRecord {
-                        wait_id: timer_wait_id(command_id),
-                        run_id: runtime.run_id.clone(),
+        let Poll::Ready((command_id, disposition)) = runtime.match_or_append_command(
+            CommandEventKind::Timer,
+            |runtime| Ok(timer.fingerprint_and_fire_at(runtime.now)),
+            |runtime, command_id, fingerprint, fire_at| {
+                runtime.commit.append_events.push(NewHistoryEvent::new(
+                    HistoryEventData::TimerStarted(TimerStarted {
                         command_id: command_id.clone(),
-                        kind: WaitKind::Timer,
-                        key: "timer".to_owned(),
-                        ready_at: Some(fire_at),
-                    });
-                },
-            )?
+                        fire_at,
+                        fingerprint,
+                    }),
+                ));
+                runtime.commit.upsert_waits.push(WaitRecord {
+                    wait_id: timer_wait_id(command_id),
+                    run_id: runtime.run_id.clone(),
+                    command_id: command_id.clone(),
+                    kind: WaitKind::Timer,
+                    key: "timer".to_owned(),
+                    ready_at: Some(fire_at),
+                });
+            },
+        )?
         else {
             return Poll::Pending;
         };
@@ -3457,17 +3609,27 @@ impl<T> DurableSelectBranch for SignalFuture<T>
 where
     T: serde::de::DeserializeOwned,
 {
+    fn __durust_release_join_wait(&self) {
+        self.__durust_cancel_branch();
+    }
     fn __durust_cancel_branch(&self) {
         if let SignalFutureState::Waiting(command_id) = &self.state {
             with_context(|runtime| {
-                runtime.delete_waits.push(signal_wait_id(command_id));
+                runtime.commit.delete_waits.push(signal_wait_id(command_id));
                 runtime.abandon_live_signal(command_id);
             });
         }
     }
 }
 
-impl<T> DurableJoinBranch for SignalFuture<T> where T: serde::de::DeserializeOwned {}
+impl<T> DurableJoinBranch for SignalFuture<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    fn __durust_release_wait(&self) {
+        self.__durust_cancel_branch();
+    }
+}
 
 impl<T> SignalFuture<T>
 where
@@ -3482,6 +3644,7 @@ where
         let command_id = runtime.next_command_id();
         let fingerprint = signal_fingerprint(self.signal_name.clone());
 
+        runtime.check_offered_signal(&command_id, &self.signal_name)?;
         if let Some(consumed) = runtime.take_consumed_signal(&command_id) {
             self.state = SignalFutureState::Done;
             return Poll::Ready(decode_consumed_signal(
@@ -3512,6 +3675,7 @@ where
         // The fingerprint is built only once something arrived: a pending
         // waiter is polled on every wake of its run, and most polls find
         // nothing.
+        runtime.check_offered_signal(command_id, &self.signal_name)?;
         if let Some(consumed) = runtime.take_consumed_signal(command_id) {
             self.state = SignalFutureState::Done;
             let fingerprint = signal_fingerprint(self.signal_name.clone());
@@ -3527,19 +3691,20 @@ where
             return Poll::Pending;
         }
         if let Some(signal) = runtime.take_live_signal(command_id) {
-            runtime.consume_signals.push(signal.signal_id.clone());
-            runtime.delete_waits.push(signal_wait_id(command_id));
             runtime
-                .append_events
-                .push(NewHistoryEvent::new(HistoryEventData::SignalConsumed(
-                    SignalConsumed {
-                        command_id: command_id.clone(),
-                        signal_id: signal.signal_id,
-                        signal_name: signal.signal_name,
-                        payload: signal.payload.clone(),
-                        fingerprint: signal_fingerprint(self.signal_name.clone()),
-                    },
-                )));
+                .commit
+                .consume_signals
+                .push(signal.signal_id.clone());
+            runtime.commit.delete_waits.push(signal_wait_id(command_id));
+            runtime.commit.append_events.push(NewHistoryEvent::new(
+                HistoryEventData::SignalConsumed(SignalConsumed {
+                    command_id: command_id.clone(),
+                    signal_id: signal.signal_id,
+                    signal_name: signal.signal_name,
+                    payload: signal.payload.clone(),
+                    fingerprint: signal_fingerprint(self.signal_name.clone()),
+                }),
+            ));
             runtime.record_next_appended_ready_event_id();
             self.state = SignalFutureState::Done;
             return Poll::Ready(crate::decode_payload::<T>(&signal.payload));
@@ -3551,7 +3716,7 @@ where
     }
 
     fn register_wait(&self, runtime: &mut RuntimeContext, command_id: &CommandId) {
-        runtime.upsert_waits.push(WaitRecord {
+        runtime.commit.upsert_waits.push(WaitRecord {
             wait_id: signal_wait_id(command_id),
             run_id: runtime.run_id.clone(),
             command_id: command_id.clone(),
@@ -3723,9 +3888,10 @@ mod tests {
         // effect never reached its `SideEffectMarker`, so history stays empty
         // and replay of this side effect is not poisoned.
         assert!(
-            context.append_events.is_empty(),
+            context.commit.append_events.is_empty(),
             "a rejected re-entrant call must append nothing, found {:?}",
             context
+                .commit
                 .append_events
                 .iter()
                 .map(|event| event.data.event_type())
@@ -3808,6 +3974,7 @@ mod tests {
         // One marker per change id, allocated in call order, appended before
         // any map command exists.
         let markers = context
+            .commit
             .append_events
             .iter()
             .filter_map(|event| match &event.data {
@@ -3822,7 +3989,7 @@ mod tests {
             vec![("v2".to_owned(), 1), ("v3".to_owned(), 2)],
             "durable calls from the adapters must allocate seqs in call order"
         );
-        assert_eq!(context.append_events.len(), 2);
+        assert_eq!(context.commit.append_events.len(), 2);
     }
 
     #[test]
@@ -4444,6 +4611,52 @@ mod tests {
             digest(&on_queue_a, ActivityOptions::new().task_queue("queue-a")),
             "an explicitly named queue must still change the fingerprint"
         );
+    }
+
+    #[test]
+    fn legacy_options_match_only_the_original_command() {
+        let id = RunId::new("legacy");
+        let options = ActivityOptions::new()
+            .task_queue("echo")
+            .retry(crate::RetryPolicy::none());
+        let old = options.legacy_digest().unwrap();
+        assert_ne!(options.digest().unwrap(), old);
+        let scheduled = ActivityScheduled {
+            command_id: command_id(&id, 1),
+            activity_name: crate::ActivityName::new("echo"),
+            task_queue: TaskQueue::new("echo"),
+            retry_policy: crate::RetryPolicy::none(),
+            start_to_close_timeout: None,
+            heartbeat_timeout: None,
+            input: payload(&1),
+            fingerprint: activity_fingerprint(
+                crate::ActivityName::new("echo"),
+                "input".into(),
+                old.clone(),
+            ),
+        };
+        let mut runtime = runtime_with_history(
+            id,
+            vec![event(1, HistoryEventData::ActivityScheduled(scheduled))],
+        );
+        assert_eq!(
+            runtime
+                .activity_options_digest(CommandEventKind::Activity, &options)
+                .unwrap(),
+            old
+        );
+        for changed in [
+            options.clone().task_queue("other"),
+            options.clone().timeout(Duration::from_millis(1)),
+            options.retry(crate::RetryPolicy::exponential()),
+        ] {
+            assert_ne!(
+                runtime
+                    .activity_options_digest(CommandEventKind::Activity, &changed)
+                    .unwrap(),
+                old
+            );
+        }
     }
 
     fn runtime_with_worker_activity_queue(activity_queue: &str) -> RuntimeContext {

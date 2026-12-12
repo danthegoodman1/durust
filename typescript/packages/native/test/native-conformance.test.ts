@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import {
+  commandId,
+  runId,
   decodePayload,
   encodePayload,
   eventId,
@@ -162,7 +164,8 @@ describe("NativeBackend payload offload", () => {
     });
     await assertOffloadIsTransparent(backend, root);
     await expect(backend.gcPayloadBlobs({ minAgeMs: 0 })).rejects.toThrow("quiescent");
-    const swept = await backend.gcPayloadBlobs({ minAgeMs: 0, writersQuiescent: true });
+    await expect(backend.gcPayloadBlobs({ minAgeMs: 0, writersQuiescent: true })).rejects.toThrow("exclusive");
+    const swept = await backend.gcPayloadBlobs({ minAgeMs: 0, writersQuiescent: true, exclusiveStore: true });
     expect(swept).toEqual({ scannedBlobs: 1, retainedBlobs: 1, deletedBlobs: 0, failedBlobs: 0 });
     expect(readdirSync(root)).toHaveLength(1);
   });
@@ -190,7 +193,8 @@ describe("NativeBackend payload offload", () => {
     expect(dryRun.retainedBlobs).toBe(1);
     expect(readdirSync(root)).toHaveLength(2);
     await expect(backend.gcPayloadBlobs({ minAgeMs: 0 })).rejects.toThrow("quiescent");
-    const swept = await backend.gcPayloadBlobs({ minAgeMs: 0, writersQuiescent: true });
+    await expect(backend.gcPayloadBlobs({ minAgeMs: 0, writersQuiescent: true })).rejects.toThrow("exclusive");
+    const swept = await backend.gcPayloadBlobs({ minAgeMs: 0, writersQuiescent: true, exclusiveStore: true });
     expect(swept.deletedBlobs).toBe(1);
     expect(readdirSync(root)).toHaveLength(1);
   });
@@ -229,4 +233,22 @@ describe("suite shape", () => {
   it("ran every shared case against Postgres when a database was configured", () => {
     expect(executedPostgresCases).toBe(postgresUrl === undefined ? 0 : cases.length);
   });
+});
+
+it("preserves a native workflow claim after rejecting foreign cancellation", async () => {
+  const backend = NativeBackend.memory();
+  const route = { namespace: namespace(), taskQueue: taskQueue("workflow") };
+  const type = workflowType("ownership", 1);
+  await backend.startWorkflow({
+    ...route, workflowId: workflowId("owner"), workflowType: type, input: encodePayload({})
+  });
+  const task = await backend.claimWorkflowTask("owner", {
+    ...route, registeredWorkflowTypes: [type], leaseDurationMs: 30000
+  });
+  if (!task) throw new Error("expected owner claim");
+  await expect(backend.commitWorkflowTask(task.claim, {
+    cancelCommands: [commandId(runId("another"), 1)]
+  })).rejects.toThrow("invalid command owner");
+  await backend.commitWorkflowTask(task.claim, {});
+  backend.close();
 });

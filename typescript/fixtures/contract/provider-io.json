@@ -509,7 +509,8 @@
     "request": {
       "dryRun": true,
       "minAgeMs": 3600000,
-      "writersQuiescent": true
+      "writersQuiescent": true,
+      "exclusiveStore": true
     },
     "rustProviderOutcome": {
       "scannedBlobs": 3,

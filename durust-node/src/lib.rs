@@ -43,6 +43,7 @@ trait Provider: Send + Sync {
     fn stream_history(
         &self,
         req: durust::provider::StreamHistoryRequest,
+        for_replay: bool,
     ) -> BoxFuture<'static, durust::Result<durust::provider::HistoryChunk>>;
     fn commit_workflow_task(
         &self,
@@ -96,6 +97,10 @@ trait Provider: Send + Sync {
         &self,
         req: durust::provider::ReadSignalInboxRequest,
     ) -> BoxFuture<'static, durust::Result<Option<SignalInboxRecord>>>;
+    fn read_signal_inboxes(
+        &self,
+        req: durust::provider::ReadSignalInboxesRequest,
+    ) -> BoxFuture<'static, durust::Result<Vec<Option<SignalInboxRecord>>>>;
     fn query_projection(
         &self,
         req: durust::provider::QueryProjectionRequest,
@@ -261,8 +266,19 @@ where
     fn stream_history(
         &self,
         req: durust::provider::StreamHistoryRequest,
+        for_replay: bool,
     ) -> BoxFuture<'static, durust::Result<durust::provider::HistoryChunk>> {
-        DurableBackend::stream_history(self, req)
+        if !for_replay {
+            return DurableBackend::stream_history(self, req);
+        }
+        let backend = self.clone();
+        Box::pin(async move {
+            let mut chunk = backend.stream_history_for_replay(req).await?;
+            for event in &mut chunk.events {
+                hydrate_replay_value(&backend, &mut event.data).await?;
+            }
+            Ok(chunk)
+        })
     }
 
     fn commit_workflow_task(
@@ -352,6 +368,13 @@ where
         req: durust::provider::ReadSignalInboxRequest,
     ) -> BoxFuture<'static, durust::Result<Option<SignalInboxRecord>>> {
         DurableBackend::read_signal_inbox(self, req)
+    }
+
+    fn read_signal_inboxes(
+        &self,
+        req: durust::provider::ReadSignalInboxesRequest,
+    ) -> BoxFuture<'static, durust::Result<Vec<Option<SignalInboxRecord>>>> {
+        DurableBackend::read_signal_inboxes(self, req)
     }
 
     fn query_projection(
@@ -447,6 +470,65 @@ where
 const PREFETCH_MAX_EVENTS: usize = 256;
 const PREFETCH_MAX_BYTES: usize = 1 << 20;
 
+// Command matching uses the recorded fingerprint. Scheduled arguments and
+// input manifests never pass through a workflow decoder on replay.
+async fn hydrate_replay_value<B: DurableBackend>(
+    backend: &B,
+    data: &mut durust::provider::HistoryEventData,
+) -> durust::Result<()> {
+    use durust::provider::HistoryEventData as Event;
+    let value = match data {
+        Event::WorkflowStarted { input, .. } => Some(input),
+        Event::SignalConsumed(signal) => Some(&mut signal.payload),
+        Event::ActivityCompleted(done) => Some(&mut done.result),
+        Event::ChildWorkflowCompleted(done) => Some(&mut done.result),
+        Event::ActivityFailed(failed) => failed.failure.details.as_mut(),
+        Event::SideEffectMarker(marker) => Some(&mut marker.value),
+        Event::ChildWorkflowFailed(failed) => failed.failure.details.as_mut(),
+        Event::ActivityMapFailed(failed) => failed.failure.details.as_mut(),
+        Event::ChildWorkflowMapFailed(failed) => failed.failure.details.as_mut(),
+        Event::ActivityMapCompleted(done) => {
+            done.result_manifest = backend
+                .hydrate_activity_map_result_manifest(done.result_manifest.clone())
+                .await?;
+            None
+        }
+        Event::ChildWorkflowMapCompleted(done) => {
+            done.result_manifest = backend
+                .hydrate_child_workflow_map_result_manifest(done.result_manifest.clone())
+                .await?;
+            None
+        }
+        _ => None,
+    };
+    if let Some(payload @ durust::PayloadRef::Blob { .. }) = value {
+        *payload = backend.hydrate_payload(payload.clone()).await?;
+    }
+    Ok(())
+}
+
+async fn wire_claim(
+    backend: &dyn Provider,
+    mut task: durust::provider::ClaimedWorkflowTask,
+    demand_driven: bool,
+) -> durust::Result<wire::ClaimedWorkflowTask> {
+    if demand_driven {
+        // Neither the prefetched head nor the set of names in the inbox
+        // identifies what this workflow frame will actually observe.
+        task.prefetched_history.clear();
+        return Ok(wire::ClaimedWorkflowTask::from_claimed(
+            task,
+            Vec::new(),
+            true,
+        ));
+    }
+    let task = with_prefetched_history(backend, task).await?;
+    let signals = backend.live_signals(task.run_id.clone()).await?;
+    Ok(wire::ClaimedWorkflowTask::from_claimed(
+        task, signals, false,
+    ))
+}
+
 async fn with_prefetched_history(
     backend: &dyn Provider,
     mut task: durust::provider::ClaimedWorkflowTask,
@@ -459,7 +541,7 @@ async fn with_prefetched_history(
             max_events: PREFETCH_MAX_EVENTS,
             max_bytes: PREFETCH_MAX_BYTES,
         };
-        let chunk = backend.stream_history(req).await?;
+        let chunk = backend.stream_history(req, false).await?;
         task.prefetched_history = chunk.events;
     }
     backend.hydrate_claim(task).await
@@ -574,7 +656,9 @@ impl NativeBackend {
 #[napi]
 pub async fn connect_postgres(url: String, options: Option<Buffer>) -> Result<NativeBackend> {
     let options: wire::PostgresOptions = decode_options(options)?;
-    let mut config = PostgresBackendConfig::new(url);
+    // Workers stream the needed range. Legacy inspection calls still
+    // populate their eager prefix in with_prefetched_history.
+    let mut config = PostgresBackendConfig::new(url).claim_history_prefetch(false);
     if let Some(schema) = options.schema {
         config = config.schema(schema);
     }
@@ -695,22 +779,18 @@ impl NativeBackend {
     #[napi]
     pub async fn claim_workflow_task(&self, worker_id: String, opts: Buffer) -> Result<Buffer> {
         let opts: wire::ClaimWorkflowTaskOptions = decode(&opts)?;
+        let demand_driven = opts.demand_driven;
         let backend = self.provider()?;
         let claimed = backend
             .claim_workflow_task(durust::WorkerId::new(worker_id), opts.into())
             .await
             .map_err(|err| provider_error(err, false))?;
         let claimed = match claimed {
-            Some(task) => {
-                let task = with_prefetched_history(backend.as_ref(), task)
+            Some(task) => Some(
+                wire_claim(backend.as_ref(), task, demand_driven)
                     .await
-                    .map_err(|err| provider_error(err, false))?;
-                let live_signals = backend
-                    .live_signals(task.run_id.clone())
-                    .await
-                    .map_err(|err| provider_error(err, false))?;
-                Some(wire::ClaimedWorkflowTask::from_claimed(task, live_signals))
-            }
+                    .map_err(|err| provider_error(err, false))?,
+            ),
             None => None,
         };
         encode(&claimed)
@@ -719,6 +799,7 @@ impl NativeBackend {
     #[napi]
     pub async fn claim_workflow_tasks(&self, worker_id: String, opts: Buffer) -> Result<Buffer> {
         let opts: wire::ClaimWorkflowBatchOptions = decode(&opts)?;
+        let demand_driven = opts.demand_driven;
         let backend = self.provider()?;
         let claimed = backend
             .claim_workflow_tasks(durust::WorkerId::new(worker_id), opts.into())
@@ -726,14 +807,11 @@ impl NativeBackend {
             .map_err(|err| provider_error(err, false))?;
         let mut tasks = Vec::with_capacity(claimed.len());
         for task in claimed {
-            let task = with_prefetched_history(backend.as_ref(), task)
-                .await
-                .map_err(|err| provider_error(err, false))?;
-            let live_signals = backend
-                .live_signals(task.run_id.clone())
-                .await
-                .map_err(|err| provider_error(err, false))?;
-            tasks.push(wire::ClaimedWorkflowTask::from_claimed(task, live_signals));
+            tasks.push(
+                wire_claim(backend.as_ref(), task, demand_driven)
+                    .await
+                    .map_err(|err| provider_error(err, false))?,
+            );
         }
         encode(&tasks)
     }
@@ -741,9 +819,10 @@ impl NativeBackend {
     #[napi]
     pub async fn stream_history(&self, req: Buffer) -> Result<Buffer> {
         let req: wire::StreamHistoryRequest = decode(&req)?;
+        let for_replay = req.for_replay;
         let backend = self.provider()?;
         let chunk = backend
-            .stream_history(req.into())
+            .stream_history(req.into(), for_replay)
             .await
             .map_err(|err| provider_error(err, false))?;
         encode(&wire::HistoryChunk::from(chunk))
@@ -913,6 +992,24 @@ impl NativeBackend {
                 other => provider_error(other, false),
             })?;
         encode(&wire::SignalWorkflowOutcome::from(outcome))
+    }
+
+    #[napi]
+    pub async fn read_signal_inboxes(&self, req: Buffer) -> Result<Buffer> {
+        let requests: Vec<wire::ReadSignalInboxRequest> = decode(&req)?;
+        let records = self
+            .provider()?
+            .read_signal_inboxes(durust::provider::ReadSignalInboxesRequest {
+                requests: requests.into_iter().map(Into::into).collect(),
+            })
+            .await
+            .map_err(|err| provider_error(err, false))?;
+        encode(
+            &records
+                .into_iter()
+                .map(|item| item.map(wire::SignalInboxRecord::from))
+                .collect::<Vec<_>>(),
+        )
     }
 
     #[napi]

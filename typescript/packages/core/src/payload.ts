@@ -87,7 +87,9 @@ export function decodePayload<T>(payload: PayloadRef<T>, schema?: SchemaAdapter<
     throw new Error("blob payload must be hydrated before decode");
   }
 
-  const decoded = decodeValue(payload.bytes, payload.codec);
+  // Embedded byte strings in Rust JSON manifests are arrays of octets.
+  const bytes = Array.isArray(payload.bytes) ? new Uint8Array(payload.bytes) : payload.bytes;
+  const decoded = decodeValue(bytes, payload.codec);
   return schema?.decode ? schema.decode(decoded) : (decoded as T);
 }
 

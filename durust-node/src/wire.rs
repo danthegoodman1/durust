@@ -1008,6 +1008,8 @@ impl From<durust::provider::StartWorkflowOutcome> for StartWorkflowOutcome {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaimWorkflowTaskOptions {
+    #[serde(default)]
+    pub demand_driven: bool,
     pub namespace: String,
     pub task_queue: String,
     pub registered_workflow_types: Vec<WorkflowType>,
@@ -1033,6 +1035,8 @@ impl From<ClaimWorkflowTaskOptions> for durust::provider::ClaimWorkflowTaskOptio
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaimWorkflowBatchOptions {
+    #[serde(default)]
+    pub demand_driven: bool,
     pub namespace: String,
     pub task_queue: String,
     pub registered_workflow_types: Vec<WorkflowType>,
@@ -1044,6 +1048,7 @@ impl From<ClaimWorkflowBatchOptions> for durust::provider::ClaimWorkflowTasksOpt
     fn from(opts: ClaimWorkflowBatchOptions) -> Self {
         durust::provider::ClaimWorkflowTasksOptions {
             claim: ClaimWorkflowTaskOptions {
+                demand_driven: opts.demand_driven,
                 namespace: opts.namespace,
                 task_queue: opts.task_queue,
                 registered_workflow_types: opts.registered_workflow_types,
@@ -1104,6 +1109,8 @@ impl From<durust::provider::SignalInboxRecord> for SignalInboxRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaimedWorkflowTask {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub demand_driven: bool,
     pub run_id: String,
     pub workflow_id: String,
     pub workflow_type: WorkflowType,
@@ -1118,8 +1125,10 @@ impl ClaimedWorkflowTask {
     pub fn from_claimed(
         task: durust::provider::ClaimedWorkflowTask,
         live_signals: Vec<durust::provider::SignalInboxRecord>,
+        demand_driven: bool,
     ) -> Self {
         Self {
+            demand_driven,
             run_id: task.run_id.0,
             workflow_id: task.workflow_id.0,
             workflow_type: (&task.workflow_type).into(),
@@ -1139,6 +1148,8 @@ impl ClaimedWorkflowTask {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamHistoryRequest {
+    #[serde(default)]
+    pub for_replay: bool,
     pub run_id: String,
     pub after_event_id: u64,
     pub up_to_event_id: u64,
@@ -1733,6 +1744,8 @@ pub struct PayloadGcRequest {
     #[serde(default)]
     pub writers_quiescent: bool,
     #[serde(default)]
+    pub exclusive_store: bool,
+    #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
     pub min_age_ms: Option<u64>,
@@ -1743,6 +1756,7 @@ impl From<PayloadGcRequest> for durust::provider::PayloadGarbageCollectionReques
         let mut request = Self {
             dry_run: req.dry_run,
             writers_quiescent: req.writers_quiescent,
+            exclusive_store: req.exclusive_store,
             ..Self::default()
         };
         if let Some(ms) = req.min_age_ms {

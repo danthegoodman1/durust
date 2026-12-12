@@ -11,6 +11,50 @@ only one language.
 explicitly and name what is missing; nothing here silently describes a working
 tree.
 
+## External payload collection (0020)
+
+`shared_directory_gc_preserves_other_database_after_reopen` and the native
+test `a dry-run sweep reports an unreachable blob without deleting it` require
+an independent ownership assertion before deleting from a dedicated store.
+Dry-run counts on a shared prefix only describe one provider's roots.
+
+## Coordination (0020)
+
+Rust `tests/coordination.rs` and TypeScript `coordination.test.ts` exercise
+fixed and dynamic races and joins. They cover competing successes and
+failures, cache eviction and preservation of a losing live signal.
+
+## Signal ownership (0020)
+
+The Rust shared conformance case `consumed_signal_dedup_survives_continue_as_new`
+covers pending deliveries and independent owners. Rust `removed_receive` and
+the TypeScript coordination suite check rejection of a missing receive
+before publication.
+
+## Persisted worker handoff (0020)
+
+`sqlite_worker_handoff` and `postgres_worker_handoff` in
+`tests/coordination.rs` start a separate Node process using
+`tests/fixtures/worker-handoff.mjs`. Both directions replay persisted
+signals, fixed and dynamic selects, an activity with explicit retry and
+timeout settings, a two-page activity map and a timer under JSON and MessagePack. The behavioral
+corpus compares literal wait keys, retry fields, option digests and
+select shapes. See SPEC §12.1 for legacy-worker restrictions.
+
+## Map and inbox reads (0020)
+
+The shared map transition fixture includes slot releases after the last
+admission. All three storage engines use the same ordinal ranges and seal
+ordered result pages. Rust `map_location_survives_page_index_rebuild_and_cold_replay`
+checks the compact reducer input for both map types. The location API is
+Rust-only. TypeScript continues to read hydrated result manifests.
+
+TypeScript `coordination.test.ts` exercises demand-driven claims, including
+unreadable unrelated blobs, multiple batches, short leases and FIFO receives.
+The old eager claim remains available for inspection and older adapters.
+The native replay stream hydrates ready values per chunk. Rust can defer
+that hydration to the individual observation.
+
 ## How to read this
 
 - **Both** means a named test exists in each language and asserts that

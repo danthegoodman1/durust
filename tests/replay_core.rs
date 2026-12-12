@@ -12,7 +12,6 @@ use futures::executor::block_on;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-#[cfg(feature = "postgres")]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(feature = "postgres")]

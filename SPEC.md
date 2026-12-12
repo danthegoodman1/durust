@@ -1401,7 +1401,8 @@ let mapped = durust::activity_map(map_chunk)
     .spawn()
     .await?;
 
-let output = durust::call_activity!(reduce_manifest(mapped.result_manifest().await?))
+let location = mapped.result_location().await?;
+let output = durust::call_activity!(reduce_manifest(location))
     .task_queue("reducers")
     .await?;
 ```
@@ -1473,6 +1474,28 @@ otherwise materialized item tasks are claimed by remote activity workers on the
 selected task queue.
 
 Provider implementations must enforce manifest page limits, `max_in_flight`, retry policy, cancellation, and result manifest writes without loading all inputs or results into workflow memory or a single durable row.
+
+Both kinds of map index the normalized input pages by first ordinal. A refill
+reads each intersecting page once and passes through the requested item
+references. The index is derived state. A missing index is rebuilt from the
+descriptor's input manifest. A hole in a requested range fails the transaction.
+Each admitted slot is released once, including after the last admission, so
+the recorded count of a live map is the admitted count less the in-flight
+count. A legacy fully admitted descriptor can recover its count from durable
+outcome rows.
+
+The transaction that publishes the result seals one page of outcomes at a
+time in ordinal order using the input page lengths. Finalization still does
+linear work. The root holds one reference per page. The inline threshold
+determines which pages and items are stored as blobs.
+
+A Rust handle can observe a successful result as a `MapResultLocation`
+through `result_location()`. This returns the original run ID and completion
+event ID and observes the same failure as `result_manifest()`. It adds no
+history and keeps storage URIs out of workflow commands. A reducer reads
+the root from that event in retained history and resolves each page and
+item outside the workflow through `hydrate_payload`. The eager observation
+still resolves the entire manifest for consumers that need it.
 
 ## 6.5 Child workflow map scheduling
 
@@ -1841,7 +1864,13 @@ pub struct WorkflowTaskCommit {
 `upsert_waits`, `delete_waits`, and `consume_signals` are fenced to the claimed
 run: a provider skips a wait record naming another run, and leaves a signal or
 wait that belongs to another run untouched, so no commit can act on state the
-claim does not own. The commit itself is still accepted.
+claim does not own. The commit itself is still accepted. A wait update must
+match both the command owner and the stored owner of the wait ID.
+
+History commands, schedules, child starts and cancellations must belong to
+the claim. An activity ID must derive from the submitted command. Only the
+map engine can create item links. Reject malformed work atomically per
+batch item, retaining valid siblings and the rejected item's existing lease.
 
 ```rust
 pub struct ActivityMapTask {
@@ -2122,13 +2151,26 @@ Example activity completion:
 6. store activity result payload
 ```
 
-If a workflow task was concurrently running against the previous tail, its commit will conflict and replay.
+A valid lease may still commit against the claimed replay target. A concurrent completion beyond that target queues a later wake under §8.3.
 
 ---
 
 # 10. Signals
 
 ## 10.1 Signal send
+
+The durable identity of a delivery is (namespace, workflow ID, signal ID).
+The current run reads the logical inbox in received order. Continue-as-new
+switches the current run atomically without rewriting any inbox row. Each
+consumption stays in the journal of the consuming run. Every recorded
+receive must match before a task can publish its commit. Final close retains
+undelivered signals and drops consumed deduplication rows (§19.1).
+
+Stop old writers before opening an older SQLite database or Postgres v6
+schema for upgrade. An old signal whose run no longer identifies a workflow
+requires operator reconciliation from a backup or delivery log. The upgrade
+fails atomically in this case. Never infer ownership from a signal name or
+delivery order.
 
 External signal send writes to durable inbox:
 
@@ -2348,6 +2390,36 @@ validation as nondeterminism.
 
 ---
 
+## 12.1. Persisted identity and worker upgrades
+
+Both runtimes key timer and signal waits by `run:seq:kind`. The signal
+schema upgrade rewrites a legacy `run:kind:seq` key only when the stored
+run, kind and command sequence reproduce that exact key. A collision
+aborts the upgrade. Stop older workers before migration.
+
+Activity option digests use SHA-256 of compact UTF-8 JSON in the order
+`taskQueue, retryPolicy, startToCloseTimeoutMs, heartbeatTimeoutMs`.
+The queue defaults to the logical `default`. Retry fields are
+`initialIntervalMs, maxIntervalMs, maxAttempts, backoffCoefficient,
+nonRetryableErrorTypes` in that order. Use whole milliseconds and safe
+integers for counts and durations. An absent timeout is null. Rust retains
+its named MessagePack encoding for higher precision or range. Child
+identities containing ambiguous field separators use ordered JSON tuples.
+
+For inline map inputs, `map-v1:` prefixes SHA-256 of the decimal item count
+and a colon, followed by each page's decimal length and a colon, followed
+by its ordered items. Each item contributes the codec name, a colon,
+decimal byte count, a colon and the exact encoded bytes. Pin page size and
+item codec in both runtimes. Opaque references retain their payload digest.
+
+New workers read old histories in the language that wrote them. Rust checks
+the original MessagePack option digest on mismatch. TypeScript verifies
+legacy select key hashes against the ordered keys. Keep these runs on their
+original runtime until completion or continuation. Drain legacy child names
+containing reserved separators before upgrade. Do not run old readers on
+new writes. For mixed workers, pin codecs, payload schemas, object field
+order and command order. A handoff never rewrites the journal.
+
 # 13. Child Workflows
 
 Spawn and wait:
@@ -2421,6 +2493,13 @@ pub enum ParentClosePolicy {
 ```
 
 `Cancel` is the default. When the parent reaches a terminal state, running children with `Cancel` receive a cancellation request. Children with `Abandon` keep running and can be observed through their own workflow id/run id or an explicit query/projection written by the parent before exit.
+
+Each closing run applies its outgoing close policy, including a cancelled
+descendant, a failed map item and a run that continues as new. Continuation
+preserves its incoming parent link. Cancellation descends through Cancel
+edges and stops at Abandon. Fencing, wait removal and terminal events for
+the affected subtree commit atomically. Descendant cancellation during a
+parent close does not notify that already closing parent.
 
 The child start itself must be durable before `spawn().await` returns. A parent that exits after `spawn().await` and before `result().await` must apply the configured parent close policy; it must not silently orphan a child unless `Abandon` was requested.
 
@@ -2982,6 +3061,24 @@ inline root can still hold blob-backed pages or item results. Only plain
 payloads short-circuit hydration when inline. Workflow polling must not perform
 hidden object-store or database I/O.
 
+The TypeScript worker requests a compact claim with `demandDriven`. A
+provider accepting this mode echoes the flag and omits eager history and
+inbox entries. A provider omitting the flag retains the legacy claim
+contract. The native Postgres adapter disables provider claim prefetch
+because the worker streams its own range. Rust Postgres clients retain
+prefetch by default. This setting cannot change the lease or replay target.
+The native replay stream preserves command inputs as references
+and hydrates workflow-visible result, failure, marker and consumption
+values by chunk. Hydrated values awaiting observation may remain in ready
+indexes. A cached execution validates each contiguous chunk and defers
+resuming waiters until the whole suffix reaches the target. Any failed
+stream discards the staged execution.
+
+After replay, the worker requests only distinct pending signal names, in
+registration order, in groups of at most 32. A name yields at most one
+FIFO head per task. Reads leave the inbox unchanged. Only the accepted
+commit consumes a signal. Discard unused heads at that boundary.
+
 Providers should expose generic payload garbage collection for provider-owned
 blob stores. GC treats workflow history, activity tasks, activity map manifests
 and results, child workflow map manifests and results, child outbox entries,
@@ -2989,6 +3086,16 @@ signal inbox rows, and query projections as roots. A dry-run mode must report
 retained and deleted blob counts without mutating storage. Counts are for blobs
 owned by the GC target: concrete providers count provider-owned blobs, while
 wrapper GC counts wrapper-owned object-store blobs.
+
+External blob collection requires a dedicated directory, prefix or store.
+Before deleting, verify that this database alone owns **every** digest in it,
+including objects from older deployments and any backups that still need them.
+Set `exclusive_store: true` (TypeScript `exclusiveStore: true`) only after
+verifying this operationally. Durust cannot discover other databases. Shared
+and unverified stores support dry runs only. Migrate a legacy deployment by
+copying its objects into a private prefix and verifying all references there
+before enabling collection. Never infer ownership from age or writer inactivity.
+Local and S3 sweeps consider only canonical lowercase SHA-256 digest names.
 
 Destructive payload GC is an offline operation. The caller must stop and drain
 all writers that can publish references into the target provider or shared blob
@@ -3232,6 +3339,20 @@ after its parent closes.
 
 ## 20.1 Bounded coordination
 
+Successful and failed durable completions both enter a race in event ID
+order, then branch order. A recorded winner is authoritative even when
+other completions arrived during the original claim. Register all branches
+before observing the winning payload. A live inbox offer comes after
+recorded events. Consume only the winning live signal. Already recorded
+consumptions from older workers remain consumed, including losing branches.
+
+Both join forms report the earliest durable failure, breaking ties by input
+order. Release pending signal and timer waits on failure. Scheduled work
+continues under its existing completion and parent-close policies. A task
+fault such as replay divergence always takes precedence. Before upgrading,
+drain workflows whose continuation depends on an older lexical choice
+between multiple failures. There is no historical marker for that choice.
+
 Support:
 
 ```rust
@@ -3307,8 +3428,7 @@ let winner = durust::select_all(branches).await?;
 branches whose outputs have been mapped to one Rust type. It records the winner
 with the same `SelectWinner` replay fact as `select!`; the branch ordinal is the
 collection index. Winner choice is by earliest ready event id, then branch
-ordinal. Reordering the collection or changing which event wins is detected
-during replay through the recorded ordinal and event id. The branch-count digest
+ordinal. Replay follows the recorded ordinal. The branch-count digest
 detects obvious collection-size changes; command fingerprints remain the
 backstop for activity/timer/signal/child command changes.
 

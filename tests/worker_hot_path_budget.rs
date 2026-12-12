@@ -491,8 +491,72 @@ fn payload_copies(small: &Cost, large: &Cost, units: usize) -> f64 {
     growth / (payload_delta * units as f64)
 }
 
+// Only the map inputs describe sizes. The measured task sees a compact
+// completion and forwards its address, regardless of how large each item is.
+#[durust::activity(name = "hot-path-budget.map-value")]
+async fn map_value(input: Sizing) -> durust::Result<String> {
+    Ok("x".repeat(input.payload_bytes))
+}
+
+const RESULT_ITEMS: usize = 17;
+
+#[durust::workflow(name = "hot-path-budget.map", version = 1)]
+async fn map_result_workflow(input: Sizing) -> durust::Result<durust::MapResultLocation> {
+    let items = vec![durust::encode_payload(&input)?; RESULT_ITEMS];
+    let manifest = durust::provider::encode_activity_map_input_manifest(items, 8)?;
+    durust::activity_map(map_value)
+        .input_manifest(manifest)
+        .max_in_flight(1)
+        .spawn()
+        .await?
+        .result_location()
+        .await
+}
+
+fn measure_map_result(payload_bytes: usize, cold: bool) -> Cost {
+    block_on(async {
+        let backend = MemoryBackend::with_payload_storage(
+            PayloadStorageConfig::new().inline_threshold_bytes(64),
+        );
+        Client::new(backend.clone())
+            .start_workflow::<map_result_workflow>("map", "default", Sizing { payload_bytes })
+            .await
+            .unwrap();
+        let build = || {
+            Worker::builder(backend.clone())
+                .register_workflow(map_result_workflow)
+                .register_activity(map_value)
+                .history_chunk_events(1)
+                .build()
+        };
+        let mut worker = build();
+        assert!(worker.run_workflow_once().await.unwrap());
+        for _ in 0..RESULT_ITEMS {
+            assert!(worker.run_activity_once().await.unwrap());
+        }
+        if cold {
+            worker = build();
+        }
+        record(|| async {
+            assert!(worker.run_workflow_once().await.unwrap());
+        })
+        .await
+    })
+}
+
 #[test]
 fn worker_hot_path_holds_its_per_task_allocation_budgets() {
+    for cold in [false, true] {
+        let small = measure_map_result(SMALL_PAYLOAD_BYTES, cold);
+        let large = measure_map_result(LARGE_PAYLOAD_BYTES, cold);
+        let copies = payload_copies(&small, &large, RESULT_ITEMS);
+        // Less than a single additional result across the entire map.
+        assert!(
+            copies < 1.0 / RESULT_ITEMS as f64,
+            "forwarding a result location copied {copies:.2} payloads per item, cold={cold}"
+        );
+    }
+
     let commit_small = measure_batched_commit(SMALL_PAYLOAD_BYTES);
     let commit_large = measure_batched_commit(LARGE_PAYLOAD_BYTES);
     let commit_copies = payload_copies(&commit_small, &commit_large, BATCHED_TASKS);

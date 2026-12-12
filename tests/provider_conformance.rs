@@ -1130,6 +1130,13 @@ fn payload_backend_over_sqlite_passes_s3_conformance_when_configured() {
         payload_offload_child_workflow_round_trip(backend.clone(), "payload-backend-s3").await;
         payload_offload_child_workflow_map_round_trip(backend.clone(), "payload-backend-s3").await;
         payload_offload_activity_map_round_trip(backend.clone(), "payload-backend-s3").await;
+        let other = PayloadBackend::with_payload_storage(
+            SqliteBackend::open(dir.path().join("other.db")).unwrap(),
+            blob_store.clone(),
+            config.clone(),
+        );
+        refuse_unverified_store(&other).await;
+        drop(other);
         let (gc_workflow_id, gc_projection) =
             payload_gc_removes_unreachable_projection_blob(backend, "payload-backend-s3").await;
         let external_blobs = durust::provider::PayloadBlobStore::list_payload_blobs(&blob_store)
@@ -1512,6 +1519,7 @@ where
     let outcome = backend
         .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: false,
             min_age: Duration::ZERO,
         })
@@ -1687,6 +1695,7 @@ fn custom_scheme_blob_store_works_over_sqlite_provider() {
         let outcome = reopened
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -1755,6 +1764,7 @@ fn payload_backend_gc_grace_period_protects_in_flight_uploads() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -1772,6 +1782,7 @@ fn payload_backend_gc_grace_period_protects_in_flight_uploads() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -1802,6 +1813,7 @@ fn payload_backend_gc_grace_period_protects_in_flight_uploads() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -1924,6 +1936,7 @@ fn memory_gc_grace_period_follows_virtual_clock() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -1936,6 +1949,7 @@ fn memory_gc_grace_period_follows_virtual_clock() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -1952,6 +1966,7 @@ fn memory_gc_grace_period_follows_virtual_clock() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -1965,6 +1980,7 @@ fn memory_gc_grace_period_follows_virtual_clock() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -1977,6 +1993,7 @@ fn memory_gc_grace_period_follows_virtual_clock() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -2051,6 +2068,7 @@ fn sqlite_local_blob_gc_grace_period_and_dedup_mtime_refresh() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -2070,6 +2088,7 @@ fn sqlite_local_blob_gc_grace_period_and_dedup_mtime_refresh() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -2090,6 +2109,7 @@ fn sqlite_local_blob_gc_grace_period_and_dedup_mtime_refresh() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 ..Default::default()
             })
@@ -2100,6 +2120,7 @@ fn sqlite_local_blob_gc_grace_period_and_dedup_mtime_refresh() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -2147,6 +2168,7 @@ fn sqlite_local_blob_gc_grace_period_and_dedup_mtime_refresh() {
         let outcome = reopened
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -2177,6 +2199,7 @@ fn sqlite_local_blob_gc_grace_period_and_dedup_mtime_refresh() {
 struct PoisonedDeleteBlobStore {
     inner: durust::provider::MemoryBlobStore,
     poisoned_digest: String,
+    fail_listing: bool,
 }
 
 impl durust::provider::PayloadBlobStore for PoisonedDeleteBlobStore {
@@ -2199,6 +2222,9 @@ impl durust::provider::PayloadBlobStore for PoisonedDeleteBlobStore {
     fn list_payload_blobs(
         &self,
     ) -> BoxFuture<'static, durust::Result<BTreeMap<String, durust::TimestampMs>>> {
+        if self.fail_listing {
+            return Box::pin(ready(Err(Error::Backend("listing interrupted".into()))));
+        }
         self.inner.list_payload_blobs()
     }
 
@@ -2230,6 +2256,7 @@ fn payload_backend_gc_records_delete_failures_and_continues() {
         let blob_store = PoisonedDeleteBlobStore {
             inner: durust::provider::MemoryBlobStore::new(),
             poisoned_digest: poisoned_digest.clone(),
+            fail_listing: false,
         };
         let backend = PayloadBackend::with_payload_storage(
             MemoryBackend::new(),
@@ -2245,10 +2272,29 @@ fn payload_backend_gc_records_delete_failures_and_continues() {
             .await
             .unwrap();
 
-        // Dry run reports both as would-delete without attempting deletes.
+        let incomplete = PayloadBackend::new(
+            MemoryBackend::new(),
+            PoisonedDeleteBlobStore {
+                fail_listing: true,
+                ..blob_store.clone()
+            },
+        );
+        let err = incomplete
+            .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
+                writers_quiescent: true,
+                exclusive_store: true,
+                dry_run: false,
+                min_age: Duration::ZERO,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("listing interrupted"));
+
+        // The failed inventory must have left both objects intact.
         let dry_run = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: true,
                 min_age: Duration::ZERO,
             })
@@ -2260,6 +2306,7 @@ fn payload_backend_gc_records_delete_failures_and_continues() {
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
@@ -2304,10 +2351,26 @@ fn sqlite_provider_offloads_large_payloads_to_local_blob_store_and_gc_collects_o
         assert!(object_count >= 4);
         assert_eq!(backend.payload_blob_count().unwrap(), object_count);
 
-        fs::write(object_dir.path().join("payloads").join("orphan"), b"orphan").unwrap();
+        let files = object_dir.path().join("payloads");
+        let orphan = files.join(durust::digest_bytes(b"orphan"));
+        fs::write(&orphan, b"orphan").unwrap();
+        for name in [
+            "unrelated.txt",
+            "sha256:orphan",
+            &format!("sha256:{}", "A".repeat(64)),
+        ] {
+            fs::write(files.join(name), b"keep").unwrap();
+        }
+        let other =
+            SqliteBackend::open_with_payload_storage(dir.path().join("other.db"), config.clone())
+                .unwrap();
+        refuse_unverified_store(&other).await;
+        drop(other);
+        assert!(orphan.exists());
         let dry_run = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: true,
                 min_age: Duration::ZERO,
             })
@@ -2317,13 +2380,21 @@ fn sqlite_provider_offloads_large_payloads_to_local_blob_store_and_gc_collects_o
         let collected = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::ZERO,
             })
             .await
             .unwrap();
         assert_eq!(collected.deleted_blobs, dry_run.deleted_blobs);
-        assert!(!object_dir.path().join("payloads").join("orphan").exists());
+        assert!(!orphan.exists());
+        for name in [
+            "unrelated.txt",
+            "sha256:orphan",
+            &format!("sha256:{}", "A".repeat(64)),
+        ] {
+            assert_eq!(fs::read(files.join(name)).unwrap(), b"keep");
+        }
         drop(backend);
 
         let reopened = SqliteBackend::open_with_payload_storage(&path, config).unwrap();
@@ -2563,7 +2634,7 @@ fn default_durable_names_include_package_module_and_function() {
 ///
 /// [`run_conformance_scenarios`] counts what it expands and this number is the
 /// floor. Removing a scenario is meant to move it in the same commit.
-const CONFORMANCE_SCENARIOS: usize = 58;
+const CONFORMANCE_SCENARIOS: usize = 59;
 
 /// Runs each named scenario against a clone of `backend`, in order, and
 /// returns how many it ran.
@@ -2621,6 +2692,7 @@ where
         child_start_conflict_records_failure,
         parent_close_policy_cancel_cancels_child,
         parent_close_policy_abandon_leaves_child_running,
+        recursive_parent_close,
         activity_map_materializes_bounded_items_and_writes_result_manifest,
         activity_map_failure_suppresses_remaining_items_and_wakes_workflow,
         child_workflow_map_materializes_bounded_children_and_writes_result_manifest,
@@ -3143,6 +3215,7 @@ where
     let dry_run = backend
         .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: true,
             min_age: Duration::ZERO,
         })
@@ -3166,6 +3239,7 @@ where
     let collected = backend
         .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: false,
             min_age: Duration::ZERO,
         })
@@ -3176,6 +3250,7 @@ where
     let after = backend
         .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: true,
             min_age: Duration::ZERO,
         })
@@ -3503,6 +3578,7 @@ where
     backend
         .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: false,
             min_age: Duration::ZERO,
         })
@@ -3739,6 +3815,7 @@ where
     backend
         .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
             writers_quiescent: true,
+            exclusive_store: true,
             dry_run: false,
             min_age: Duration::ZERO,
         })
@@ -5819,6 +5896,26 @@ where
         .expect("workflow task");
     let command_id = durust::provider::command_id(&run_id, 1);
     let signal_payload = durust::encode_payload(&"first").unwrap();
+    // A send after the claim but before rollover stays in the same inbox.
+    let pending = "signal/can-dedup/pending";
+    client
+        .signal_workflow("wf/can-signal-dedup", "go", pending, "queued")
+        .await
+        .unwrap();
+    for (ns, id) in [("other", "wf/can-signal-dedup"), ("default", "wf/other")] {
+        let other = Client::new(backend.clone()).namespace(ns);
+        other
+            .start_workflow::<workflow>(id, "other-queue", input(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            other
+                .signal_workflow(id, "go", pending, "independent")
+                .await
+                .unwrap(),
+            durust::provider::SignalWorkflowOutcome::Accepted
+        );
+    }
     // One commit consumes the delivery and continues the run as new.
     backend
         .commit_workflow_task(
@@ -5860,12 +5957,37 @@ where
         .unwrap();
     assert_eq!(retried, durust::provider::SignalWorkflowOutcome::Duplicate);
 
+    let next = client
+        .start_workflow::<workflow>("wf/can-signal-dedup", "can-signal-workflows", input(3))
+        .await
+        .unwrap();
+    assert_ne!(next, run_id);
+    let read = |run_id| {
+        backend.read_signal_inbox(durust::provider::ReadSignalInboxRequest {
+            run_id,
+            signal_name: durust::SignalName::new("go"),
+        })
+    };
+    assert!(read(run_id).await.unwrap().is_none());
+    assert_eq!(
+        client
+            .signal_workflow("wf/can-signal-dedup", "go", pending, "queued")
+            .await
+            .unwrap(),
+        durust::provider::SignalWorkflowOutcome::Duplicate
+    );
     // The continued run is live under the same workflow id: fresh sends land.
     let fresh = client
         .signal_workflow("wf/can-signal-dedup", "go", "signal/can-dedup/next", "next")
         .await
         .unwrap();
     assert_eq!(fresh, durust::provider::SignalWorkflowOutcome::Accepted);
+    let first = read(next).await.unwrap().unwrap();
+    assert_eq!(first.signal_id.0, pending);
+    assert_eq!(
+        durust::decode_payload::<String>(&first.payload).unwrap(),
+        "queued"
+    );
 }
 
 /// Late completion and failure of an activity whose run was cancelled must be
@@ -10086,7 +10208,7 @@ where
         .unwrap()
         .expect("second child map item");
     let started = [first.run_id.clone(), second.run_id.clone()];
-
+    let nested = start_test_descendants(&backend, first, "nested-map", 1, false).await;
     let fired = backend
         .fire_due_timers(durust::provider::FireDueTimersRequest {
             namespace: Namespace::default(),
@@ -10112,6 +10234,7 @@ where
         .await
         .unwrap();
 
+    assert_cancelled_descendant(&backend, nested).await;
     let expected_reason = format!(
         "child workflow map `{}`:{} cancelled",
         map_command_id.run_id, map_command_id.seq.0
@@ -12557,11 +12680,12 @@ fn sqlite_gc_measures_blob_age_on_the_wall_clock() {
         )
         .unwrap();
         fs::create_dir_all(&blobs).unwrap();
-        let orphan = blobs.join("sha256:orphan");
+        let orphan = blobs.join(durust::digest_bytes(b"orphan"));
         fs::write(&orphan, b"orphan").unwrap();
         let outcome = backend
             .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
                 writers_quiescent: true,
+                exclusive_store: true,
                 dry_run: false,
                 min_age: Duration::from_secs(60 * 60),
             })
@@ -13137,23 +13261,34 @@ where
         .expect("run a's task");
     assert_eq!(claimed_a.run_id, run_a);
     let foreign_command = durust::provider::command_id(&run_b, 2);
+    assert_foreign_commands_rejected(&backend, &claimed_a.claim).await;
     let outcome = backend
         .commit_workflow_task(
             claimed_a.claim,
             WorkflowTaskCommit {
                 consume_signals: vec![durust::SignalId::new("signal/fence/b")],
-                delete_waits: vec![timer_wait_id],
-                upsert_waits: vec![durust::provider::WaitRecord {
-                    wait_id: durust::WaitId::new(format!(
-                        "{}:{}:timer",
-                        foreign_command.run_id, foreign_command.seq.0
-                    )),
-                    run_id: run_b.clone(),
-                    command_id: foreign_command,
-                    kind: durust::provider::WaitKind::Timer,
-                    key: "timer".to_owned(),
-                    ready_at: Some(fire_at),
-                }],
+                delete_waits: vec![timer_wait_id.clone()],
+                upsert_waits: vec![
+                    durust::provider::WaitRecord {
+                        wait_id: timer_wait_id,
+                        run_id: run_a.clone(),
+                        command_id: durust::provider::command_id(&run_a, 3),
+                        kind: durust::provider::WaitKind::Timer,
+                        key: "timer".to_owned(),
+                        ready_at: Some(durust::TimestampMs(99_999)),
+                    },
+                    durust::provider::WaitRecord {
+                        wait_id: durust::WaitId::new(format!(
+                            "{}:{}:timer",
+                            foreign_command.run_id, foreign_command.seq.0
+                        )),
+                        run_id: run_b.clone(),
+                        command_id: foreign_command,
+                        kind: durust::provider::WaitKind::Timer,
+                        key: "timer".to_owned(),
+                        ready_at: Some(fire_at),
+                    },
+                ],
                 ..WorkflowTaskCommit::default()
             },
         )
@@ -13969,4 +14104,416 @@ async fn destructive_gc_requires_quiescence<B: DurableBackend>(backend: B) {
         })
         .await
         .unwrap();
+}
+
+async fn refuse_unverified_store<B: DurableBackend>(backend: &B) {
+    let request = durust::provider::PayloadGarbageCollectionRequest {
+        writers_quiescent: true,
+        min_age: Duration::ZERO,
+        ..Default::default()
+    };
+    let report = backend
+        .gc_payload_blobs(durust::provider::PayloadGarbageCollectionRequest {
+            dry_run: true,
+            ..request.clone()
+        })
+        .await
+        .unwrap();
+    assert!(
+        report.deleted_blobs > 0,
+        "other database has no roots for these objects"
+    );
+    let error = backend.gc_payload_blobs(request).await.unwrap_err();
+    assert!(error.to_string().contains("exclusive store"));
+}
+
+#[test]
+fn shared_directory_gc_preserves_other_database_after_reopen() {
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let store = durust::provider::LocalDirectoryBlobStore::new(dir.path(), "blobs");
+        let db = |name: &str| {
+            PayloadBackend::with_payload_storage(
+                SqliteBackend::open(dir.path().join(name)).unwrap(),
+                store.clone(),
+                durust::PayloadStorageConfig::new().inline_threshold_bytes(1),
+            )
+        };
+        let run_id = payload_offload_public_api_round_trip(
+            db("owner.db"),
+            "wf/gc-owner",
+            "gc-owner-workflows",
+            "gc-owner-activities",
+        )
+        .await;
+        let before = store.list_sync().unwrap();
+        fs::write(store.directory().join("unrelated.txt"), b"keep").unwrap();
+        refuse_unverified_store(&db("other.db")).await;
+        assert_eq!(store.list_sync().unwrap(), before);
+        assert!(store.directory().join("unrelated.txt").exists());
+        let history = stream_history(&db("owner.db"), run_id).await;
+        let HistoryEventData::WorkflowStarted { input, .. } = &history[0].data else {
+            panic!()
+        };
+        assert_eq!(
+            durust::decode_payload::<String>(input).unwrap(),
+            large_payload("workflow-input")
+        );
+    });
+}
+
+#[test]
+fn sqlite_upgrades_legacy_signal_rows_atomically() {
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signals.db");
+        let client = Client::new(SqliteBackend::open(&path).unwrap());
+        let id = client
+            .start_workflow::<workflow>("owner", "default", input(1))
+            .await
+            .unwrap();
+        client
+            .signal_workflow("owner", "go", "old", "hello")
+            .await
+            .unwrap();
+        drop(client);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "insert into active_waits values ('legacy:timer:3','legacy',3,'timer','test',1);
+                 insert into active_waits values ('custom','legacy',4,'timer','test',1);
+                 drop view current_signals;
+                 alter table signals rename to previous;
+                 create table signals(signal_id text primary key, namespace text, run_id text,
+                    signal_name text, payload blob, received_sequence integer, consumed integer);
+                 insert into signals select signal_id, namespace, 'stale', signal_name, payload,
+                    received_sequence, consumed from previous;
+                 drop table previous;",
+            )
+            .unwrap();
+        }
+        let error = SqliteBackend::open(&path).unwrap_err();
+        assert!(error.to_string().contains("without a workflow owner"));
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "update signals set run_id=?1 where signal_id='old'",
+                [&id.0],
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let backend = SqliteBackend::open(&path).unwrap();
+            let waits: i64 = rusqlite::Connection::open(&path).unwrap()
+                .query_row("select count(*) from active_waits where wait_id in ('legacy:3:timer','custom')", [], |r| r.get(0)).unwrap();
+            assert_eq!(waits, 2);
+            let inbox = backend
+                .read_signal_inbox(durust::provider::ReadSignalInboxRequest {
+                    run_id: id.clone(),
+                    signal_name: durust::SignalName::new("go"),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(inbox.signal_id.0, "old");
+            assert_eq!(
+                durust::decode_payload::<String>(&inbox.payload).unwrap(),
+                "hello"
+            );
+        }
+    });
+}
+
+async fn assert_foreign_commands_rejected<B: DurableBackend>(
+    backend: &B,
+    claim: &durust::provider::WorkflowTaskClaim,
+) {
+    let (run, _, opts) = schedule_timeoutless_activity(
+        backend.clone(),
+        "wf/command-owner",
+        "owner-workflows",
+        "owner-activities",
+    )
+    .await;
+    let activity = backend
+        .claim_activity_task(WorkerId::new("owner"), opts)
+        .await
+        .unwrap()
+        .unwrap();
+    let foreign = activity.task.command_id.clone();
+    let owner = durust::provider::command_id(&claim.run_id, 1);
+    let mut forged = activity.task.clone();
+    forged.command_id = owner.clone();
+    forged.run_id = claim.run_id.clone();
+    let cancel = WorkflowTaskCommit {
+        cancel_commands: vec![foreign.clone()],
+        ..Default::default()
+    };
+    for commit in [
+        cancel.clone(),
+        WorkflowTaskCommit {
+            schedule_activities: vec![forged],
+            ..Default::default()
+        },
+        WorkflowTaskCommit {
+            append_events: vec![NewHistoryEvent::new(HistoryEventData::TimerStarted(
+                durust::provider::TimerStarted {
+                    command_id: foreign.clone(),
+                    fire_at: durust::TimestampMs(1),
+                    fingerprint: durust::provider::timer_fingerprint(
+                        "sleep_until",
+                        durust::TimestampMs(1),
+                    ),
+                },
+            ))],
+            ..Default::default()
+        },
+        WorkflowTaskCommit {
+            schedule_activity_maps: vec![ActivityMapTask {
+                map_command_id: foreign.clone(),
+                activity_name: activity.task.activity_name.clone(),
+                task_queue: activity.task.task_queue.clone(),
+                retry_policy: activity.task.retry_policy.clone(),
+                start_to_close_timeout: None,
+                heartbeat_timeout: None,
+                input_manifest: activity.task.input.clone(),
+                result_manifest_name: "map".into(),
+                max_in_flight: 1,
+            }],
+            ..Default::default()
+        },
+        WorkflowTaskCommit {
+            start_child_workflows: vec![durust::provider::ChildStartOutboxMessage {
+                command_id: owner,
+                workflow_type: WorkflowType::new("child", 1),
+                workflow_id: durust::WorkflowId::new("wrong"),
+                task_queue: TaskQueue::new("child"),
+                input: activity.task.input.clone(),
+                parent_close_policy: durust::provider::ParentClosePolicy::Cancel,
+                child_map_item: Some(durust::provider::ChildWorkflowMapItem {
+                    map_command_id: foreign,
+                    item_ordinal: 0,
+                }),
+            }],
+            ..Default::default()
+        },
+    ] {
+        let err = backend
+            .commit_workflow_task(claim.clone(), commit)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Nondeterminism(_)), "{err}");
+    }
+    let client = Client::new(backend.clone());
+    let mut commits = vec![WorkflowTaskCommitInput {
+        claim: claim.clone(),
+        commit: cancel,
+    }];
+    for i in 0..2 {
+        client
+            .start_workflow::<workflow>(format!("sibling{i}"), "siblings", input(i))
+            .await
+            .unwrap();
+        let sibling = backend
+            .claim_workflow_task(WorkerId::new("sibling"), workflow_claim_opts("siblings"))
+            .await
+            .unwrap()
+            .unwrap();
+        commits.push(WorkflowTaskCommitInput {
+            claim: sibling.claim,
+            commit: Default::default(),
+        });
+    }
+    let results = backend
+        .commit_workflow_tasks(WorkflowTaskCommitBatch { commits })
+        .await
+        .unwrap();
+    assert!(matches!(results[0].result, Err(Error::Nondeterminism(_))));
+    assert!(results[1..].iter().all(|item| item.result.is_ok()));
+    let completion = CompleteActivityRequest {
+        claim: activity.claim,
+        result: durust::encode_payload(&1u64).unwrap(),
+    };
+    assert!(matches!(
+        backend.complete_activity(completion.clone()).await.unwrap(),
+        durust::provider::CompleteActivityOutcome::Completed { .. }
+    ));
+    assert_eq!(
+        backend.complete_activity(completion).await.unwrap(),
+        durust::provider::CompleteActivityOutcome::AlreadyCompleted
+    );
+    assert_eq!(stream_history(backend, run).await.len(), 3);
+}
+
+#[test]
+fn payload_wrapper_fences_mixed_commits() {
+    block_on(
+        commit_side_signal_and_wait_mutations_are_fenced_to_the_claimed_run(PayloadBackend::new(
+            MemoryBackend::new(),
+            durust::provider::MemoryBlobStore::new(),
+        )),
+    );
+}
+
+async fn start_test_descendants<B: DurableBackend>(
+    backend: &B,
+    parent: durust::provider::ClaimedWorkflowTask,
+    queue: &str,
+    count: u64,
+    abandon: bool,
+) -> durust::provider::ClaimedWorkflowTask {
+    use durust::provider::{
+        ChildStartOutboxMessage, ChildWorkflowStartRequested, ParentClosePolicy,
+    };
+    let mut commit = WorkflowTaskCommit::default();
+    for seq in 1..=count {
+        let workflow_type = WorkflowType::new("conformance.workflow", 1);
+        let workflow_id = durust::WorkflowId::new(format!("{queue}/{seq}"));
+        let task_queue = TaskQueue::new(queue);
+        let input = durust::encode_payload(&input(seq)).unwrap();
+        let policy = if abandon {
+            ParentClosePolicy::Abandon
+        } else {
+            ParentClosePolicy::Cancel
+        };
+        let requested = ChildWorkflowStartRequested {
+            command_id: durust::provider::command_id(&parent.run_id, seq),
+            fingerprint: durust::provider::child_workflow_fingerprint(
+                workflow_type.clone(),
+                workflow_id.clone(),
+                durust::payload_digest(&input),
+                task_queue.clone(),
+                policy,
+            ),
+            workflow_type,
+            workflow_id,
+            task_queue,
+            input,
+            parent_close_policy: policy,
+        };
+        commit
+            .start_child_workflows
+            .push(ChildStartOutboxMessage::from_requested(&requested));
+        commit.append_events.push(NewHistoryEvent::new(
+            HistoryEventData::ChildWorkflowStartRequested(requested),
+        ));
+    }
+    backend
+        .commit_workflow_task(parent.claim, commit)
+        .await
+        .unwrap();
+    backend
+        .claim_workflow_task(WorkerId::new("descendant"), workflow_claim_opts(queue))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn assert_cancelled_descendant<B: DurableBackend>(
+    backend: &B,
+    child: durust::provider::ClaimedWorkflowTask,
+) {
+    let history = stream_history(backend, child.run_id).await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| matches!(event.data, HistoryEventData::WorkflowCancelled { .. }))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        backend
+            .commit_workflow_task(child.claim, WorkflowTaskCommit::default())
+            .await,
+        Err(Error::StaleLease)
+    ));
+}
+
+async fn recursive_parent_close<B: DurableBackend>(backend: B) {
+    let client = Client::new(backend.clone());
+    for (key, abandon, roll) in [
+        ("close", false, false),
+        ("keep", true, false),
+        ("roll", false, true),
+    ] {
+        let root = format!("tree-{key}");
+        let root_id = client
+            .start_workflow::<workflow>(root.clone(), root.clone(), input(1))
+            .await
+            .unwrap();
+        let claimed = backend
+            .claim_workflow_task(WorkerId::new("ancestor"), workflow_claim_opts(&root))
+            .await
+            .unwrap()
+            .unwrap();
+        let middle = format!("{root}-middle");
+        let leaf = format!("{root}-leaf");
+        let next = start_test_descendants(&backend, claimed, &middle, 1, false).await;
+        let nested = start_test_descendants(
+            &backend,
+            next,
+            &leaf,
+            if key == "close" { 129 } else { 1 },
+            abandon,
+        )
+        .await;
+        if roll {
+            let claim = backend
+                .claim_workflow_task(WorkerId::new("continuation"), workflow_claim_opts(&root))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(root_id, claim.run_id);
+            backend
+                .commit_workflow_task(
+                    claim.claim,
+                    WorkflowTaskCommit {
+                        append_events: vec![NewHistoryEvent::new(
+                            HistoryEventData::WorkflowContinuedAsNew {
+                                input: durust::encode_payload(&input(2)).unwrap(),
+                            },
+                        )],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        } else {
+            client.cancel_workflow(&root, "close").await.unwrap();
+        }
+        if abandon {
+            backend
+                .commit_workflow_task(nested.claim, terminal_parent_commit())
+                .await
+                .unwrap();
+        } else {
+            assert_cancelled_descendant(&backend, nested).await;
+            assert!(
+                backend
+                    .claim_workflow_task(WorkerId::new("remaining"), workflow_claim_opts(&leaf))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_descendant_fencing_survives_reopen() {
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cascade.db");
+        recursive_parent_close(SqliteBackend::open(&path).unwrap()).await;
+        let client = Client::new(SqliteBackend::open(&path).unwrap());
+        for id in [
+            "tree-close-leaf/1",
+            "tree-close-leaf/129",
+            "tree-roll-leaf/1",
+        ] {
+            assert!(matches!(
+                client.signal_workflow(id, "go", "late", "late").await,
+                Err(Error::TerminalWorkflow)
+            ));
+        }
+    });
 }

@@ -76,8 +76,10 @@ describe("TypeScript benchmark workload", () => {
     expect(result.counters.finish_activities).toBe(4);
     expect(result.worker_stats.workflowTasks).toBeGreaterThan(0);
     expect(result.worker_stats.activityTasks).toBeGreaterThan(0);
-    expect(result.worker_stats.historyStreamChunks).toBe(0);
-    expect(result.worker_stats.historyStreamEvents).toBe(0);
+    // Compact worker claims stream each activation's needed range. The
+    // mixed profile has eight activations and twelve events read per run.
+    expect(result.worker_stats.historyStreamChunks).toBe(32);
+    expect(result.worker_stats.historyStreamEvents).toBe(48);
     expect(result.backend_metrics.workflowTaskCommitLatency.samples).toBeGreaterThan(0);
     expect(backendOperation(result.backend_metrics, "commitWorkflowTask").calls).toBeGreaterThan(0);
     expect(backendOperation(result.backend_metrics, "completeActivities").calls).toBeGreaterThan(0);

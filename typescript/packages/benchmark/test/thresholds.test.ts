@@ -214,6 +214,12 @@ describe("benchmark threshold comparison", () => {
     });
   }, ACCEPTED_BASELINE_TIMEOUT_MS);
 
+  it("has a measured statement count for the Postgres ratio even when the server is absent", () => {
+    const baseline = loadBaseline("postgres-mixed-accepted.json");
+    expect(baseline.thresholds.max_postgres_statement_calls_per_mixed_action_ratio).toBeGreaterThan(0);
+    expect(baseline.result.postgres_stats?.statementStats?.callsPerMixedAction).toBeGreaterThan(0);
+  });
+
   const itPostgres = postgresUrl === undefined ? it.skip : it;
 
   itPostgres("passes the env-gated Postgres mixed smoke baseline", async () => {
@@ -269,6 +275,12 @@ describe("benchmark threshold comparison", () => {
       // missing; otherwise the case reports the reason and gates on
       // everything else.
       const statementStats = result.postgres_stats?.statementStats ?? null;
+      console.info("Postgres mixed benchmark", {
+        actionsPerSecond: result.processing_mixed_actions_per_second,
+        commitP95Ms: result.backend_metrics.workflowTaskCommitLatency.p95Ms,
+        transactionsPerAction: result.postgres_stats?.transactionsPerMixedAction,
+        statementsPerAction: statementStats?.callsPerMixedAction
+      });
       if (postgresStatementStatsRequired) {
         expect(
           statementStats,
@@ -305,6 +317,17 @@ describe("benchmark threshold comparison", () => {
       batch: 8,
       max_rounds: 200
     });
+    const limited = {
+      ...baseline, thresholds: {
+        ...baseline.thresholds, max_worker_stats: {
+          historyStreamEvents: result.worker_stats.historyStreamEvents,
+          historyStreamChunks: result.worker_stats.historyStreamChunks - 1
+        }
+      }
+    };
+    const reads = compareBenchmarkToBaseline(result, limited).failures.map(failure => failure.path);
+    expect(reads).toContain("worker_stats.historyStreamChunks");
+    expect(reads).not.toContain("worker_stats.historyStreamEvents");
     const regressed: BenchmarkResult = {
       ...result,
       mixed_actions: result.mixed_actions - 1,

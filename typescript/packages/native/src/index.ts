@@ -72,6 +72,7 @@ interface NativeHandle {
   fireDueTimers(req: Uint8Array): Promise<Uint8Array>;
   timeoutDueActivities(req: Uint8Array): Promise<Uint8Array>;
   signalWorkflow(req: Uint8Array): Promise<Uint8Array>;
+  readSignalInboxes(req: Uint8Array): Promise<Uint8Array>;
   readSignalInbox(req: Uint8Array): Promise<Uint8Array>;
   queryWorkflow(req: Uint8Array): Promise<Uint8Array>;
   gcPayloadBlobs(req: Uint8Array): Promise<Uint8Array>;
@@ -266,6 +267,8 @@ export interface NativePostgresOptions extends NativeBackendOptions {
 export interface PayloadGcRequest {
   /** Required for deletion: all writers sharing the store are stopped and drained until the sweep returns. */
   readonly writersQuiescent?: boolean;
+  /** Set only after verifying this database alone owns the whole external store prefix. */
+  readonly exclusiveStore?: boolean;
   /** Report what a sweep would delete without deleting it. */
   readonly dryRun?: boolean;
   /** Blobs modified more recently than this are kept; one hour by default. */
@@ -420,6 +423,10 @@ export class NativeBackend implements DurableBackend {
 
   async signalWorkflow(req: SignalWorkflowRequest): Promise<SignalWorkflowOutcome> {
     return unpack(await this.#invoke((handle) => handle.signalWorkflow(pack(req))));
+  }
+
+  async readSignalInboxes(requests: readonly ReadSignalInboxRequest[]): Promise<readonly (SignalInboxRecord | null)[]> {
+    return unpack(await this.#invoke((handle) => handle.readSignalInboxes(pack(requests))));
   }
 
   async readSignalInbox(req: ReadSignalInboxRequest): Promise<SignalInboxRecord | null> {

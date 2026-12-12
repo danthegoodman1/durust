@@ -163,8 +163,8 @@ jobs:
       # suite into a panic, so this step fails if the service container, the
       # URL, or the database goes away. Without it the same command reports
       # `ok` for 55 tests that never touched a database.
-      - name: Test default-feature library
-        run: cargo test --locked --lib
+      - name: Test default-feature library and replay
+        run: cargo test --locked --lib --test replay_core
 
       - name: Run tests
         env:
@@ -397,6 +397,11 @@ jobs:
           npm run test --prefix typescript -- \
             packages/native/test/native-conformance.test.ts \
             packages/benchmark/test/database-guard.test.ts
+
+      - name: Resume persisted workflows across Rust and TypeScript
+        env:
+          DURUST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/durust
+        run: cargo test --locked --features postgres --test coordination -- --ignored
 
 
       # `DURUST_LONG_SOAK=1` adds exactly one case to the simulation suite

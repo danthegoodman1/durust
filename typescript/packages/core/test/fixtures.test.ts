@@ -242,6 +242,7 @@ interface ProviderIoFixture {
       readonly dryRun: boolean;
       readonly minAgeMs: number;
       readonly writersQuiescent: boolean;
+      readonly exclusiveStore: boolean;
     };
     readonly rustProviderOutcome: {
       readonly scannedBlobs: number;
@@ -533,7 +534,8 @@ describe("contract fixtures", () => {
     expect(fixture.payloadGarbageCollection.request).toEqual({
       dryRun: true,
       minAgeMs: 3600000,
-      writersQuiescent: true
+      writersQuiescent: true,
+      exclusiveStore: true
     });
     expect(fixture.payloadGarbageCollection.rustProviderOutcome).toEqual({
       scannedBlobs: 3,

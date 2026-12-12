@@ -341,6 +341,8 @@ export interface BenchmarkThresholds {
   readonly require_min_counters?: readonly (keyof BenchmarkCounters)[];
   readonly require_exact_worker_stats?: readonly (keyof WorkerStatsReport)[];
   readonly require_min_worker_stats?: readonly (keyof WorkerStatsReport)[];
+  /** Contended runs can replay on another worker, so their read counts vary. */
+  readonly max_worker_stats?: Partial<Record<keyof WorkerStatsReport, number>>;
   readonly required_operation_names?: readonly string[];
   readonly forbidden_operation_names?: readonly string[];
   readonly allow_operation_errors?: boolean;
@@ -1242,6 +1244,9 @@ export function compareBenchmarkToBaseline(
       baseline.result.worker_stats?.[key] ?? 0,
       result.worker_stats[key]
     );
+  }
+  for (const [name, ceiling] of Object.entries(thresholds.max_worker_stats ?? {})) {
+    pushAtMost(failures, `worker_stats.${name}`, ceiling, result.worker_stats[name as keyof WorkerStatsReport]);
   }
   for (const name of thresholds.required_operation_names ?? []) {
     const operation = result.backend_metrics.operations[name];

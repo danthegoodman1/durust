@@ -473,6 +473,45 @@ pub struct WorkflowTaskCommit {
     pub query_projection: Option<PayloadRef>,
 }
 
+impl WorkflowTaskCommit {
+    // This check is independent of storage. Providers also fence the existing
+    // owner of each wait and signal inside the same transaction. Map item
+    // tasks and child links are created by the map engine alone.
+    pub(crate) fn validate_owner(&self, run: &RunId) -> Result<()> {
+        let foreign = |id: &crate::CommandId| &id.run_id != run;
+        if self.cancel_commands.iter().any(foreign)
+            || self
+                .append_events
+                .iter()
+                .filter_map(|event| event.data.command_id())
+                .any(foreign)
+            || self
+                .schedule_activity_maps
+                .iter()
+                .any(|task| foreign(&task.map_command_id))
+            || self
+                .schedule_child_workflow_maps
+                .iter()
+                .any(|task| foreign(&task.map_command_id))
+            || self
+                .start_child_workflows
+                .iter()
+                .any(|message| foreign(&message.command_id) || message.child_map_item.is_some())
+            || self.schedule_activities.iter().any(|task| {
+                foreign(&task.command_id)
+                    || &task.run_id != run
+                    || task.map_item.is_some()
+                    || !task.activity_id.matches_command(&task.command_id)
+            })
+        {
+            return Err(crate::Error::Nondeterminism(format!(
+                "invalid command owner or derived task identity for workflow run {run}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WorkflowTaskCommitBatch {
     pub commits: Vec<WorkflowTaskCommitInput>,
@@ -723,11 +762,24 @@ pub struct PayloadGarbageCollectionRequest {
     /// is stopped and drained, and remains so until this sweep returns.
     /// Required for deletion; dry runs may run concurrently with writers.
     pub writers_quiescent: bool,
+    /// The caller has verified that this database alone owns all external
+    /// store objects. Required to sweep an external prefix, even offline.
+    pub exclusive_store: bool,
     /// Minimum age of an orphan eligible for offline collection.
     pub min_age: Duration,
 }
 
 impl PayloadGarbageCollectionRequest {
+    pub(crate) fn validate_external(&self) -> Result<()> {
+        self.validate()?;
+        if !self.dry_run && !self.exclusive_store {
+            return Err(crate::Error::Backend(
+                "destructive payload GC requires an exclusive store. Verify this database owns the entire prefix before setting exclusive_store".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if !self.dry_run && !self.writers_quiescent {
             return Err(crate::Error::Backend(
@@ -743,6 +795,7 @@ impl Default for PayloadGarbageCollectionRequest {
         Self {
             dry_run: false,
             writers_quiescent: false,
+            exclusive_store: false,
             min_age: DEFAULT_PAYLOAD_GC_MIN_AGE,
         }
     }

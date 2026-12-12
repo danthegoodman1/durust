@@ -1,8 +1,9 @@
 use crate::map_engine::{
     ACTIVITY_MAP_LABEL, CHILD_WORKFLOW_MAP_LABEL, ItemAttemptFailureKind, ItemRetryDecision,
-    MapEffect, MapEvent, MapKind, MapReject, MapState, activity_outcome_counts,
-    map_command_cancelled_reason, outcome_counts, validate_map_slot_bound,
+    MapEffect, MapEvent, MapKind, MapReject, MapState, map_command_cancelled_reason,
+    validate_map_slot_bound,
 };
+use crate::map_pages::{self, Output, Page, Refill};
 use crate::payload::ManifestKind;
 use crate::provider_util::hydrate;
 use crate::provider_util::{
@@ -33,8 +34,7 @@ use crate::{
     WaitKind, WorkerId, WorkflowChangeMarkerKind, WorkflowChangeVersionRecord,
     WorkflowChangeVersionStatus, WorkflowChangeVersionsOutcome, WorkflowChangeVersionsRequest,
     WorkflowId, WorkflowTaskClaim, WorkflowTaskCommit, WorkflowTaskReason, WorkflowType,
-    activity_map_input_at, digest_bytes, encode_activity_map_result_manifest_with_codec,
-    encode_child_workflow_map_result_manifest_with_codec, event_payload_len, is_terminal,
+    digest_bytes, event_payload_len, is_terminal,
 };
 use futures::future::{BoxFuture, ready};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -218,7 +218,7 @@ impl SqliteBackend {
         let mut stmt = conn
             .prepare(
                 "select signal_id, signal_name, payload
-                 from signals
+                 from current_signals
                  where run_id = ?1 and consumed = 0
                  order by received_sequence asc",
             )
@@ -682,6 +682,7 @@ impl DurableBackend for SqliteBackend {
             if terminal && commit_has_workflow_visible_mutations(&batch) {
                 return Err(Error::TerminalWorkflow);
             }
+            batch.validate_owner(&claim.run_id)?;
 
             let config = self.payload_config.clone();
             let append_events =
@@ -807,7 +808,7 @@ impl DurableBackend for SqliteBackend {
             }
             // Fenced to the claimed run, as in the memory provider.
             for wait in batch.upsert_waits {
-                if wait.run_id != claim.run_id {
+                if wait.run_id != claim.run_id || wait.command_id.run_id != claim.run_id {
                     continue;
                 }
                 tx.execute(
@@ -819,7 +820,8 @@ impl DurableBackend for SqliteBackend {
                         command_seq = excluded.command_seq,
                         kind = excluded.kind,
                         wait_key = excluded.wait_key,
-                        ready_at_ms = excluded.ready_at_ms",
+                        ready_at_ms = excluded.ready_at_ms
+                        where active_waits.run_id = excluded.run_id",
                     params![
                         wait.wait_id.0,
                         wait.run_id.0,
@@ -833,7 +835,7 @@ impl DurableBackend for SqliteBackend {
             }
             for signal_id in batch.consume_signals {
                 tx.execute(
-                    "update signals set consumed = 1 where signal_id = ?1 and run_id = ?2",
+                    "update signals set consumed = 1 where signal_id = ?1 and (namespace,workflow_id) = (select namespace,workflow_id from workflow_instances where run_id=?2)",
                     params![signal_id.0, claim.run_id.0],
                 )
                 .map_err(sqlite_error)?;
@@ -879,11 +881,16 @@ impl DurableBackend for SqliteBackend {
                 if let Some(event @ HistoryEventData::WorkflowContinuedAsNew { .. }) =
                     terminal_event.clone()
                 {
-                    continue_run_as_new(&tx, &claim.run_id, event)?;
-                    // The commit starts the children it requested and the map items it
-                    // admitted before it commits, as the Postgres provider does; the
-                    // returned tail predates their `ChildWorkflowStarted` events.
+                    cancel_children_for_parent(&tx, &claim.run_id)?;
+                    // Dispatch abandoned starts while their original parent is
+                    // still addressable, without waking the closed generation.
+                    tx.execute(
+                        "update workflow_instances set terminal=1 where run_id=?1",
+                        [&claim.run_id.0],
+                    )
+                    .map_err(sqlite_error)?;
                     dispatch_pending_child_starts(&tx, &config, namespace.as_str(), usize::MAX)?;
+                    continue_run_as_new(&tx, &claim.run_id, event)?;
                     tx.commit().map_err(sqlite_error)?;
                     return Ok(next_event_id);
                 }
@@ -898,7 +905,8 @@ impl DurableBackend for SqliteBackend {
             // the run. This update rewrites `ready_reason` wholesale, so a
             // reason `append_map_terminal_event` already wrote has to be
             // carried through it rather than left to survive it.
-            let signal_ready = !terminal_after_commit && signal_wait_ready(&tx, &claim.run_id)?;
+            let signal_ready = !terminal_after_commit
+                && signal_wait_ready(&tx, &claim.run_id, &namespace, &workflow_id)?;
             let ready_reason = post_commit_ready_reason(
                 terminal_after_commit,
                 map_ready_reason,
@@ -997,8 +1005,8 @@ impl DurableBackend for SqliteBackend {
                 .map_err(sqlite_error)?;
             let duplicate = tx
                 .query_row(
-                    "select 1 from signals where signal_id = ?1 limit 1",
-                    params![req.signal_id.0],
+                    "select 1 from signals where namespace=?1 and workflow_id=?2 and signal_id=?3",
+                    params![req.namespace.0, req.workflow_id.0, req.signal_id.0],
                     |_| Ok(()),
                 )
                 .optional()
@@ -1033,8 +1041,8 @@ impl DurableBackend for SqliteBackend {
                 .map_err(|err| Error::PayloadEncode(err.to_string()))?;
             tx.execute(
                 "insert into signals
-                 (signal_id, namespace, run_id, signal_name, payload, received_sequence, consumed)
-                 values (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                 (signal_id, namespace, run_id, signal_name, payload, received_sequence, consumed, workflow_id)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
                 params![
                     req.signal_id.0,
                     req.namespace.0,
@@ -1042,11 +1050,12 @@ impl DurableBackend for SqliteBackend {
                     req.signal_name.0,
                     payload,
                     received_sequence,
+                    req.workflow_id.0,
                 ],
             )
             .map_err(sqlite_error)?;
 
-            if signal_wait_ready(&tx, &run_id)? {
+            if signal_wait_ready(&tx, &run_id, &req.namespace.0, &req.workflow_id.0)? {
                 tx.execute(
                     "update workflow_instances
                      set ready_reason = ?1, ready_at_ms = 0
@@ -1071,7 +1080,7 @@ impl DurableBackend for SqliteBackend {
             let record = conn
                 .query_row(
                     "select signal_id, signal_name, payload
-                     from signals
+                     from current_signals
                      where run_id = ?1 and signal_name = ?2 and consumed = 0
                      order by received_sequence asc
                      limit 1",
@@ -1885,7 +1894,11 @@ impl DurableBackend for SqliteBackend {
         req: crate::PayloadGarbageCollectionRequest,
     ) -> BoxFuture<'static, Result<crate::PayloadGarbageCollectionOutcome>> {
         let result = (|| {
-            req.validate()?;
+            if self.payload_config.blob_store.is_some() {
+                req.validate_external()?;
+            } else {
+                req.validate()?;
+            }
             let mut conn = self.connection()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2844,6 +2857,8 @@ fn hydrate_payload_from_storage(
                 unreachable!();
             };
             let blob = load_payload_blob(conn, config, &payload, false)?;
+            #[cfg(test)]
+            crate::map_pages::record_load(blob.bytes.len());
             Ok(PayloadRef::Inline {
                 codec: *codec,
                 schema_fingerprint: schema_fingerprint.clone(),
@@ -3026,6 +3041,70 @@ fn missing_activity_outcome(conn: &Connection, activity_id: &ActivityId) -> Resu
     }
 }
 
+// The run that accepted a signal is historical metadata. Only the current
+// workflow instance may read or consume the logical inbox.
+fn init_inbox(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+    let legacy = tx.query_row(
+        "select exists(select 1 from pragma_table_info('signals') where name='signal_id' and pk=1)",
+        [], |r| r.get::<_,bool>(0)
+    ).map_err(sqlite_error)?;
+    if legacy {
+        let orphan = tx
+            .query_row(
+                "select exists(select 1 from signals s left join workflow_instances w
+                on w.run_id=s.run_id and w.namespace=s.namespace where w.workflow_id is null)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(sqlite_error)?;
+        if orphan {
+            return Err(Error::Backend(
+                "legacy signals without a workflow owner. Reconcile old run IDs before upgrade"
+                    .into(),
+            ));
+        }
+        tx.execute_batch("alter table signals rename to legacy_signals")
+            .map_err(sqlite_error)?;
+    }
+    tx.execute_batch(
+        "create table if not exists signals (
+            signal_id text not null,
+            namespace text not null,
+            workflow_id text not null,
+            run_id text not null,
+            signal_name text not null,
+            payload blob not null,
+            received_sequence integer not null,
+            consumed integer not null,
+            primary key(namespace, workflow_id, signal_id)
+        );",
+    )
+    .map_err(sqlite_error)?;
+    if legacy {
+        tx.execute_batch(
+            "insert into signals
+             select s.signal_id, s.namespace, w.workflow_id, s.run_id, s.signal_name, s.payload,
+                    s.received_sequence, s.consumed
+             from legacy_signals s join workflow_instances w
+                on w.run_id=s.run_id and w.namespace=s.namespace;
+             drop table legacy_signals;
+             update active_waits set wait_id = run_id || ':' || command_seq || ':' || kind
+             where wait_id = run_id || ':' || kind || ':' || command_seq;",
+        )
+        .map_err(sqlite_error)?;
+    }
+    tx.execute_batch(
+        "create index if not exists idx_signals_inbox
+            on signals(namespace, workflow_id, signal_name, consumed, received_sequence);
+         create view if not exists current_signals as
+            select w.run_id, s.signal_id, s.signal_name, s.payload, s.consumed, s.received_sequence
+            from workflow_instances w join signals s using(namespace, workflow_id);",
+    )
+    .map_err(sqlite_error)?;
+    tx.commit().map_err(sqlite_error)
+}
+
 fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
@@ -3143,6 +3222,14 @@ fn init_schema(conn: &Connection) -> Result<()> {
         create index if not exists idx_child_outbox_dispatch
             on child_outbox(namespace, dispatched, outbox_id);
 
+        create table if not exists map_input_pages (
+            map_command_id text not null,
+            first_ordinal integer not null,
+            end_ordinal integer not null,
+            page_ref blob not null,
+            primary key(map_command_id, first_ordinal)
+        );
+
         create table if not exists active_waits (
             wait_id text primary key,
             run_id text not null,
@@ -3182,24 +3269,15 @@ fn init_schema(conn: &Connection) -> Result<()> {
         create index if not exists idx_workflow_change_versions_workflow
             on workflow_change_versions(namespace, workflow_id, change_id);
 
+        create index if not exists idx_activity_maps_run on activity_maps(run_id);
+        create index if not exists idx_child_workflow_maps_run on child_workflow_maps(run_id);
+
         create index if not exists idx_active_waits_timer_due
             on active_waits(kind, ready_at_ms, wait_id);
 
         create index if not exists idx_active_waits_signal
             on active_waits(run_id, kind, wait_key);
 
-        create table if not exists signals (
-            signal_id text primary key,
-            namespace text not null,
-            run_id text not null,
-            signal_name text not null,
-            payload blob not null,
-            received_sequence integer not null,
-            consumed integer not null
-        );
-
-        create index if not exists idx_signals_inbox
-            on signals(run_id, signal_name, consumed, received_sequence);
 
         create index if not exists idx_activity_tasks_timeout_due
             on activity_tasks(namespace, completed, timeout_at_ms, activity_id);
@@ -3214,6 +3292,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
         ",
     )
     .map_err(sqlite_error)?;
+    init_inbox(conn)?;
     ensure_column(
         conn,
         "workflow_instances",
@@ -3224,6 +3303,13 @@ fn init_schema(conn: &Connection) -> Result<()> {
     ensure_column(conn, "workflow_instances", "parent_run_id", "text")?;
     ensure_column(conn, "workflow_instances", "parent_command_seq", "integer")?;
     ensure_column(conn, "workflow_instances", "parent_close_policy", "text")?;
+    conn.execute(
+        "create index if not exists idx_workflow_instances_parent
+        on workflow_instances(parent_run_id, parent_close_policy, run_id)
+        where terminal = 0 and parent_run_id is not null",
+        [],
+    )
+    .map_err(sqlite_error)?;
     ensure_column(
         conn,
         "workflow_instances",
@@ -3380,22 +3466,33 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str)
     Ok(true)
 }
 
-fn signal_wait_ready(tx: &Transaction<'_>, run_id: &RunId) -> Result<bool> {
-    Ok(tx
-        .query_row(
-            "select 1
-             from active_waits w
-             join signals s on s.run_id = w.run_id
-                and s.signal_name = w.wait_key
-                and s.consumed = 0
-             where w.run_id = ?1 and w.kind = ?2
-             limit 1",
-            params![run_id.0, wait_kind_to_str(&WaitKind::Signal)],
-            |_| Ok(()),
-        )
-        .optional()
-        .map_err(sqlite_error)?
-        .is_some())
+// Both callers have resolved the workflow owner in this transaction.
+// Start with the run's waits so a commit with none never visits the inbox.
+fn signal_wait_ready(
+    tx: &Transaction<'_>,
+    run_id: &RunId,
+    namespace: &str,
+    workflow_id: &str,
+) -> Result<bool> {
+    tx.prepare_cached(
+        "select exists (
+            select 1 from active_waits w where w.run_id=?1 and w.kind=?2
+            and exists (select 1 from signals s
+                where s.namespace=?3 and s.workflow_id=?4
+                and s.signal_name=w.wait_key and s.consumed=0)
+        )",
+    )
+    .map_err(sqlite_error)?
+    .query_row(
+        params![
+            run_id.0,
+            wait_kind_to_str(&WaitKind::Signal),
+            namespace,
+            workflow_id
+        ],
+        |row| row.get(0),
+    )
+    .map_err(sqlite_error)
 }
 
 // Deletes the terminal run's operational rows; see `TerminalCleanup` for the
@@ -3418,28 +3515,46 @@ fn cleanup_run_operational_state(
         params![run_id.0],
     )
     .map_err(sqlite_error)?;
-    tx.execute(
-        "delete from activity_map_results
+    // Avoid five deletes on a run with no map descriptors.
+    let has_maps: bool = tx
+        .prepare_cached(
+            "select exists(select 1 from activity_maps where run_id=?1)
+             or exists(select 1 from child_workflow_maps where run_id=?1)",
+        )
+        .map_err(sqlite_error)?
+        .query_row([&run_id.0], |row| row.get(0))
+        .map_err(sqlite_error)?;
+    if has_maps {
+        tx.execute(
+            "delete from map_input_pages where map_command_id in (
+            select map_command_id from activity_maps where run_id=?1
+            union all select map_command_id from child_workflow_maps where run_id=?1)",
+            params![run_id.0],
+        )
+        .map_err(sqlite_error)?;
+        tx.execute(
+            "delete from activity_map_results
          where map_command_id in (select map_command_id from activity_maps where run_id = ?1)",
-        params![run_id.0],
-    )
-    .map_err(sqlite_error)?;
-    tx.execute(
-        "delete from activity_maps where run_id = ?1",
-        params![run_id.0],
-    )
-    .map_err(sqlite_error)?;
-    tx.execute(
+            params![run_id.0],
+        )
+        .map_err(sqlite_error)?;
+        tx.execute(
+            "delete from activity_maps where run_id = ?1",
+            params![run_id.0],
+        )
+        .map_err(sqlite_error)?;
+        tx.execute(
         "delete from child_workflow_map_results
          where map_command_id in (select map_command_id from child_workflow_maps where run_id = ?1)",
         params![run_id.0],
     )
     .map_err(sqlite_error)?;
-    tx.execute(
-        "delete from child_workflow_maps where run_id = ?1",
-        params![run_id.0],
-    )
-    .map_err(sqlite_error)?;
+        tx.execute(
+            "delete from child_workflow_maps where run_id = ?1",
+            params![run_id.0],
+        )
+        .map_err(sqlite_error)?;
+    }
     tx.execute(
         "delete from child_outbox where parent_run_id = ?1 and dispatched = 1",
         params![run_id.0],
@@ -3449,7 +3564,7 @@ fn cleanup_run_operational_state(
         // Unconsumed deliveries stay readable through the inbox after the run
         // closes; only the consumed dedup rows go.
         tx.execute(
-            "delete from signals where run_id = ?1 and consumed = 1",
+            "delete from signals where (namespace,workflow_id) = (select namespace,workflow_id from workflow_instances where run_id=?1) and consumed = 1",
             params![run_id.0],
         )
         .map_err(sqlite_error)?;
@@ -3604,62 +3719,63 @@ fn child_terminal_event_exists(tx: &Transaction<'_>, command_id: &CommandId) -> 
         .is_some())
 }
 
-fn cancel_children_for_parent(tx: &Transaction<'_>, parent_run_id: &RunId) -> Result<()> {
+fn cancel_descendant(tx: &Transaction<'_>, id: &RunId, tail: u64, reason: String) -> Result<()> {
+    let event_id = EventId(tail).next();
+    insert_history_event(
+        tx,
+        id,
+        event_id,
+        HistoryEventData::WorkflowCancelled { reason },
+    )?;
+    cleanup_run_operational_state(tx, id, TerminalCleanup::Closed)?;
     tx.execute(
-        "update child_outbox
-         set dispatched = 1
-         where parent_run_id = ?1
-           and child_run_id is null
-           and parent_close_policy = ?2",
-        params![
-            parent_run_id.0,
-            parent_close_policy_to_str(ParentClosePolicy::Cancel)
-        ],
+        "update workflow_instances set current_event_id=?1, workflow_claim_token=null,
+             terminal=1, ready_reason=null, ready_at_ms=0 where run_id=?2",
+        params![event_id.0, id.0],
     )
     .map_err(sqlite_error)?;
+    Ok(())
+}
 
-    let children = {
-        let mut stmt = tx
-            .prepare(
-                "select run_id, current_event_id
-                 from workflow_instances
-                 where parent_run_id = ?1
-                   and parent_close_policy = ?2
-                   and terminal = 0",
-            )
-            .map_err(sqlite_error)?;
-        let rows = stmt
-            .query_map(
-                params![
-                    parent_run_id.0,
-                    parent_close_policy_to_str(ParentClosePolicy::Cancel)
-                ],
-                |row| Ok((RunId::new(row.get::<_, String>(0)?), row.get::<_, u64>(1)?)),
-            )
-            .map_err(sqlite_error)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(sqlite_error)?
-    };
-    for (child_run_id, tail) in children {
-        let terminal_event = HistoryEventData::WorkflowCancelled {
-            reason: format!("parent workflow `{parent_run_id}` closed"),
-        };
-        let event_id = EventId(tail).next();
-        insert_history_event(tx, &child_run_id, event_id, terminal_event)?;
-        cleanup_run_operational_state(tx, &child_run_id, TerminalCleanup::Closed)?;
-        tx.execute(
-            "update workflow_instances
-             set current_event_id = ?1,
-                 workflow_claim_token = null,
-                 terminal = 1,
-                 ready_reason = null,
-                 ready_at_ms = 0
-             where run_id = ?2",
-            params![event_id.0, child_run_id.0],
+// Walk the existing parent links in the same write transaction. The partial
+// index excludes each child as soon as we close it.
+fn cancel_children_for_parent(tx: &Transaction<'_>, root: &RunId) -> Result<()> {
+    let mut parent = root.clone();
+    let policy = parent_close_policy_to_str(ParentClosePolicy::Cancel);
+    let mut children = tx
+        .prepare_cached(
+            "select run_id, current_event_id from workflow_instances
+         where parent_run_id=?1 and parent_close_policy=?2 and terminal=0
+         order by run_id limit 1",
         )
         .map_err(sqlite_error)?;
+    loop {
+        tx.execute(
+            "delete from child_outbox where parent_run_id=?1 and parent_close_policy=?2",
+            params![parent.0, policy],
+        )
+        .map_err(sqlite_error)?;
+        let next = children
+            .query_row(params![parent.0, policy], |row| {
+                Ok((RunId::new(row.get::<_, String>(0)?), row.get::<_, u64>(1)?))
+            })
+            .optional()
+            .map_err(sqlite_error)?;
+        if let Some((id, tail)) = next {
+            cancel_descendant(tx, &id, tail, format!("parent workflow `{parent}` closed"))?;
+            parent = id;
+        } else if &parent == root {
+            return Ok(());
+        } else {
+            parent = tx
+                .query_row(
+                    "select parent_run_id from workflow_instances where run_id=?1",
+                    [&parent.0],
+                    |row| Ok(RunId::new(row.get::<_, String>(0)?)),
+                )
+                .map_err(sqlite_error)?;
+        }
     }
-    Ok(())
 }
 
 fn cancel_command_operational_state(
@@ -3750,11 +3866,8 @@ fn insert_activity_map(
     map_task: &ActivityMapTask,
 ) -> Result<()> {
     validate_map_slot_bound(ACTIVITY_MAP_LABEL, map_task.max_in_flight)?;
-    let manifest_payload = hydrate_activity_map_input_manifest_from_storage(
-        tx,
-        config,
-        map_task.input_manifest.clone(),
-    )?;
+    let manifest_payload =
+        hydrate_payload_from_storage(tx, config, map_task.input_manifest.clone())?;
     let manifest: ActivityMapInputManifest = crate::decode_payload(&manifest_payload)?;
     let task_blob =
         rmp_serde::to_vec_named(map_task).map_err(|err| Error::PayloadEncode(err.to_string()))?;
@@ -3783,11 +3896,8 @@ fn insert_child_workflow_map(
     map_task: &ChildWorkflowMapTask,
 ) -> Result<()> {
     validate_map_slot_bound(CHILD_WORKFLOW_MAP_LABEL, map_task.max_in_flight)?;
-    let manifest_payload = hydrate_activity_map_input_manifest_from_storage(
-        tx,
-        config,
-        map_task.input_manifest.clone(),
-    )?;
+    let manifest_payload =
+        hydrate_payload_from_storage(tx, config, map_task.input_manifest.clone())?;
     let manifest: ActivityMapInputManifest = crate::decode_payload(&manifest_payload)?;
     let task_blob =
         rmp_serde::to_vec_named(map_task).map_err(|err| Error::PayloadEncode(err.to_string()))?;
@@ -4183,6 +4293,9 @@ fn child_event_exists(tx: &Transaction<'_>, command_id: &CommandId) -> Result<bo
 /// The activity-map descriptor as [`crate::map_engine`] sees it, plus the
 /// decoded task the effect appliers need. `None` when the descriptor row is
 /// gone, which means the run's terminal cleanup deleted it.
+/// Active maps derive the outcome count from the admitted and in-flight
+/// counters. Fully admitted legacy descriptors without a page index can
+/// have a stale slot count, so only those require the old result scan.
 fn activity_map_state(
     tx: &Transaction<'_>,
     map_command_id: &CommandId,
@@ -4191,8 +4304,10 @@ fn activity_map_state(
     let Some((namespace, task_blob, item_count, next_ordinal, in_flight, completed, recorded)) = tx
         .query_row(
             "select m.namespace, m.task, m.item_count, m.next_ordinal, m.in_flight, m.completed,
-                    (select count(*) from activity_map_results r
-                      where r.map_command_id = m.map_command_id)
+                    case when m.next_ordinal = m.item_count and not exists (
+                       select 1 from map_input_pages p where p.map_command_id=m.map_command_id)
+                       then (select count(*) from activity_map_results r where r.map_command_id=m.map_command_id)
+                       else m.next_ordinal - m.in_flight end
              from activity_maps m
              where m.map_command_id = ?1",
             params![key.as_str()],
@@ -4239,8 +4354,10 @@ fn child_workflow_map_state(
     let Some((namespace, task_blob, item_count, next_ordinal, in_flight, completed, recorded)) = tx
         .query_row(
             "select m.namespace, m.task, m.item_count, m.next_ordinal, m.in_flight, m.completed,
-                    (select count(*) from child_workflow_map_results r
-                      where r.map_command_id = m.map_command_id)
+                    case when m.next_ordinal = m.item_count and not exists (
+                       select 1 from map_input_pages p where p.map_command_id=m.map_command_id)
+                       then (select count(*) from child_workflow_map_results r where r.map_command_id=m.map_command_id)
+                       else m.next_ordinal - m.in_flight end
              from child_workflow_maps m
              where m.map_command_id = ?1",
             params![key.as_str()],
@@ -4414,6 +4531,11 @@ fn apply_map_effects(
                 cancel_child_workflow_map_children(tx, map_command_id, &reason)?;
             }
             MapEffect::MarkDescriptorTerminal => {
+                tx.execute(
+                    "delete from map_input_pages where map_command_id=?1",
+                    params![key.as_str()],
+                )
+                .map_err(sqlite_error)?;
                 let table = match task.kind() {
                     MapKind::Activity => "activity_maps",
                     MapKind::ChildWorkflow => "child_workflow_maps",
@@ -4447,14 +4569,58 @@ fn insert_map_item_batch(
     first_ordinal: u64,
     count: u64,
 ) -> Result<()> {
-    let manifest_payload = hydrate_activity_map_input_manifest_from_storage(
-        tx,
-        config,
-        task.input_manifest().clone(),
-    )?;
-    let manifest: ActivityMapInputManifest = crate::decode_payload(&manifest_payload)?;
-    for item_ordinal in first_ordinal..first_ordinal.saturating_add(count) {
-        let input = activity_map_input_at(&manifest, item_ordinal)?;
+    let key = map_command_key(map_command_id);
+    let range = map_pages::requested(first_ordinal, count)?;
+    // Index the root on first admission. A pre-upgrade descriptor without
+    // page rows gets the same transactional rebuild on its next refill.
+    let mut pages = Vec::new();
+    if first_ordinal != 0 {
+        let mut stmt = tx
+            .prepare_cached(
+                "select first_ordinal, end_ordinal, page_ref from map_input_pages
+             where map_command_id=?1 and first_ordinal >= (
+                select max(first_ordinal) from map_input_pages
+                where map_command_id=?1 and first_ordinal <= ?2)
+             and first_ordinal < ?3 order by first_ordinal",
+            )
+            .map_err(sqlite_error)?;
+        let rows = stmt
+            .query_map(params![key, range.start, range.end], |row| {
+                Ok(Page {
+                    first: row.get(0)?,
+                    end: row.get(1)?,
+                    encoded: row.get(2)?,
+                })
+            })
+            .map_err(sqlite_error)?;
+        for row in rows {
+            pages.push(row.map_err(sqlite_error)?);
+        }
+    }
+    if pages.is_empty() {
+        let root = hydrate_payload_from_storage(tx, config, task.input_manifest().clone())?;
+        let index = map_pages::index(crate::decode_payload(&root)?)?.pages;
+        let mut insert = tx
+            .prepare_cached(
+                "insert into map_input_pages (map_command_id,first_ordinal,end_ordinal,page_ref)
+             values (?1,?2,?3,?4)",
+            )
+            .map_err(sqlite_error)?;
+        for page in index {
+            insert
+                .execute(params![key, page.first, page.end, page.encoded])
+                .map_err(sqlite_error)?;
+            if page.end > range.start && page.first < range.end {
+                pages.push(page);
+            }
+        }
+    }
+    let mut refill = Refill::new(range);
+    for page in pages {
+        let payload = hydrate_payload_from_storage(tx, config, page.payload()?)?;
+        refill.push(&page, payload)?;
+    }
+    for (item_ordinal, input) in refill.finish()? {
         match task {
             MapTask::Activity(map_task) => {
                 let activity_id = ActivityId::map_item(map_command_id, item_ordinal);
@@ -4674,42 +4840,40 @@ fn complete_map(
     item_count: u64,
 ) -> Result<EventId> {
     let key = map_command_key(map_command_id);
-    let input_manifest_payload = hydrate_activity_map_input_manifest_from_storage(
-        tx,
-        config,
-        task.input_manifest().clone(),
-    )?;
-    let input_manifest: ActivityMapInputManifest = crate::decode_payload(&input_manifest_payload)?;
+    let root = hydrate_payload_from_storage(tx, config, task.input_manifest().clone())?;
+    let ActivityMapInputManifest { page_lengths, .. } = crate::decode_payload(&root)?;
     let item_count = usize::try_from(item_count).unwrap_or(usize::MAX);
-    let (result_manifest, counts) = match task {
-        MapTask::Activity(map_task) => {
-            let result_refs = activity_map_results(tx, key.as_str())?;
-            let manifest = encode_activity_map_result_manifest_with_codec(
-                map_task.result_manifest_name.clone(),
-                result_refs,
-                &input_manifest.page_lengths,
-                config.codec,
-            )?;
-            (
-                normalize_activity_map_result_manifest_for_storage(tx, config, manifest)?,
-                activity_outcome_counts(item_count),
-            )
-        }
-        MapTask::ChildWorkflow(map_task) => {
-            let outcomes = child_workflow_map_outcomes(tx, key.as_str())?;
-            let counts = outcome_counts(&outcomes);
-            let manifest = encode_child_workflow_map_result_manifest_with_codec(
-                map_task.result_manifest_name.clone(),
-                outcomes,
-                &input_manifest.page_lengths,
-                config.codec,
-            )?;
-            (
-                normalize_child_workflow_map_result_manifest_for_storage(tx, config, manifest)?,
-                counts,
-            )
-        }
+    let (name, field, table) = match task {
+        MapTask::Activity(map) => (&map.result_manifest_name, "result", "activity_map_results"),
+        MapTask::ChildWorkflow(map) => (
+            &map.result_manifest_name,
+            "outcome",
+            "child_workflow_map_results",
+        ),
     };
+    let mut query = tx
+        .prepare_cached(&format!(
+            "select {field} from {table}
+        where map_command_id=?1 and item_ordinal >= ?2 and item_ordinal < ?3 order by item_ordinal"
+        ))
+        .map_err(sqlite_error)?;
+    let mut output = Output::new(task.kind(), config.codec);
+    let mut first = 0i64;
+    for &len in &page_lengths {
+        let end = first
+            .checked_add(i64::try_from(len).unwrap_or(i64::MAX))
+            .ok_or_else(|| Error::PayloadDecode("map ordinal overflow".into()))?;
+        let rows = query
+            .query_map(params![key, first, end], |row| row.get(0))
+            .map_err(sqlite_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sqlite_error)?;
+        let encoded = output.encode(rows, len)?;
+        output.push(normalize_payload_for_storage(tx, config, encoded)?);
+        first = end;
+    }
+    let (manifest, counts) = output.finish(name.clone(), item_count, page_lengths)?;
+    let result_manifest = normalize_payload_for_storage(tx, config, manifest)?;
     let (data, reason) = match task.kind() {
         MapKind::Activity => (
             HistoryEventData::ActivityMapCompleted(crate::ActivityMapCompleted {
@@ -4795,10 +4959,9 @@ fn cancel_child_workflow_map_children(
     map_command_id: &CommandId,
     reason: &str,
 ) -> Result<()> {
-    let children = {
-        let mut stmt = tx
-            .prepare(
-                "select run_id, current_event_id
+    let mut children = tx
+        .prepare_cached(
+            "select run_id, current_event_id
                  from workflow_instances
                  where parent_run_id = ?1
                    and parent_command_seq = ?2
@@ -4814,60 +4977,21 @@ fn cancel_child_workflow_map_children(
                          'workflow_cancelled',
                          'workflow_continued_as_new'
                        )
-                   )",
-            )
-            .map_err(sqlite_error)?;
-        let rows = stmt
-            .query_map(
-                params![map_command_id.run_id.0, map_command_id.seq.0],
-                |row| Ok((RunId::new(row.get::<_, String>(0)?), row.get::<_, u64>(1)?)),
-            )
-            .map_err(sqlite_error)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(sqlite_error)?
-    };
-    for (child_run_id, tail) in children {
-        let terminal_event = HistoryEventData::WorkflowCancelled {
-            reason: reason.to_owned(),
-        };
-        let event_id = EventId(tail).next();
-        insert_history_event(tx, &child_run_id, event_id, terminal_event)?;
-        cleanup_run_operational_state(tx, &child_run_id, TerminalCleanup::Closed)?;
-        tx.execute(
-            "update workflow_instances
-             set current_event_id = ?1,
-                 workflow_claim_token = null,
-                 terminal = 1,
-                 ready_reason = null,
-                 ready_at_ms = 0
-             where run_id = ?2",
-            params![event_id.0, child_run_id.0],
+                   ) order by run_id limit 1",
         )
         .map_err(sqlite_error)?;
+    while let Some((id, tail)) = children
+        .query_row(
+            params![map_command_id.run_id.0, map_command_id.seq.0],
+            |row| Ok((RunId::new(row.get::<_, String>(0)?), row.get::<_, u64>(1)?)),
+        )
+        .optional()
+        .map_err(sqlite_error)?
+    {
+        cancel_descendant(tx, &id, tail, reason.to_owned())?;
+        cancel_children_for_parent(tx, &id)?;
     }
     Ok(())
-}
-
-fn child_workflow_map_outcomes(
-    tx: &Transaction<'_>,
-    map_command_key: &str,
-) -> Result<Vec<ChildWorkflowMapItemOutcome>> {
-    let mut stmt = tx
-        .prepare(
-            "select outcome
-             from child_workflow_map_results
-             where map_command_id = ?1
-             order by item_ordinal asc",
-        )
-        .map_err(sqlite_error)?;
-    let rows = stmt
-        .query_map(params![map_command_key], |row| row.get::<_, Vec<u8>>(0))
-        .map_err(sqlite_error)?;
-    rows.map(|row| {
-        let blob = row.map_err(sqlite_error)?;
-        rmp_serde::from_slice(&blob).map_err(|err| Error::PayloadDecode(err.to_string()))
-    })
-    .collect()
 }
 
 fn complete_map_item(
@@ -5175,25 +5299,6 @@ fn timeout_activity(
         WorkflowTaskReason::ActivityTimedOut,
     )?;
     Ok(true)
-}
-
-fn activity_map_results(tx: &Transaction<'_>, map_command_key: &str) -> Result<Vec<PayloadRef>> {
-    let mut stmt = tx
-        .prepare(
-            "select result
-             from activity_map_results
-             where map_command_id = ?1
-             order by item_ordinal asc",
-        )
-        .map_err(sqlite_error)?;
-    let rows = stmt
-        .query_map(params![map_command_key], |row| row.get::<_, Vec<u8>>(0))
-        .map_err(sqlite_error)?;
-    rows.map(|row| {
-        let blob = row.map_err(sqlite_error)?;
-        rmp_serde::from_slice(&blob).map_err(|err| Error::PayloadDecode(err.to_string()))
-    })
-    .collect()
 }
 
 fn activity_map_is_completed(tx: &Transaction<'_>, map_command_id: &CommandId) -> Result<bool> {

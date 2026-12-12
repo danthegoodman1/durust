@@ -2069,10 +2069,10 @@ describe("Worker", () => {
         "start:sku-1",
         "first:5",
         // caching worker finds its entry superseded, disposes it, replays cold.
-        // The replacement frame starts synchronously inside the constructor,
-        // so it runs before the disposed frame's rejection microtask.
-        "start:sku-1",
+        // The replacement waits for its first replay chunk. The old
+        // waiter observes disposal before that read completes.
         "waiter:superseded by cold replay",
+        "start:sku-1",
         "first:5",
         "second:7"
       ]);
@@ -4158,7 +4158,8 @@ function materializeFreshHistoryChunks(
     get(target, property, receiver) {
       if (property === "claimWorkflowTask") {
         return async (...args: Parameters<DurableBackend["claimWorkflowTask"]>) => {
-          const claimed = await target.claimWorkflowTask(...args);
+          // This adapter models an older provider with a populated prefix.
+          const claimed = await target.claimWorkflowTask(args[0], { ...args[1], demandDriven: false });
           return claimed === null
             ? null
             : { ...claimed, prefetchedHistory: claimed.prefetchedHistory.slice(0, 1).map(cloneHistoryEvent) };
@@ -4338,7 +4339,8 @@ function truncateWorkflowClaimPrefetch(
     get(target, property, receiver) {
       if (property === "claimWorkflowTask") {
         return async (...args: Parameters<DurableBackend["claimWorkflowTask"]>) => {
-          const claimed = await target.claimWorkflowTask(...args);
+          // This adapter models an older provider with a populated prefix.
+          const claimed = await target.claimWorkflowTask(args[0], { ...args[1], demandDriven: false });
           return claimed === null
             ? null
             : {

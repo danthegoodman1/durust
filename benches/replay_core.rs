@@ -452,18 +452,36 @@ fn held_handle_wake(c: &mut Criterion) {
     });
 }
 
+// Providers may start children in the parent commit, so the number of
+// outbox dispatches is not a completion count. Verify the parent's result.
+async fn assert_fanout_result<B: DurableBackend>(backend: B, run_id: durust::RunId) {
+    let events = backend
+        .stream_history_for_replay(durust::provider::StreamHistoryRequest {
+            run_id,
+            after_event_id: EventId::ZERO,
+            up_to_event_id: EventId(1000),
+            max_events: 1000,
+            max_bytes: usize::MAX,
+        })
+        .await
+        .unwrap()
+        .events;
+    let HistoryEventData::WorkflowCompleted { result } = &events.last().unwrap().data else {
+        panic!("fanout parent did not complete")
+    };
+    let expected: u64 = (0..CHILD_FANOUT_CHILDREN).map(|n| (5 + n) * 2).sum();
+    assert_eq!(durust::decode_payload::<u64>(result).unwrap(), expected);
+}
+
 fn child_fanout_completion(c: &mut Criterion) {
     c.bench_function("child_fanout_completion_memory", |b| {
         b.iter_batched(
             setup_child_fanout_memory,
-            |backend| {
+            |(backend, run_id)| {
                 block_on(async {
-                    let mut worker = child_fanout_worker(backend);
-                    let stats = worker.run_until_idle().await.unwrap();
-                    assert_eq!(
-                        stats.child_workflow_starts_dispatched,
-                        CHILD_FANOUT_CHILDREN as usize
-                    );
+                    let mut worker = child_fanout_worker(backend.clone());
+                    worker.run_until_idle().await.unwrap();
+                    assert_fanout_result(backend, run_id).await;
                 });
             },
             BatchSize::SmallInput,
@@ -473,14 +491,11 @@ fn child_fanout_completion(c: &mut Criterion) {
     c.bench_function("child_fanout_completion_sqlite", |b| {
         b.iter_batched(
             setup_child_fanout_sqlite,
-            |(_dir, backend)| {
+            |(_dir, backend, run_id)| {
                 block_on(async {
-                    let mut worker = child_fanout_sqlite_worker(backend);
-                    let stats = worker.run_until_idle().await.unwrap();
-                    assert_eq!(
-                        stats.child_workflow_starts_dispatched,
-                        CHILD_FANOUT_CHILDREN as usize
-                    );
+                    let mut worker = child_fanout_sqlite_worker(backend.clone());
+                    worker.run_until_idle().await.unwrap();
+                    assert_fanout_result(backend, run_id).await;
                 });
             },
             BatchSize::SmallInput,
@@ -1845,15 +1860,15 @@ fn held_handle_worker(backend: MemoryBackend) -> Worker<MemoryBackend> {
         .build()
 }
 
-fn setup_child_fanout_memory() -> MemoryBackend {
+fn setup_child_fanout_memory() -> (MemoryBackend, durust::RunId) {
     block_on(async {
         let backend = MemoryBackend::new();
         let client = Client::new(backend.clone());
-        client
+        let run_id = client
             .start_workflow::<child_fanout>("bench/child-fanout", "workflows", bench_input(5))
             .await
             .unwrap();
-        backend
+        (backend, run_id)
     })
 }
 
@@ -1865,15 +1880,15 @@ fn child_fanout_worker(backend: MemoryBackend) -> Worker<MemoryBackend> {
         .build()
 }
 
-fn setup_child_fanout_sqlite() -> (tempfile::TempDir, SqliteBackend) {
+fn setup_child_fanout_sqlite() -> (tempfile::TempDir, SqliteBackend, durust::RunId) {
     block_on(async {
         let (dir, backend) = sqlite_backend();
         let client = Client::new(backend.clone());
-        client
+        let run_id = client
             .start_workflow::<child_fanout>("bench/child-fanout", "workflows", bench_input(5))
             .await
             .unwrap();
-        (dir, backend)
+        (dir, backend, run_id)
     })
 }
 
@@ -2921,11 +2936,13 @@ where
 fn setup_postgres_backend(database_url: String, prefix: &str) -> PostgresBenchFixture {
     let runtime = postgres_runtime();
     let schema = postgres_bench_schema(prefix);
+    let mut config = PostgresBackendConfig::new(database_url.clone());
+    if prefix == "paged" {
+        config = config.payload_storage(PayloadStorageConfig::new().inline_threshold_bytes(1));
+    }
     let backend = runtime
         .block_on(PostgresBackend::connect_with_config(
-            PostgresBackendConfig::new(database_url.clone())
-                .schema(schema.clone())
-                .max_pool_size(8),
+            config.schema(schema.clone()).max_pool_size(8),
         ))
         .unwrap();
     PostgresBenchFixture {
@@ -3491,8 +3508,110 @@ fn postgres_provider_hot_paths(_: &mut Criterion) {}
 #[cfg(not(feature = "s3"))]
 fn payload_s3_object_store(_: &mut Criterion) {}
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PagedMap {
+    items: usize,
+    slots: usize,
+}
+
+#[durust::workflow(name = "bench.paged-map", version = 1)]
+async fn paged_map(input: PagedMap) -> durust::Result<()> {
+    let values = (0..input.items)
+        .map(|n| durust::encode_payload(&bench_input(n as u64)))
+        .collect::<durust::Result<Vec<_>>>()?;
+    let root = durust::provider::encode_activity_map_input_manifest(values, 8)?;
+    let op = durust::activity_map(double)
+        .input_manifest(root)
+        .max_in_flight(input.slots)
+        .spawn()
+        .await?;
+    op.result_manifest().await?;
+    Ok(())
+}
+
+async fn run_paged_map<B: DurableBackend>(backend: B, id: u64, items: usize, slots: usize) {
+    let run = Client::new(backend.clone())
+        .start_workflow::<paged_map>(format!("paged/{id}"), "default", PagedMap { items, slots })
+        .await
+        .unwrap();
+    let mut worker = Worker::builder(backend.clone())
+        .register_workflow(paged_map)
+        .register_activity(double)
+        .build();
+    assert!(worker.run_workflow_once().await.unwrap());
+    for _ in 0..items {
+        assert!(worker.run_activity_once().await.unwrap());
+    }
+    assert!(worker.run_workflow_once().await.unwrap());
+    let events = backend
+        .stream_history_for_replay(durust::provider::StreamHistoryRequest {
+            run_id: run,
+            after_event_id: EventId::ZERO,
+            up_to_event_id: EventId(5),
+            max_events: 5,
+            max_bytes: usize::MAX,
+        })
+        .await
+        .unwrap()
+        .events;
+    assert_eq!(events.len(), 4);
+    assert!(matches!(
+        events[3].data,
+        HistoryEventData::WorkflowCompleted { .. }
+    ));
+}
+
+fn paged_map_refill(c: &mut Criterion) {
+    let mut group = c.benchmark_group("paged_map_refill");
+    for slots in [1, 64] {
+        for items in [16, 64, 128] {
+            group.throughput(Throughput::Elements(items as u64));
+            group.bench_function(format!("sqlite/{slots}/{items}"), |b| {
+                b.iter_batched(
+                    || {
+                        let dir = tempfile::tempdir().unwrap();
+                        let backend = SqliteBackend::open_with_payload_storage(
+                            dir.path().join("map.db"),
+                            PayloadStorageConfig::new().inline_threshold_bytes(1),
+                        )
+                        .unwrap();
+                        (backend, dir)
+                    },
+                    |(backend, _dir)| block_on(run_paged_map(backend, 0, items, slots)),
+                    BatchSize::PerIteration,
+                );
+            });
+            #[cfg(feature = "postgres")]
+            if let Some(url) = postgres_benchmark_url() {
+                group.bench_function(format!("postgres/{slots}/{items}"), |b| {
+                    b.iter_custom(|iters| {
+                        measure_postgres_bench(
+                            url.clone(),
+                            "paged",
+                            iters,
+                            |_, i| i,
+                            |fixture, ids| {
+                                for id in ids {
+                                    fixture.runtime.block_on(run_paged_map(
+                                        fixture.backend.clone(),
+                                        id,
+                                        items,
+                                        slots,
+                                    ));
+                                }
+                            },
+                        )
+                    });
+                });
+            }
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    paged_map_refill,
     workflow_task_schedule,
     workflow_task_claim,
     workflow_task_append_commit,

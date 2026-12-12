@@ -959,22 +959,6 @@ impl ManifestWalk {
         }
     }
 
-    /// A walk that starts below an already decoded activity-map input
-    /// manifest, at its pages.
-    pub(crate) fn from_input_pages(pages: impl IntoIterator<Item = PayloadRef>) -> Self {
-        let pages: Vec<PayloadRef> = pages.into_iter().collect();
-        Self {
-            kind: ManifestKind::ActivityMapInput,
-            pending: pages
-                .iter()
-                .cloned()
-                .map(|page| (ManifestLevel::Page, page))
-                .collect(),
-            current: None,
-            refs: pages,
-        }
-    }
-
     /// The next container whose bytes the walk needs, or `None` when done.
     pub(crate) fn next_container(&mut self) -> Option<PayloadRef> {
         let (level, container) = self.pending.pop_front()?;
@@ -1063,16 +1047,6 @@ pub(crate) fn manifest_refs(
     load: &mut dyn FnMut(&PayloadRef) -> Result<Option<PayloadRef>>,
 ) -> Result<Vec<PayloadRef>> {
     let mut walk = ManifestWalk::new(kind, manifest.clone());
-    drive_manifest_walk(&mut walk, load)?;
-    Ok(walk.into_refs())
-}
-
-/// Every ref below an already decoded activity-map input manifest.
-pub(crate) fn input_manifest_page_refs(
-    manifest: &ActivityMapInputManifest,
-    load: &mut dyn FnMut(&PayloadRef) -> Result<Option<PayloadRef>>,
-) -> Result<Vec<PayloadRef>> {
-    let mut walk = ManifestWalk::from_input_pages(manifest.pages.iter().cloned());
     drive_manifest_walk(&mut walk, load)?;
     Ok(walk.into_refs())
 }

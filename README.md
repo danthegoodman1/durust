@@ -572,7 +572,7 @@ pub async fn word_count(input: WordCountInput) -> durust::Result<WordCountOutput
         .spawn()
         .await?;
 
-    let partials = mapped.result_manifest().await?;
+    let partials = mapped.result_location().await?;
 
     let output = durust::call_activity!(reduce_manifest(partials))
         .task_queue("reducers")
@@ -592,6 +592,16 @@ per-item leases, retries, and results stay in provider-owned map state.
 Input and result manifest refs point to small root manifests whose pages are
 separate payload refs, so providers do not need one large row for every map item
 or result.
+
+Use `result_location()` on either kind of map when an activity will reduce the
+results. The workflow passes a run ID and event ID. The activity opens the
+same provider, calls `location.read_manifest(&backend).await?`, and hydrates
+pages and items one at a time. See the [map reducer](examples/map_reduce.rs).
+Keep the source run's history for the lifetime of that reference. Use
+`result_manifest()` to read the full result tree into the workflow.
+
+SQLite and Postgres create `map_input_pages` on open. Existing active maps
+populate the index from the durable input manifest on the next refill.
 
 `do_work` is the activity Durust runs once per manifest item:
 
@@ -749,7 +759,17 @@ ownership is exclusive: each provider resolves only refs carrying its own
 scheme and persists every other scheme opaquely, so custom `PayloadBlobStore`
 implementations work over any inner provider.
 
-Payload GC supports online dry runs and offline deletion. Before deleting,
+External blob collection requires a dedicated directory, prefix or store.
+Before deleting, verify that this database alone owns **every** digest in it,
+including objects from older deployments and any backups that still need them.
+Set `exclusive_store: true` (TypeScript `exclusiveStore: true`) only after
+verifying this operationally. Durust cannot discover other databases. Shared
+and unverified stores support dry runs only. Migrate a legacy deployment by
+copying its objects into a private prefix and verifying all references there
+before enabling collection. Never infer ownership from age or writer inactivity.
+Local and S3 sweeps consider only canonical lowercase SHA-256 digest names.
+
+Destructive payload GC is an offline operation. Before deleting,
 stop and drain every writer using the provider or shared blob store, keep them
 stopped until the sweep finishes, and set
 `PayloadGarbageCollectionRequest::writers_quiescent = true`. Destructive requests
@@ -926,7 +946,9 @@ durust = { version = "0.1", default-features = false }    # memory only
 
 - `sqlite` (default) gates `SqliteBackend` and the `cargo-durable` CLI binary.
 - `postgres` gates `PostgresBackend` and its `tokio-postgres`/`deadpool-postgres`
-  dependencies.
+  dependencies. The default includes a bounded history hint on workflow
+  claims. Consumers that stream their own history can set
+  `PostgresBackendConfig::claim_history_prefetch(false)`.
 - `s3` gates `S3BlobStore`; the `PayloadBackend` decorator and the SQLite
   local-directory blob store are always available.
 - `testing` gates `durust::testing`, the deterministic simulation harness
@@ -939,6 +961,9 @@ unpublished `durust-benchtools` workspace crate
 consumers never compile them.
 
 ## Benchmarks
+
+See the [runtime and provider comparison](impl-plan/evidence/0020-performance.md)
+for map refill costs, native claim sizes and replay measurements against 0.2.3.
 
 These numbers are local medians from three runs on a shared Darwin 25.5.0
 machine. They are useful for close comparisons on the same machine, not as
@@ -1071,6 +1096,16 @@ tail comparison, return the new tail from `commit_workflow_task`, record the
 claim tail, and implement `payload_storage_config` and `hydrate_payload`, which
 no longer have defaults.
 
+### Moving workflows between Rust and TypeScript workers
+
+Stop legacy workers before opening a shared database. Back up the store
+before the signal and wait migration. Drain child identifiers containing
+reserved field separators first. Keep existing histories with language-specific
+select or activity hashes on their original runtime through completion or
+continue-as-new. New writers share option, select and inline map fingerprints.
+Use matching codecs, item schemas, page sizes and field order. See
+[SPEC §12.1](SPEC.md#121-persisted-identity-and-worker-upgrades).
+
 ### An unqueued activity no longer fingerprints the worker's activity queue
 
 **Who is affected.** Any deployment whose workflow workers set
@@ -1100,7 +1135,7 @@ Measured on the two formulas, for an unqueued activity with default options.
 and `c04b2a0` (0.2.1), so both releases recorded the left-hand column, and an
 `activity_map` moves the same way:
 
-| worker `activity_task_queue` | recorded by 0.2.0 and 0.2.1 | recorded now |
+| worker `activity_task_queue` | recorded by 0.2.0 and 0.2.1 | legacy digest accepted from 0.2.3 |
 | --- | --- | --- |
 | `default` | `sha256:619ac156…` | `sha256:619ac156…` |
 | `activities` | `sha256:6ceafc6e…` | `sha256:619ac156…` |
@@ -1219,3 +1254,23 @@ patterns. Each example is small, runnable, and copyable into a new project.
 - [`activity_map.rs`](examples/activity_map.rs)
 - [`child_workflow_map.rs`](examples/child_workflow_map.rs)
 - [`map_reduce.rs`](examples/map_reduce.rs)
+
+### Coordination during upgrades
+
+A race compares successful and failed durable facts by event ID and then
+branch order. Only its winning live signal is consumed. Recorded winners
+and older recorded signal consumptions remain authoritative. Joins report
+the earliest durable failure. Drain older runs that branch on the error of
+a multiply failed join before upgrading. Those histories have no marker
+that distinguishes a lexical choice from an event-ordered one.
+
+### Signal storage upgrade
+
+Deduplication is scoped to namespace, workflow ID and signal ID. Pending
+signals follow the workflow through continue-as-new in FIFO order per
+name. Only the current run can read them. Stop all old workers and writers
+before upgrading SQLite or Postgres (schema 6 to 7). Back up the database
+and open it with a single upgraded process first. Old rows whose run ID no
+longer matches a workflow stop the migration. Reconcile their run IDs
+against your delivery log or a verified backup before reopening. Restore
+the backup before downgrading. Do not run old and new writers together.

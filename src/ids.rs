@@ -171,6 +171,17 @@ impl ActivityId {
         Self(format!("{}:{}", command_id.run_id, command_id.seq.0))
     }
 
+    /// Compare a submitted activity ID without formatting an allocation
+    /// for every scheduled task. Only canonical decimal sequences qualify.
+    pub(crate) fn matches_command(&self, id: &CommandId) -> bool {
+        self.0.rsplit_once(':').is_some_and(|(run, seq)| {
+            run == id.run_id.0
+                && (seq == "0" || !seq.starts_with('0'))
+                && seq.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && seq.parse::<u64>() == Ok(id.seq.0)
+        })
+    }
+
     pub fn map_item(map_command_id: &CommandId, item_ordinal: u64) -> Self {
         Self(format!(
             "{}:{}:map:{}",
