@@ -427,6 +427,13 @@ async fn one_timer_workflow(_: UnitInput) -> durust::Result<u64> {
     Ok(1)
 }
 
+#[durust::workflow(name = "tests.timer-count-change", version = 1)]
+async fn signal_instead_of_second_timer(_: UnitInput) -> durust::Result<u64> {
+    durust::sleep(Duration::from_millis(1)).await?;
+    durust::signal::<String>("inserted").await?;
+    Ok(1)
+}
+
 #[durust::workflow(name = "tests.sleep-before-large-activity-result", version = 1)]
 async fn sleep_before_large_activity_result(_: UnitInput) -> durust::Result<usize> {
     let handle = durust::call_activity!(large_payload_result(UnitInput {}))
@@ -1459,6 +1466,11 @@ async fn signal_door_then_after_workflow(_: UnitInput) -> durust::Result<String>
     let door = durust::signal::<String>("door").await?;
     let after = durust::signal::<String>("after").await?;
     Ok(format!("{door}:{after}"))
+}
+
+#[durust::workflow(name = "tests.signal-fingerprint", version = 1)]
+async fn catch_renamed_receive(_: UnitInput) -> durust::Result<String> {
+    Ok(durust::signal::<String>("door").await.unwrap_or_default())
 }
 
 #[test]
@@ -3551,14 +3563,9 @@ fn one_signal_delivery_resolves_exactly_one_concurrent_same_name_waiter() {
     });
 }
 
-// With the seq-mismatch checks removed from SignalFuture, the fingerprint
-// comparison in decode_consumed_signal is the only guard that detects a
-// changed signal name at a recorded consumption's command position. Replaying
-// a recorded "gate" consumption against code awaiting "door" at the same
-// position must fail as nondeterminism, and the task must be released
-// without appending a WorkflowFailed terminal.
-#[test]
-fn changed_signal_name_at_recorded_consumption_is_detected_as_nondeterminism() {
+// Replay a recorded "gate" consumption against code awaiting "door" at the
+// same position. The retry must still have both values available.
+fn assert_signal_drift_rejected(replacement: impl durust::Workflow + Default) {
     block_on(async {
         let backend = MemoryBackend::new();
         let client = Client::new(backend.clone());
@@ -3609,21 +3616,36 @@ fn changed_signal_name_at_recorded_consumption_is_detected_as_nondeterminism() {
             .unwrap();
         let mut changed_worker = Worker::builder(backend.clone())
             .workflow_task_queue("workflows")
-            .register_workflow(signal_door_then_after_workflow)
+            .register_workflow(replacement)
             .nondeterminism_retry_backoff(Duration::from_millis(25))
             .build();
         let err = changed_worker.run_workflow_once().await.unwrap_err();
         assert!(matches!(err, durust::Error::Nondeterminism(_)));
 
-        // Nondeterminism releases the task for retry against fixed code; it
-        // must not fail the workflow.
+        assert_eq!(stream_all(&backend, &run_id).await, history);
+        let mut fixed = Worker::builder(backend.clone())
+            .workflow_task_queue("workflows")
+            .register_workflow(signal_gate_then_after_workflow)
+            .build();
+        assert!(!fixed.run_workflow_once().await.unwrap());
+        backend.advance_time(Duration::from_millis(25));
+        assert!(fixed.run_workflow_once().await.unwrap());
         let history = stream_all(&backend, &run_id).await;
-        assert!(
-            !history
-                .iter()
-                .any(|event| matches!(event.data, HistoryEventData::WorkflowFailed { .. }))
-        );
+        let HistoryEventData::WorkflowCompleted { result } = &history.last().unwrap().data else {
+            panic!("original workflow did not recover");
+        };
+        assert_eq!(durust::decode_payload::<String>(result).unwrap(), "go:done");
     });
+}
+
+#[test]
+fn changed_signal_name_at_recorded_consumption_is_detected_as_nondeterminism() {
+    assert_signal_drift_rejected(signal_door_then_after_workflow);
+}
+
+#[test]
+fn caught_signal_drift_cannot_commit_a_fallback() {
+    assert_signal_drift_rejected(catch_renamed_receive);
 }
 
 #[test]
@@ -4883,63 +4905,64 @@ fn cache_bound_above_run_count_keeps_interleaved_runs_cached() {
     });
 }
 
-// Records two timers, then replays against a version with one timer that
-// completes: the leftover TimerStarted command event is divergence, so the
-// task must fail with Nondeterminism and append no terminal event.
-async fn assert_two_timer_recording_rejects_one_timer_completion(history_chunk_events: usize) {
-    let backend = MemoryBackend::new();
-    let client = Client::new(backend.clone());
-    let run_id = client
-        .start_workflow::<two_timers_workflow>("wf/timer-count-change", "workflows", unit())
+// Cold-replay from a crash after the second timer fired. Disable claim
+// prefetch so a one-event chunk really does leave later commands unloaded.
+async fn assert_skipped_timer_rejected(chunk: usize, replacement: impl durust::Workflow + Default) {
+    let backend = RecordingBackend::new(MemoryBackend::new()).without_claim_prefetch();
+    let run = Client::new(backend.clone())
+        .start_workflow::<two_timers_workflow>("wf/blocked", "workflows", unit())
         .await
         .unwrap();
-    let mut original_worker = Worker::builder(backend.clone())
-        .workflow_task_queue("workflows")
-        .register_workflow(two_timers_workflow)
-        .build();
-    // Record both timers but crash before the completing task commits, so
-    // the run stays claimable with the second TimerStarted/TimerFired pair
-    // at the history tail.
-    assert!(original_worker.run_workflow_once().await.unwrap());
-    backend.advance_time(Duration::from_millis(1));
-    assert_eq!(original_worker.run_timers_once().await.unwrap(), 1);
-    assert!(original_worker.run_workflow_once().await.unwrap());
-    backend.advance_time(Duration::from_millis(1));
-    assert_eq!(original_worker.run_timers_once().await.unwrap(), 1);
-    drop(original_worker);
-
-    let mut changed_worker = Worker::builder(backend.clone())
-        .workflow_task_queue("workflows")
-        .history_chunk_events(history_chunk_events)
-        .register_workflow(one_timer_workflow)
-        .nondeterminism_retry_backoff(Duration::from_millis(25))
-        .build();
-    let err = changed_worker.run_workflow_once().await.unwrap_err();
+    let build = || {
+        Worker::builder(backend.clone())
+            .workflow_task_queue("workflows")
+            .history_chunk_events(chunk)
+            .nondeterminism_retry_backoff(Duration::from_millis(25))
+    };
+    let mut original = build().register_workflow(two_timers_workflow).build();
+    for _ in 0..2 {
+        assert!(original.run_workflow_once().await.unwrap());
+        backend.inner.advance_time(Duration::from_millis(1));
+        assert_eq!(original.run_timers_once().await.unwrap(), 1);
+    }
+    drop(original);
+    let before = stream_all(&backend.inner, &run).await;
+    let mut changed = build().register_workflow(replacement).build();
+    let result = changed.run_workflow_once().await;
     assert!(
-        matches!(err, durust::Error::Nondeterminism(_)),
-        "expected Nondeterminism, got {err:?}"
+        matches!(&result, Err(durust::Error::Nondeterminism(m)) if m.contains("TimerStarted")),
+        "{result:?}"
     );
-
-    // No terminal event was committed: history still ends at the recorded
-    // second timer fire.
-    let history = stream_all(&backend, &run_id).await;
+    assert_eq!(stream_all(&backend.inner, &run).await, before);
+    assert!(backend.signal_batch_requests().is_empty());
+    let mut fixed = build().register_workflow(two_timers_workflow).build();
+    assert!(!fixed.run_workflow_once().await.unwrap());
+    backend.inner.advance_time(Duration::from_millis(25));
+    assert!(fixed.run_workflow_once().await.unwrap());
     assert!(matches!(
-        history.last().unwrap().data,
-        HistoryEventData::TimerFired(_)
+        stream_all(&backend.inner, &run).await.last().unwrap().data,
+        HistoryEventData::WorkflowCompleted { .. }
     ));
 }
 
 #[test]
 fn terminal_with_leftover_command_events_is_nondeterminism() {
-    block_on(assert_two_timer_recording_rejects_one_timer_completion(128));
+    block_on(assert_skipped_timer_rejected(128, one_timer_workflow));
 }
 
-// Single-event chunks leave the leftover command events unloaded when the
-// workflow returns; the divergence check must stream the rest of history
-// instead of trusting the loaded prefix.
 #[test]
 fn terminal_with_leftover_command_events_in_unloaded_chunks_is_nondeterminism() {
-    block_on(assert_two_timer_recording_rejects_one_timer_completion(1));
+    block_on(assert_skipped_timer_rejected(1, one_timer_workflow));
+}
+
+#[test]
+fn blocked_replay_cannot_skip_a_recorded_command() {
+    for chunk in [1, 128] {
+        block_on(assert_skipped_timer_rejected(
+            chunk,
+            signal_instead_of_second_timer,
+        ));
+    }
 }
 
 #[test]

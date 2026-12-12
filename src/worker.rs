@@ -2066,17 +2066,9 @@ where
         mut context: crate::runtime::RuntimeContext,
         poll: Poll<Result<crate::PayloadRef>>,
     ) -> Result<PreparedWorkflowTask> {
-        let poll_reached_terminal_state = match &poll {
-            Poll::Pending => false,
-            Poll::Ready(Ok(_)) => true,
-            Poll::Ready(Err(err)) => !fails_workflow_task_without_committing(err),
-        };
-        if poll_reached_terminal_state {
-            self.reject_terminal_with_unreplayed_command_events(&claimed, &mut context)
-                .await?;
-        }
         if !matches!(&poll, Poll::Ready(Err(err)) if fails_workflow_task_without_committing(err)) {
-            context.check_received_signals()?;
+            self.check_replay_before_commit(&claimed, &mut context)
+                .await?;
         }
         let next_command_seq = context.next_command_seq();
         let unconsumed_indexes = context.take_unconsumed_ready_event_indexes();
@@ -2127,14 +2119,11 @@ where
         })
     }
 
-    // A workflow that reaches a terminal state while un-replayed command
-    // events remain in history diverged from its recording (for example a
-    // removed trailing command); committing the terminal event would
-    // silently corrupt replay, so the task fails with nondeterminism and the
-    // claim is released with backoff. Unconsumed ready events are legal
-    // (fire-and-forget completions), so only command events count; unloaded
-    // chunks are streamed in to check the rest of history.
-    async fn reject_terminal_with_unreplayed_command_events(
+    // Both blocked and terminal tasks must match the recorded commands.
+    // A blocked task would otherwise cache its new wait past a skipped command.
+    // Ready facts may belong to unused handles, but a recorded receive must
+    // always be matched. Early returns can leave later chunks unread.
+    async fn check_replay_before_commit(
         &self,
         claimed: &crate::ClaimedWorkflowTask,
         context: &mut crate::runtime::RuntimeContext,
@@ -2142,11 +2131,11 @@ where
         loop {
             if let Some((event_id, event_type)) = context.unreplayed_command_event() {
                 return Err(Error::Nondeterminism(format!(
-                    "workflow reached a terminal state while command event {event_type:?} at event {event_id} was not replayed"
+                    "command event {event_type:?} at event {event_id} was not replayed"
                 )));
             }
             let Some(after_event_id) = context.unloaded_history_after() else {
-                return Ok(());
+                return context.check_received_signals();
             };
             let chunk = self
                 .stream_history_chunk(

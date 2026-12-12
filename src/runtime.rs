@@ -677,7 +677,7 @@ impl RuntimeContext {
     /// The next un-replayed command event still sitting in loaded history.
     /// Ready events never enter the window, so an unconsumed one (a spawned
     /// handle nobody awaited) cannot be left behind here; a command event
-    /// left behind when the workflow reaches a terminal state is divergence.
+    /// left behind when the workflow blocks or finishes is divergence.
     pub(crate) fn unreplayed_command_event(
         &mut self,
     ) -> Option<(crate::EventId, crate::HistoryEventType)> {
@@ -697,9 +697,7 @@ impl RuntimeContext {
         Ok(())
     }
 
-    /// Where loading must resume when events up to the replay target are not
-    /// loaded yet, so the terminal divergence check can inspect the rest of
-    /// history.
+    /// The last loaded event if the commit check still needs more history.
     pub(crate) fn unloaded_history_after(&self) -> Option<crate::EventId> {
         (self.last_loaded_event_id < self.replay_target_event_id)
             .then_some(self.last_loaded_event_id)
@@ -1012,21 +1010,23 @@ impl RuntimeContext {
         }
     }
 
-    fn check_offered_signal(&self, id: &CommandId, name: &SignalName) -> Result<()> {
-        if self.probing_select
-            && let Some((_, consumed)) = self.indexes.consumed_signals.get(&id.seq)
-            && consumed.fingerprint != signal_fingerprint(name.clone())
-        {
+    fn take_consumed_signal(
+        &mut self,
+        command_id: &CommandId,
+        name: &SignalName,
+    ) -> Result<Option<SignalConsumed>> {
+        let Some((_, consumed)) = self.indexes.consumed_signals.get(&command_id.seq) else {
+            return Ok(None);
+        };
+        // Keep a mismatched fact in the index. Even if the workflow catches
+        // this error, the worker must still reject the task before commit.
+        if consumed.fingerprint != signal_fingerprint(name.clone()) {
             return Err(Error::Nondeterminism(format!(
                 "signal command fingerprint changed for command {}",
-                id.seq.0
+                command_id.seq.0
             )));
         }
-        Ok(())
-    }
-
-    fn take_consumed_signal(&mut self, command_id: &CommandId) -> Option<SignalConsumed> {
-        self.take_indexed(
+        Ok(self.take_indexed(
             command_id,
             |indexes| &mut indexes.consumed_signals,
             |runtime, mut consumed| match runtime
@@ -1041,7 +1041,7 @@ impl RuntimeContext {
                     Err(consumed)
                 }
             },
-        )
+        ))
     }
 
     fn has_recorded_signal_consumption(&self, command_id: &CommandId) -> bool {
@@ -3642,16 +3642,9 @@ where
         }
 
         let command_id = runtime.next_command_id();
-        let fingerprint = signal_fingerprint(self.signal_name.clone());
-
-        runtime.check_offered_signal(&command_id, &self.signal_name)?;
-        if let Some(consumed) = runtime.take_consumed_signal(&command_id) {
+        if let Some(consumed) = runtime.take_consumed_signal(&command_id, &self.signal_name)? {
             self.state = SignalFutureState::Done;
-            return Poll::Ready(decode_consumed_signal(
-                command_id.seq,
-                &fingerprint,
-                consumed,
-            ));
+            return Poll::Ready(crate::decode_payload(&consumed.payload));
         }
         if runtime.has_recorded_signal_consumption(&command_id) {
             // The recorded consumption is loaded but its payload hydration is
@@ -3672,18 +3665,9 @@ where
         runtime: &mut RuntimeContext,
         command_id: &CommandId,
     ) -> Poll<Result<T>> {
-        // The fingerprint is built only once something arrived: a pending
-        // waiter is polled on every wake of its run, and most polls find
-        // nothing.
-        runtime.check_offered_signal(command_id, &self.signal_name)?;
-        if let Some(consumed) = runtime.take_consumed_signal(command_id) {
+        if let Some(consumed) = runtime.take_consumed_signal(command_id, &self.signal_name)? {
             self.state = SignalFutureState::Done;
-            let fingerprint = signal_fingerprint(self.signal_name.clone());
-            return Poll::Ready(decode_consumed_signal(
-                command_id.seq,
-                &fingerprint,
-                consumed,
-            ));
+            return Poll::Ready(crate::decode_payload(&consumed.payload));
         }
         if runtime.has_recorded_signal_consumption(command_id) {
             // Recorded consumption pending payload hydration.
@@ -3726,23 +3710,6 @@ where
         });
         runtime.request_signal(command_id, &self.signal_name);
     }
-}
-
-fn decode_consumed_signal<T>(
-    command_seq: CommandSeq,
-    fingerprint: &CommandFingerprint,
-    consumed: SignalConsumed,
-) -> Result<T>
-where
-    T: serde::de::DeserializeOwned,
-{
-    if consumed.fingerprint != *fingerprint {
-        return Err(Error::Nondeterminism(format!(
-            "signal command fingerprint changed for command {}",
-            command_seq.0
-        )));
-    }
-    crate::decode_payload::<T>(&consumed.payload)
 }
 
 pub(crate) fn is_terminal(data: &HistoryEventData) -> bool {
@@ -4329,7 +4296,12 @@ mod tests {
                     fingerprint: signal_fingerprint(SignalName::new("ready")),
                 })
             },
-            |runtime, command_id| runtime.take_consumed_signal(command_id).is_some(),
+            |runtime, command_id| {
+                runtime
+                    .take_consumed_signal(command_id, &SignalName::new("ready"))
+                    .unwrap()
+                    .is_some()
+            },
         );
     }
 
