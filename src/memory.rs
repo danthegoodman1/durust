@@ -32,7 +32,6 @@ use crate::{
     WorkflowTaskCommit, WorkflowTaskReason, digest_bytes, event_payload_len, is_terminal,
 };
 use futures::future::{BoxFuture, ready};
-use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -207,59 +206,86 @@ impl MemoryBackend {
     }
 }
 
-// Persistent ordered indexes share records until a transaction actually writes
-// one. This is a storage primitive, not a second provider state machine.
+// Transactions copy only the search path. Share the keys as well as the
+// records so copying one tree node never duplicates its neighbors' strings.
+// Most workflows never use most tables. Delay allocating the root node
+// (and sharing it across transactions) until the first record arrives.
 #[derive(Clone)]
-struct Table<K: Ord + Clone, V: Clone>(im::OrdMap<K, Arc<V>>);
+struct Table<K: Ord + Clone, V: Clone>(Option<im::OrdMap<Arc<K>, Arc<V>>>);
 impl<K: Ord + Clone, V: Clone> Default for Table<K, V> {
     fn default() -> Self {
-        Self(im::OrdMap::new())
+        Self(None)
     }
 }
 impl<K: Ord + Clone, V: Clone> Table<K, V> {
     fn len(&self) -> usize {
-        self.0.len()
+        self.0.as_ref().map_or(0, im::OrdMap::len)
+    }
+    fn is_empty(&self) -> bool {
+        self.0.is_none()
     }
     fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {
-        self.0.iter().map(|(k, v)| (k, v.as_ref()))
+        self.0
+            .iter()
+            .flatten()
+            .map(|(k, v)| (k.as_ref(), v.as_ref()))
     }
     fn values(&self) -> impl DoubleEndedIterator<Item = &V> {
         self.iter().map(|(_, v)| v)
     }
-    fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
-    where
-        K: Borrow<Q>,
-    {
-        self.0.get(key).map(Arc::as_ref)
+    fn get(&self, key: &K) -> Option<&V> {
+        self.shared(key).map(Arc::as_ref)
     }
-    fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        K: Borrow<Q>,
-    {
-        self.0.get_mut(key).map(Arc::make_mut)
+    fn shared(&self, key: &K) -> Option<&Arc<V>> {
+        self.0.as_ref()?.get(key)
     }
-    fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-    {
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.0.as_mut()?.get_mut(key).map(Arc::make_mut)
+    }
+    fn contains_key(&self, key: &K) -> bool {
         self.get(key).is_some()
     }
     fn insert(&mut self, key: K, value: V) {
-        self.0.insert(key, Arc::new(value));
+        self.0
+            .get_or_insert_default()
+            .insert(Arc::new(key), Arc::new(value));
     }
-    fn remove<Q: Ord + ?Sized>(&mut self, key: &Q)
-    where
-        K: Borrow<Q>,
-    {
-        self.0.remove(key);
+    fn remove(&mut self, key: &K) {
+        if let Some(table) = &mut self.0 {
+            table.remove(key);
+            if table.is_empty() {
+                self.0 = None;
+            }
+        }
     }
     fn retain(&mut self, mut predicate: impl FnMut(&K, &V) -> bool) {
         for (key, value) in self.clone().iter() {
             if !predicate(key, value) {
-                self.0.remove(key);
+                self.remove(key);
             }
         }
     }
+    // Walk only the contiguous group beginning at the supplied lower
+    // bound. A persistent snapshot lets us delete without collecting keys.
+    fn remove_group(
+        &mut self,
+        first: K,
+        owns: impl Fn(&K, &V) -> bool,
+        mut remove: impl FnMut(&K, &V) -> bool,
+    ) {
+        let Some(snapshot) = self.0.clone() else {
+            return;
+        };
+        for (key, value) in snapshot.range(first..) {
+            if !owns(key, value) {
+                break;
+            }
+            if remove(key, value) {
+                self.remove(key);
+            }
+        }
+    }
+
     fn entry(&mut self, key: K) -> TableEntry<'_, K, V> {
         TableEntry { table: self, key }
     }
@@ -314,10 +340,19 @@ struct MemoryState {
     next_signal_sequence: u64,
     workflow_ids: Table<(Namespace, WorkflowId), RunId>,
     runs: Table<RunId, RunRecord>,
+    // Exactly one entry per outstanding workflow task, including held and
+    // delayed tasks. The run still fences claims. Ordering by RunId keeps
+    // the same tie break as walking the full history store.
+    ready_runs: im::OrdMap<Arc<RunId>, WorkflowTaskReason>,
+    // Reverse of the parent links of open children, in cancellation order.
+    live_children: im::OrdSet<(RunId, RunId)>,
     activities: Table<ActivityId, ActivityRecord>,
     activity_maps: Table<crate::CommandId, ActivityMapRecord>,
     child_workflow_maps: Table<crate::CommandId, ChildWorkflowMapRecord>,
-    child_outbox: Table<String, ChildOutboxRecord>,
+    // Retain messages for deduplication and payload roots until cleanup.
+    // Only outstanding IDs participate in dispatch.
+    child_outbox: Table<String, ChildStartOutboxMessage>,
+    pending_children: im::OrdSet<String>,
     waits: Table<WaitId, WaitRecord>,
     signals: Table<(Namespace, WorkflowId, SignalId), SignalRecord>,
     // Pending indexes mirror the SQL inbox order. Dedup records remain in
@@ -345,13 +380,9 @@ struct RunRecord {
     workflow_type: crate::WorkflowType,
     task_queue: crate::TaskQueue,
     history: im::Vector<Arc<HistoryEvent>>,
-    // Command seqs with a child lifecycle event (started/terminal) in this
-    // run's history, and the terminal-only subset. Kept so child start and
-    // terminal notification dedup are lookups instead of history scans;
-    // rebuildable from history.
-    child_event_seqs: im::OrdSet<u64>,
-    child_terminal_seqs: im::OrdSet<u64>,
-    ready: Option<WorkflowTaskReason>,
+    // Child lifecycle events by command sequence. A true value means a
+    // terminal fact was seen. Rebuildable from the history.
+    child_events: Option<im::OrdMap<u64, bool>>,
     // Virtual-clock visibility deadline for delayed releases; `advance_time`
     // controls when a deferred task becomes claimable again.
     ready_at: Option<TimestampMs>,
@@ -361,6 +392,46 @@ struct RunRecord {
 }
 
 impl MemoryState {
+    fn insert_started_run(&mut self, id: RunId, run: RunRecord) {
+        if let Some(link) = &run.parent {
+            self.live_children
+                .insert((link.parent_run_id.clone(), id.clone()));
+        }
+        self.wake(&id, WorkflowTaskReason::WorkflowStarted);
+        self.runs.insert(id, run);
+    }
+
+    fn wake(&mut self, id: &RunId, reason: WorkflowTaskReason) {
+        self.ready_runs.insert(Arc::new(id.clone()), reason);
+    }
+
+    fn enqueue_child(&mut self, message: ChildStartOutboxMessage) {
+        let id = child_outbox_id(&message);
+        // A repeated materialization must not reopen a dispatched ordinal.
+        if message.child_map_item.is_some() && self.child_outbox.contains_key(&id) {
+            return;
+        }
+        self.pending_children.insert(id.clone());
+        self.child_outbox.insert(id, message);
+    }
+
+    fn first_child(
+        &self,
+        parent: &RunId,
+        matches: impl Fn(&ChildParentLink) -> bool,
+    ) -> Option<RunId> {
+        if self.live_children.is_empty() {
+            return None;
+        }
+        self.live_children
+            .range((parent.clone(), RunId::new(""))..)
+            .take_while(|(owner, _)| owner == parent)
+            .find_map(|(_, id)| {
+                let run = self.runs.get(id)?;
+                (!run.terminal && run.parent.as_ref().is_some_and(&matches)).then(|| id.clone())
+            })
+    }
+
     fn first_pending_signal(
         &self,
         ns: &Namespace,
@@ -397,19 +468,18 @@ impl RunRecord {
     fn push_history(&mut self, event: HistoryEvent) {
         match &event.data {
             HistoryEventData::ChildWorkflowStarted(started) => {
-                self.child_event_seqs.insert(started.command_id.seq.0);
+                self.child_events
+                    .get_or_insert_default()
+                    .entry(started.command_id.seq.0)
+                    .or_insert(false);
             }
-            HistoryEventData::ChildWorkflowCompleted(completed) => {
-                self.child_event_seqs.insert(completed.command_id.seq.0);
-                self.child_terminal_seqs.insert(completed.command_id.seq.0);
-            }
-            HistoryEventData::ChildWorkflowFailed(failed) => {
-                self.child_event_seqs.insert(failed.command_id.seq.0);
-                self.child_terminal_seqs.insert(failed.command_id.seq.0);
-            }
-            HistoryEventData::ChildWorkflowCancelled(cancelled) => {
-                self.child_event_seqs.insert(cancelled.command_id.seq.0);
-                self.child_terminal_seqs.insert(cancelled.command_id.seq.0);
+            HistoryEventData::ChildWorkflowCompleted(_)
+            | HistoryEventData::ChildWorkflowFailed(_)
+            | HistoryEventData::ChildWorkflowCancelled(_) => {
+                let id = event.data.command_id().expect("child lifecycle event");
+                self.child_events
+                    .get_or_insert_default()
+                    .insert(id.seq.0, true);
             }
             _ => {}
         }
@@ -446,13 +516,6 @@ struct ChildParentLink {
     command_id: crate::CommandId,
     parent_close_policy: ParentClosePolicy,
     child_map_item: Option<ChildWorkflowMapItem>,
-}
-
-#[derive(Clone)]
-struct ChildOutboxRecord {
-    message: ChildStartOutboxMessage,
-    dispatched: bool,
-    child_run_id: Option<RunId>,
 }
 
 #[derive(Clone)]
@@ -554,7 +617,7 @@ impl DurableBackend for MemoryBackend {
             (req.namespace.clone(), req.workflow_id.clone()),
             run_id.clone(),
         );
-        state.runs.insert(
+        state.insert_started_run(
             run_id.clone(),
             RunRecord {
                 namespace: req.namespace,
@@ -562,9 +625,7 @@ impl DurableBackend for MemoryBackend {
                 workflow_type: req.workflow_type,
                 task_queue: req.task_queue,
                 history: im::vector![Arc::new(start)],
-                child_event_seqs: im::OrdSet::new(),
-                child_terminal_seqs: im::OrdSet::new(),
-                ready: Some(WorkflowTaskReason::WorkflowStarted),
+                child_events: None,
                 ready_at: None,
                 workflow_claim: None,
                 terminal: false,
@@ -610,7 +671,6 @@ impl DurableBackend for MemoryBackend {
                 data: terminal_event.clone(),
             });
             run.terminal = true;
-            run.ready = None;
             run.ready_at = None;
             run.workflow_claim = None;
             event_id
@@ -642,10 +702,10 @@ impl DurableBackend for MemoryBackend {
         // Validation precedes the first write; no fallible operation follows it.
         let mut state = self.state.lock().expect("memory backend mutex poisoned");
         let now = state.now;
-        let Some(run_id) = state.runs.iter().find_map(|(run_id, run)| {
+        let Some((run_id, reason)) = state.ready_runs.iter().find_map(|(id, reason)| {
+            let run = state.runs.get(id.as_ref())?;
             let matches = run.namespace == opts.namespace
                 && run.task_queue == opts.task_queue
-                && run.ready.is_some()
                 && run.ready_at.is_none_or(|ready_at| ready_at <= now)
                 && WorkflowClaim::reclaimable(&run.workflow_claim, now)
                 && !run.terminal
@@ -653,7 +713,7 @@ impl DurableBackend for MemoryBackend {
                     .registered_workflow_types
                     .iter()
                     .any(|workflow_type| workflow_type == &run.workflow_type);
-            matches.then(|| run_id.clone())
+            matches.then(|| (id.as_ref().clone(), reason.clone()))
         }) else {
             return Box::pin(ready(Ok(None)));
         };
@@ -664,13 +724,6 @@ impl DurableBackend for MemoryBackend {
             .runs
             .get_mut(&run_id)
             .expect("run id selected from runs map");
-        // The ready reason stays on the run while claimed so a reclaim after
-        // lease expiry hands out the same task a fresh claim would; commit,
-        // conflict, and release overwrite it.
-        let reason = run
-            .ready
-            .clone()
-            .expect("ready reason selected from ready run");
         let replay_target_event_id = run
             .history
             .last()
@@ -896,6 +949,9 @@ impl DurableBackend for MemoryBackend {
         let mut projection_update = None;
         let mut change_version_updates = Vec::new();
         let now = state.now;
+        // A claim leaves its task in the queue for lease-expiry reclaims.
+        // Only a successful commit consumes it, along with its wake reason.
+        let reason = state.ready_runs.remove(&claim.run_id);
         let (next_event_id, unobserved_fact_reason) = {
             let Some(run) = state.runs.get_mut(&claim.run_id) else {
                 return Box::pin(ready(Err(Error::RunNotFound(claim.run_id))));
@@ -934,15 +990,8 @@ impl DurableBackend for MemoryBackend {
                 .workflow_claim
                 .as_ref()
                 .map_or(EventId::ZERO, |claim| claim.tail_at_claim);
-            let unobserved_fact_reason = (tail_at_claim < current_tail)
-                .then_some(run.ready.clone())
-                .flatten();
+            let unobserved_fact_reason = (tail_at_claim < current_tail).then_some(reason).flatten();
             run.workflow_claim = None;
-            // Commit consumes the claimed task's readiness (the reason stays
-            // on the run while claimed so lease-expiry reclaims see it); the
-            // signal recheck below re-marks the run if consumable signals
-            // remain, mirroring the SQL providers' commit update.
-            run.ready = None;
             run.ready_at = None;
             if terminal {
                 run.terminal = true;
@@ -1045,14 +1094,7 @@ impl DurableBackend for MemoryBackend {
             }
         }
         for message in start_child_workflows {
-            state.child_outbox.insert(
-                child_outbox_id(&message),
-                ChildOutboxRecord {
-                    message,
-                    dispatched: false,
-                    child_run_id: None,
-                },
-            );
+            state.enqueue_child(message);
         }
         // Fenced to the claimed run: a wait naming another run is skipped, and
         // a signal or wait belonging to another run is left untouched, so no
@@ -1138,8 +1180,8 @@ impl DurableBackend for MemoryBackend {
             unobserved_fact_reason,
         ) && let Some(run) = state.runs.get_mut(&claim.run_id)
         {
-            run.ready = Some(reason);
             run.ready_at = None;
+            state.wake(&claim.run_id, reason);
         }
         if let Some((namespace, workflow_id, projection)) = projection_update {
             state
@@ -1155,11 +1197,11 @@ impl DurableBackend for MemoryBackend {
         // admitted before it returns, as the Postgres provider does. The
         // returned tail predates their `ChildWorkflowStarted` events, which
         // the worker ingests like any other provider append.
-        let namespace = state
-            .runs
-            .get(&claim.run_id)
-            .map(|run| run.namespace.clone());
-        if let Some(namespace) = namespace
+        if !state.pending_children.is_empty()
+            && let Some(namespace) = state
+                .runs
+                .get(&claim.run_id)
+                .map(|run| run.namespace.clone())
             && let Err(err) =
                 dispatch_pending_child_starts(&mut state, &config, &namespace, usize::MAX)
         {
@@ -1263,8 +1305,8 @@ impl DurableBackend for MemoryBackend {
             && !run.terminal
             && run.workflow_claim.is_none()
         {
-            run.ready = Some(WorkflowTaskReason::SignalReceived);
             run.ready_at = None;
+            state.wake(&run_id, WorkflowTaskReason::SignalReceived);
         }
         state.commit();
         self.notify_work();
@@ -1345,8 +1387,8 @@ impl DurableBackend for MemoryBackend {
                     fired_at: req.now,
                 }),
             });
-            run.ready = Some(WorkflowTaskReason::TimerFired);
             run.ready_at = None;
+            state.wake(&wait.run_id, WorkflowTaskReason::TimerFired);
             state.waits.remove(&wait_id);
             fired += 1;
         }
@@ -1414,7 +1456,9 @@ impl DurableBackend for MemoryBackend {
         worker_id: crate::WorkerId,
         opts: ClaimActivityOptions,
     ) -> BoxFuture<'static, Result<Option<ClaimedActivityTask>>> {
-        let mut state = self.transaction();
+        // Hydrate before issuing the lease. Every write below that point is
+        // infallible so there is no need to stage a copy of the activity.
+        let mut state = self.state.lock().expect("memory backend mutex poisoned");
         let mut selected = None;
         for (activity_id, record) in state.activities.iter() {
             if record.completed
@@ -1442,17 +1486,21 @@ impl DurableBackend for MemoryBackend {
             {
                 continue;
             }
-            selected = Some(activity_id.clone());
+            selected = Some((activity_id.clone(), record.task.clone()));
             break;
         }
-        let Some(activity_id) = selected else {
+        let Some((activity_id, task)) = selected else {
             return Box::pin(ready(Ok(None)));
         };
 
+        let task = match hydrate_activity_task_from_storage(&state, task) {
+            Ok(task) => task,
+            Err(err) => return Box::pin(ready(Err(err))),
+        };
         state.next_claim_token += 1;
         let token = state.next_claim_token;
         let now = state.now;
-        let task = {
+        {
             let record = state
                 .activities
                 .get_mut(&activity_id)
@@ -1473,13 +1521,7 @@ impl DurableBackend for MemoryBackend {
                 record.implicit_heartbeat_ms,
             )
             .map(TimestampMs);
-            record.task.clone()
-        };
-        let task = match hydrate_activity_task_from_storage(&state, task) {
-            Ok(task) => task,
-            Err(err) => return Box::pin(ready(Err(err))),
-        };
-        state.commit();
+        }
         Box::pin(ready(Ok(Some(ClaimedActivityTask {
             task,
             claim: ActivityTaskClaim {
@@ -1590,8 +1632,8 @@ impl DurableBackend for MemoryBackend {
                 result,
             }),
         });
-        run.ready = Some(WorkflowTaskReason::ActivityCompleted);
         run.ready_at = None;
+        state.wake(&task.run_id, WorkflowTaskReason::ActivityCompleted);
 
         state.commit();
         self.notify_work();
@@ -1717,8 +1759,8 @@ impl DurableBackend for MemoryBackend {
                 failure,
             }),
         });
-        run.ready = Some(WorkflowTaskReason::ActivityFailed);
         run.ready_at = None;
+        state.wake(&task.run_id, WorkflowTaskReason::ActivityFailed);
 
         state.commit();
         self.notify_work();
@@ -2161,15 +2203,14 @@ fn abandon_pending_map_items(
             }
         }
         MapKind::ChildWorkflow => {
-            for (key, record) in state.child_outbox.clone().iter() {
-                let is_item = record
-                    .message
-                    .child_map_item
-                    .as_ref()
-                    .is_some_and(|item| item.map_command_id == *map_command_id);
-                if is_item && record.child_run_id.is_none() {
-                    let record = state.child_outbox.get_mut(key).expect("snapshot key");
-                    record.dispatched = true;
+            for id in &state.pending_children.clone() {
+                if state
+                    .child_outbox
+                    .get(id)
+                    .and_then(|message| message.child_map_item.as_ref())
+                    .is_some_and(|item| item.map_command_id == *map_command_id)
+                {
+                    state.pending_children.remove(id);
                 }
             }
         }
@@ -2227,28 +2268,61 @@ fn cleanup_run_operational_state(
     run_id: &RunId,
     cleanup: TerminalCleanup,
 ) {
+    state.ready_runs.remove(run_id);
+    if let Some(link) = state.runs.get(run_id).and_then(|run| run.parent.as_ref()) {
+        state
+            .live_children
+            .remove(&(link.parent_run_id.clone(), run_id.clone()));
+    }
     state.waits.retain(|_, wait| &wait.run_id != run_id);
-    state
-        .activities
-        .retain(|_, record| &record.task.run_id != run_id);
-    state
-        .activity_maps
-        .retain(|_, map| &map.task.map_command_id.run_id != run_id);
-    state
-        .child_workflow_maps
-        .retain(|_, map| &map.task.map_command_id.run_id != run_id);
-    state
-        .child_outbox
-        .retain(|_, record| !(record.dispatched && &record.message.command_id.run_id == run_id));
-    if cleanup.deletes_consumed_signals() {
-        // Unconsumed deliveries stay readable through the inbox after the run
-        // closes; only the consumed dedup records go.
-        if let Some(run) = state.runs.get(run_id) {
-            let (ns, workflow) = (&run.namespace, &run.workflow_id);
-            state
-                .signals
-                .retain(|(n, w, _), signal| !(signal.consumed && n == ns && w == workflow));
-        }
+    // Memory run IDs are generated as run-N. Activity IDs are validated
+    // at commit, and map items and outbox IDs are generated internally.
+    // The colon keeps run-1 separate from run-10.
+    if !state.activities.is_empty() {
+        state.activities.remove_group(
+            ActivityId(format!("{run_id}:")),
+            |_, record| &record.task.run_id == run_id,
+            |_, _| true,
+        );
+    }
+    if !state.activity_maps.is_empty() || !state.child_workflow_maps.is_empty() {
+        let first = crate::CommandId {
+            run_id: run_id.clone(),
+            seq: crate::CommandSeq(0),
+        };
+        state
+            .activity_maps
+            .remove_group(first.clone(), |id, _| &id.run_id == run_id, |_, _| true);
+        state
+            .child_workflow_maps
+            .remove_group(first, |id, _| &id.run_id == run_id, |_, _| true);
+    }
+    if !state.child_outbox.is_empty() {
+        state.child_outbox.remove_group(
+            format!("{run_id}:"),
+            |_, message| &message.command_id.run_id == run_id,
+            |id, message| {
+                if message.parent_close_policy == ParentClosePolicy::Cancel {
+                    state.pending_children.remove(id);
+                    true
+                } else {
+                    !state.pending_children.contains(id)
+                }
+            },
+        );
+    }
+    // Unconsumed deliveries stay readable after close. A continuation
+    // inherits both pending deliveries and consumed deduplication records.
+    if cleanup.deletes_consumed_signals()
+        && !state.signals.is_empty()
+        && let Some(run) = state.runs.get(run_id)
+    {
+        let (ns, workflow) = (&run.namespace, &run.workflow_id);
+        state.signals.remove_group(
+            (ns.clone(), workflow.clone(), SignalId::new("")),
+            |(n, w, _), _| n == ns && w == workflow,
+            |_, signal| signal.consumed,
+        );
     }
 }
 
@@ -2263,26 +2337,33 @@ fn dispatch_pending_child_starts(
 ) -> Result<usize> {
     let limit = limit.max(1);
     let mut dispatched = 0usize;
-    while dispatched < limit {
-        let pending = state
-            .child_outbox
-            .iter()
-            .filter(|(_, record)| {
-                !record.dispatched
-                    && state
-                        .runs
-                        .get(&record.message.command_id.run_id)
-                        .is_some_and(|run| run.namespace == *namespace)
-            })
-            .map(|(outbox_id, _)| outbox_id.clone())
-            .take(limit - dispatched)
-            .collect::<Vec<_>>();
-        if pending.is_empty() {
-            break;
-        }
-        for outbox_id in pending {
-            dispatch_child_start(state, config, &outbox_id)?;
+    while dispatched < limit && !state.pending_children.is_empty() {
+        // Dispatch can enqueue replacements or cancel siblings. Keep the
+        // original batch order and consider replacements on the next pass.
+        let before = dispatched;
+        for id in &state.pending_children.clone() {
+            let message = state
+                .child_outbox
+                .shared(id)
+                .expect("pending child message");
+            if state
+                .runs
+                .get(&message.command_id.run_id)
+                .is_none_or(|run| run.namespace != *namespace)
+            {
+                continue;
+            }
+            if state.pending_children.remove(id).is_some() {
+                let message = Arc::clone(message);
+                dispatch_child_start(state, config, &message)?;
+            }
             dispatched += 1;
+            if dispatched == limit {
+                break;
+            }
+        }
+        if before == dispatched {
+            break;
         }
     }
     Ok(dispatched)
@@ -2291,27 +2372,14 @@ fn dispatch_pending_child_starts(
 fn dispatch_child_start(
     state: &mut MemoryState,
     config: &PayloadStorageConfig,
-    outbox_id: &str,
+    message: &ChildStartOutboxMessage,
 ) -> Result<()> {
-    let message = {
-        let Some(record) = state.child_outbox.get(outbox_id) else {
-            return Ok(());
-        };
-        if record.dispatched {
-            return Ok(());
-        }
-        record.message.clone()
-    };
-
     let parent_terminal = state
         .runs
         .get(&message.command_id.run_id)
         .map(|run| run.terminal)
         .unwrap_or(true);
     if parent_terminal && message.parent_close_policy == ParentClosePolicy::Cancel {
-        if let Some(record) = state.child_outbox.get_mut(outbox_id) {
-            record.dispatched = true;
-        }
         return Ok(());
     }
 
@@ -2352,22 +2420,14 @@ fn dispatch_child_start(
                 } else {
                     append_child_start_failed(state, &message.command_id, failure)?;
                 }
-                if let Some(record) = state.child_outbox.get_mut(outbox_id) {
-                    record.dispatched = true;
-                }
                 return Ok(());
             }
             existing_run_id
         }
-        None => start_child_run(state, &message)?,
+        None => start_child_run(state, message)?,
     };
 
-    append_child_started(state, &message, child_run_id.clone())?;
-    if let Some(record) = state.child_outbox.get_mut(outbox_id) {
-        record.dispatched = true;
-        record.child_run_id = Some(child_run_id);
-    }
-    Ok(())
+    append_child_started(state, message, child_run_id)
 }
 
 fn start_child_run(state: &mut MemoryState, message: &ChildStartOutboxMessage) -> Result<RunId> {
@@ -2388,7 +2448,7 @@ fn start_child_run(state: &mut MemoryState, message: &ChildStartOutboxMessage) -
         (parent_run.namespace.clone(), message.workflow_id.clone()),
         run_id.clone(),
     );
-    state.runs.insert(
+    state.insert_started_run(
         run_id.clone(),
         RunRecord {
             namespace: parent_run.namespace.clone(),
@@ -2396,9 +2456,7 @@ fn start_child_run(state: &mut MemoryState, message: &ChildStartOutboxMessage) -
             workflow_type: message.workflow_type.clone(),
             task_queue: message.task_queue.clone(),
             history: im::vector![Arc::new(start)],
-            child_event_seqs: im::OrdSet::new(),
-            child_terminal_seqs: im::OrdSet::new(),
-            ready: Some(WorkflowTaskReason::WorkflowStarted),
+            child_events: None,
             ready_at: None,
             workflow_claim: None,
             terminal: false,
@@ -2443,8 +2501,11 @@ fn append_child_started(
             run_id: child_run_id,
         }),
     });
-    parent.ready = Some(WorkflowTaskReason::ChildWorkflowStarted);
     parent.ready_at = None;
+    state.wake(
+        &message.command_id.run_id,
+        WorkflowTaskReason::ChildWorkflowStarted,
+    );
     Ok(())
 }
 
@@ -2474,8 +2535,8 @@ fn append_child_start_failed(
             failure,
         }),
     });
-    parent.ready = Some(WorkflowTaskReason::ChildWorkflowFailed);
     parent.ready_at = None;
+    state.wake(&command_id.run_id, WorkflowTaskReason::ChildWorkflowFailed);
     Ok(())
 }
 
@@ -2483,7 +2544,8 @@ fn child_event_exists(state: &MemoryState, command_id: &crate::CommandId) -> boo
     state
         .runs
         .get(&command_id.run_id)
-        .is_some_and(|run| run.child_event_seqs.contains(&command_id.seq.0))
+        .and_then(|run| run.child_events.as_ref())
+        .is_some_and(|events| events.contains_key(&command_id.seq.0))
 }
 
 /// Route the terminal outcome and close children in the same transaction.
@@ -2523,7 +2585,7 @@ fn continue_run_as_new(state: &mut MemoryState, old_run_id: &RunId, event: Histo
     state
         .workflow_ids
         .insert((namespace.clone(), workflow_id.clone()), new_run_id.clone());
-    state.runs.insert(
+    state.insert_started_run(
         new_run_id,
         RunRecord {
             namespace,
@@ -2531,9 +2593,7 @@ fn continue_run_as_new(state: &mut MemoryState, old_run_id: &RunId, event: Histo
             workflow_type,
             task_queue,
             history: im::vector![Arc::new(start)],
-            child_event_seqs: im::OrdSet::new(),
-            child_terminal_seqs: im::OrdSet::new(),
-            ready: Some(WorkflowTaskReason::WorkflowStarted),
+            child_events: None,
             ready_at: None,
             workflow_claim: None,
             terminal: false,
@@ -2587,8 +2647,8 @@ fn notify_parent_of_child_terminal(
         return Ok(());
     };
     parent_run.push_history(HistoryEvent { event_id, data });
-    parent_run.ready = Some(reason);
     parent_run.ready_at = None;
+    state.wake(&parent.parent_run_id, reason);
     Ok(())
 }
 
@@ -2596,7 +2656,10 @@ fn child_terminal_event_exists(state: &MemoryState, command_id: &crate::CommandI
     state
         .runs
         .get(&command_id.run_id)
-        .is_some_and(|run| run.child_terminal_seqs.contains(&command_id.seq.0))
+        .and_then(|run| run.child_events.as_ref())
+        .and_then(|events| events.get(&command_id.seq.0))
+        .copied()
+        .unwrap_or(false)
 }
 
 fn cancel_descendant(state: &mut MemoryState, id: &RunId, reason: String) {
@@ -2611,7 +2674,6 @@ fn cancel_descendant(state: &mut MemoryState, id: &RunId, reason: String) {
         data: HistoryEventData::WorkflowCancelled { reason },
     });
     child.terminal = true;
-    child.ready = None;
     child.ready_at = None;
     child.workflow_claim = None;
     cleanup_run_operational_state(state, id, TerminalCleanup::Closed);
@@ -2622,17 +2684,8 @@ fn cancel_descendant(state: &mut MemoryState, id: &RunId, reason: String) {
 fn cancel_children_for_parent(state: &mut MemoryState, root: &RunId) {
     let mut parent = root.clone();
     loop {
-        state.child_outbox.retain(|_, record| {
-            record.message.command_id.run_id != parent
-                || record.message.parent_close_policy == ParentClosePolicy::Abandon
-        });
-        let next = state.runs.iter().find_map(|(id, run)| {
-            (!run.terminal
-                && run.parent.as_ref().is_some_and(|link| {
-                    link.parent_run_id == parent
-                        && link.parent_close_policy == ParentClosePolicy::Cancel
-                }))
-            .then(|| id.clone())
+        let next = state.first_child(&parent, |link| {
+            link.parent_close_policy == ParentClosePolicy::Cancel
         });
         if let Some(id) = next {
             cancel_descendant(state, &id, format!("parent workflow `{parent}` closed"));
@@ -2656,14 +2709,15 @@ fn cancel_command_operational_state(
     config: &PayloadStorageConfig,
     command_id: &crate::CommandId,
 ) -> Result<()> {
-    for (key, record) in state.activities.clone().iter() {
-        if record.task.command_id == *command_id && record.task.map_item.is_none() {
-            let record = state.activities.get_mut(key).expect("snapshot key");
-            record.completed = true;
-            record.claim = None;
-            record.heartbeat_deadline_at = None;
-            record.implicit_heartbeat_ms = None;
-        }
+    // validate_owner accepts only the canonical scalar ID for a
+    // submitted activity. Map item IDs have their own suffix.
+    if !state.activities.is_empty()
+        && let Some(record) = state.activities.get_mut(&ActivityId::new(command_id))
+    {
+        record.completed = true;
+        record.claim = None;
+        record.heartbeat_deadline_at = None;
+        record.implicit_heartbeat_ms = None;
     }
     // A cancelled map is a terminal map: the engine's `ParentCancelled`
     // transition tombstones its pending work and closes the descriptor, so
@@ -2692,17 +2746,10 @@ fn cancel_command_operational_state(
         }
         step_map(state, config, map_state, MapEvent::ParentCancelled)?;
     }
-    for (key, record) in state.child_outbox.clone().iter() {
-        if record.message.command_id == *command_id && record.message.child_map_item.is_none() {
-            let record = state.child_outbox.get_mut(key).expect("snapshot key");
-            record.dispatched = true;
-        }
-    }
-    if let Some(record) = state
-        .child_outbox
-        .get_mut(&child_outbox_id_for_command(command_id))
-    {
-        record.dispatched = true;
+    if !state.pending_children.is_empty() {
+        state
+            .pending_children
+            .remove(&child_outbox_id_for_command(command_id));
     }
     Ok(())
 }
@@ -2754,14 +2801,7 @@ fn insert_child_workflow_map_item_batch(
         let message = crate::payload::map_child_start_payloads(message, &mut |payload| {
             normalize_payload_for_storage(state, config, payload)
         })?;
-        state
-            .child_outbox
-            .entry(child_outbox_id(&message))
-            .or_insert(ChildOutboxRecord {
-                message,
-                dispatched: false,
-                child_run_id: None,
-            });
+        state.enqueue_child(message);
     }
     Ok(())
 }
@@ -2950,8 +2990,8 @@ fn append_map_terminal_event(
         .map(|event| event.event_id.next())
         .unwrap_or(EventId(1));
     parent.push_history(HistoryEvent { event_id, data });
-    parent.ready = Some(reason);
     parent.ready_at = None;
+    state.wake(run_id, reason);
     Ok(event_id)
 }
 
@@ -2965,14 +3005,10 @@ fn cancel_child_workflow_map_children(
     reason: &str,
 ) {
     loop {
-        let next = state.runs.iter().find_map(|(id, run)| {
-            (!run.terminal
-                && run
-                    .parent
-                    .as_ref()
-                    .and_then(|link| link.child_map_item.as_ref())
-                    .is_some_and(|item| item.map_command_id == *map_command_id))
-            .then(|| id.clone())
+        let next = state.first_child(&map_command_id.run_id, |link| {
+            link.child_map_item
+                .as_ref()
+                .is_some_and(|item| item.map_command_id == *map_command_id)
         });
         let Some(id) = next else {
             break;
@@ -3214,8 +3250,8 @@ fn timeout_activity(
             message: timeout_message(activity_id, timed_out_task.attempt, attribution),
         }),
     });
-    run.ready = Some(WorkflowTaskReason::ActivityTimedOut);
     run.ready_at = None;
+    state.wake(&timed_out_task.run_id, WorkflowTaskReason::ActivityTimedOut);
     Ok(true)
 }
 
@@ -3301,7 +3337,7 @@ fn collect_reachable_payload_blobs(
         }
     }
     for record in state.child_outbox.values() {
-        mark(&record.message.input)?;
+        mark(&record.input)?;
     }
     for signal in state.signals.values() {
         mark(&signal.payload)?;
@@ -3349,7 +3385,7 @@ fn collect_payload_roots(state: &MemoryState) -> Result<Vec<PayloadRootRef>> {
         }
     }
     for record in state.child_outbox.values() {
-        roots.push(PayloadRootRef::Payload(record.message.input.clone()));
+        roots.push(PayloadRootRef::Payload(record.input.clone()));
     }
     for signal in state.signals.values() {
         roots.push(PayloadRootRef::Payload(signal.payload.clone()));
@@ -3925,6 +3961,183 @@ mod tests {
         state.runs.get_mut(run_id).unwrap().terminal = true;
     }
 
+    #[test]
+    fn claims_follow_run_order_across_lease_expiry_delayed_release_and_cancellation() {
+        block_on(async {
+            let backend = MemoryBackend::new();
+            let kind = crate::WorkflowType::new("tests.queue", 1);
+            let queue = crate::TaskQueue::new("queue");
+            let claim = || {
+                backend.claim_workflow_task(
+                    crate::WorkerId::new("worker"),
+                    ClaimWorkflowTaskOptions {
+                        namespace: Namespace::default(),
+                        task_queue: queue.clone(),
+                        registered_workflow_types: vec![kind.clone()],
+                        lease_duration: Duration::from_millis(10),
+                        shard_filter: None,
+                    },
+                )
+            };
+            let mut eligible = Vec::new();
+            for i in 0..257 {
+                let workflow_id = WorkflowId::new(format!("wf/{i}"));
+                let id = backend
+                    .start_workflow(StartWorkflowRequest {
+                        namespace: Namespace::default(),
+                        workflow_id: workflow_id.clone(),
+                        workflow_type: kind.clone(),
+                        task_queue: if i % 7 == 0 {
+                            crate::TaskQueue::new("other")
+                        } else {
+                            queue.clone()
+                        },
+                        input: crate::encode_payload(&0_u64).unwrap(),
+                    })
+                    .await
+                    .unwrap();
+                if i % 7 != 0 {
+                    eligible.push((id.run_id().clone(), workflow_id));
+                }
+            }
+            // Model the first pass in lexical ID order. Leave a third of
+            // claims held by a crashed worker and delay a further third.
+            eligible.sort();
+            let mut delayed = Vec::new();
+            let mut crashed = Vec::new();
+            for (i, (id, workflow_id)) in eligible.into_iter().enumerate() {
+                let task = claim().await.unwrap().unwrap();
+                assert_eq!(task.run_id, id);
+                match i % 3 {
+                    0 => {
+                        backend
+                            .cancel_workflow(CancelWorkflowRequest {
+                                namespace: Namespace::default(),
+                                workflow_id,
+                                reason: "stop".into(),
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    1 => {
+                        backend
+                            .release_workflow_task(
+                                task.claim,
+                                crate::WorkflowTaskRelease::delayed(Duration::from_millis(5)),
+                            )
+                            .await
+                            .unwrap();
+                        delayed.push(id);
+                    }
+                    _ => crashed.push((id, task.claim)),
+                }
+            }
+            assert!(claim().await.unwrap().is_none());
+            backend.advance_time(Duration::from_millis(5));
+            for id in delayed {
+                let task = claim().await.unwrap().unwrap();
+                assert_eq!(task.run_id, id);
+                assert_eq!(task.reason, WorkflowTaskReason::WorkflowStarted);
+                backend
+                    .commit_workflow_task(task.claim, WorkflowTaskCommit::default())
+                    .await
+                    .unwrap();
+            }
+            assert!(claim().await.unwrap().is_none());
+            backend.advance_time(Duration::from_millis(5));
+            for (id, stale) in crashed {
+                let task = claim().await.unwrap().unwrap();
+                assert_eq!(task.run_id, id);
+                assert_eq!(task.reason, WorkflowTaskReason::WorkflowStarted);
+                assert!(matches!(
+                    backend
+                        .commit_workflow_task(stale, WorkflowTaskCommit::default())
+                        .await,
+                    Err(Error::StaleLease)
+                ));
+                backend
+                    .commit_workflow_task(task.claim, WorkflowTaskCommit::default())
+                    .await
+                    .unwrap();
+            }
+            assert!(claim().await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn parent_close_follows_continuations_and_leaves_abandoned_children_claimable() {
+        block_on(async {
+            let backend = MemoryBackend::new();
+            let parent = start_and_claim(&backend, "parent", "root").await;
+            let child = |seq, name, policy| ChildStartOutboxMessage {
+                command_id: crate::command_id(&parent.run_id, seq),
+                workflow_type: crate::WorkflowType::new("tests.memory-terminal-guard", 1),
+                workflow_id: WorkflowId::new(name),
+                task_queue: crate::TaskQueue::new(name),
+                input: crate::encode_payload(&0_u64).unwrap(),
+                parent_close_policy: policy,
+                child_map_item: None,
+            };
+            backend
+                .commit_workflow_task(
+                    parent.claim,
+                    WorkflowTaskCommit {
+                        start_child_workflows: vec![
+                            child(1, "cancel", ParentClosePolicy::Cancel),
+                            child(2, "abandon", ParentClosePolicy::Abandon),
+                        ],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let first = start_and_claim(&backend, "cancel", "cancel").await;
+            backend
+                .commit_workflow_task(
+                    first.claim,
+                    WorkflowTaskCommit {
+                        append_events: vec![crate::NewHistoryEvent::new(
+                            HistoryEventData::WorkflowContinuedAsNew {
+                                input: crate::encode_payload(&1_u64).unwrap(),
+                            },
+                        )],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let second = start_and_claim(&backend, "cancel", "cancel").await;
+            assert_ne!(first.run_id, second.run_id);
+            backend
+                .cancel_workflow(CancelWorkflowRequest {
+                    namespace: Namespace::default(),
+                    workflow_id: parent.workflow_id,
+                    reason: "stop".into(),
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                backend
+                    .commit_workflow_task(second.claim, WorkflowTaskCommit::default())
+                    .await,
+                Err(Error::StaleLease)
+            ));
+            let remaining = start_and_claim(&backend, "abandon", "abandon").await;
+            let state = backend.state.lock().unwrap();
+            assert!(state.runs.get(&second.run_id).unwrap().terminal);
+            assert_eq!(state.live_children.len(), 1);
+            assert!(
+                state
+                    .live_children
+                    .contains(&(parent.run_id, remaining.run_id.clone()))
+            );
+            assert!(state.ready_runs.contains_key(&remaining.run_id));
+            assert_eq!(state.ready_runs.len(), 1);
+            assert!(state.pending_children.is_empty());
+            assert!(state.child_outbox.is_empty());
+        });
+    }
+
     /// Corrupt an outcome table so routing fails after the child was staged
     /// as cancelled. Neither the child nor its own children may partially close.
     #[test]
@@ -4076,6 +4289,12 @@ mod tests {
             ));
             let grandchild = state.runs.get(&grandchild_run_id).expect("grandchild run");
             assert!(!grandchild.terminal);
+            assert!(state.ready_runs.contains_key(&grandchild_run_id));
+            assert!(
+                state
+                    .live_children
+                    .contains(&(item0_run_id, grandchild_run_id))
+            );
             let map = state.child_workflow_maps.get(&map_command_id).unwrap();
             assert_eq!(map.outcomes.len(), 1);
             assert!(map.outcomes.get(&0).is_none());
