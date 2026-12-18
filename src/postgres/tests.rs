@@ -270,6 +270,66 @@ async fn force_terminal_for_tests(backend: &PostgresBackend, schema: &str, run_i
 }
 
 #[test]
+fn postgres_reuses_statement_shapes_across_runs_and_batch_sizes() {
+    block_on_tokio(async {
+        let Some(url) = postgres_url_or_skip("Postgres statement reuse") else {
+            return;
+        };
+        let backend = PostgresBackend::connect_with_config(
+            PostgresBackendConfig::new(url)
+                .schema(test_schema("cached_sql"))
+                .max_pool_size(1),
+        )
+        .await
+        .unwrap();
+        let mut warmed = None;
+        for (iteration, width) in [1, 2, 8, 3, 4, 6, 1, 12].into_iter().enumerate() {
+            let id = format!("run-{iteration}");
+            let task = start_and_claim_for_test(&backend, &id, &id).await;
+            let mut commit = WorkflowTaskCommit::default();
+            for seq in 1..=width {
+                commit.upsert_waits.push(crate::WaitRecord {
+                    wait_id: crate::WaitId::new(format!("{id}:{seq}")),
+                    run_id: task.run_id.clone(),
+                    command_id: crate::provider::command_id(&task.run_id, seq),
+                    kind: WaitKind::Timer,
+                    key: "timer".into(),
+                    ready_at: Some(TimestampMs(1)),
+                });
+            }
+            backend
+                .commit_workflow_task(task.claim, commit)
+                .await
+                .unwrap();
+            let outcome = backend
+                .fire_due_timers(FireDueTimersRequest {
+                    namespace: Namespace::default(),
+                    now: TimestampMs(1),
+                    limit: width as usize,
+                })
+                .await
+                .unwrap();
+            assert_eq!(outcome.fired, width as usize);
+            let history = backend
+                .stream_history(crate::StreamHistoryRequest {
+                    run_id: task.run_id,
+                    after_event_id: EventId(1),
+                    up_to_event_id: EventId(1 + width),
+                    max_events: width as usize,
+                    max_bytes: usize::MAX,
+                })
+                .await
+                .unwrap();
+            assert_eq!(history.events.len(), width as usize);
+            let size = backend.client().await.unwrap().statement_cache.size();
+            assert!(size > 0);
+            assert_eq!(size, *warmed.get_or_insert(size));
+        }
+        backend.drop_schema().await.unwrap();
+    });
+}
+
+#[test]
 fn postgres_due_timer_batch_skips_locked_waits_and_retries_after_rollback() {
     block_on_tokio(async {
         let Some(url) = postgres_url_or_skip("Postgres timer rollback") else {
