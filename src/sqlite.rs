@@ -358,6 +358,39 @@ fn open_sqlite_connection(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+// The index maps the immediate sentinel (0) to NULL. An equality seek streams
+// that group in rowid order, and the range seek skips NULLs and future releases.
+// Merge by rowid so a due release keeps its original place. Keep the visibility
+// and lease checks common to both arms, including for a pre-epoch clock.
+// Pin both queues' indexes because after ANALYZE SQLite can prefer sorting a
+// whole namespace before returning the first registered task.
+const WORKFLOW_CLAIM_SQL: &str = "
+    with eligible as (
+        select run_id, workflow_id, workflow_name, workflow_version, current_event_id,
+               ready_reason, rowid as position, nullif(ready_at_ms, 0) as release_at
+        from workflow_instances indexed by idx_workflow_instances_ready
+        where namespace = ?1 and task_queue = ?2
+          and ready_reason is not null and terminal = 0
+          and ready_at_ms <= ?3
+          and (workflow_claim_token is null or claim_lease_until_ms <= ?3)
+    )
+    select * from eligible where release_at is null
+    union all
+    select * from eligible where release_at <= ?3
+    order by position";
+
+const ACTIVITY_CLAIM_SQL: &str = "
+    select a.activity_id, a.activity_name, a.task
+    from activity_tasks a indexed by idx_activity_tasks_claim
+    join workflow_instances i on i.run_id = a.run_id
+    where a.namespace = ?1
+      and a.task_queue = ?2
+      and a.completed = 0
+      and a.claim_token is null
+      and (a.visible_at_ms is null or a.visible_at_ms <= ?3)
+      and i.terminal = 0
+    order by a.rowid asc";
+
 impl DurableBackend for SqliteBackend {
     fn payload_storage_config(&self) -> PayloadStorageConfig {
         self.payload_config.clone()
@@ -487,21 +520,8 @@ impl DurableBackend for SqliteBackend {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
             let now_ms = self.clock.now().0;
-            // A held claim blocks reclaiming only while its lease is unexpired.
-            // A held claim with a null lease (only possible for rows claimed
-            // before the lease column existed) stays unclaimable, failing safe.
             let mut stmt = tx
-                .prepare(
-                    "select run_id, workflow_id, workflow_name, workflow_version, current_event_id, ready_reason
-                     from workflow_instances
-                     where namespace = ?1
-                       and task_queue = ?2
-                       and ready_reason is not null
-                       and ready_at_ms <= ?3
-                       and (workflow_claim_token is null or claim_lease_until_ms <= ?3)
-                       and terminal = 0
-                     order by rowid asc",
-                )
+                .prepare_cached(WORKFLOW_CLAIM_SQL)
                 .map_err(sqlite_error)?;
             let rows = stmt
                 .query_map(
@@ -1301,18 +1321,7 @@ impl DurableBackend for SqliteBackend {
                 .map_err(sqlite_error)?;
             let now = self.clock.now();
             let mut stmt = tx
-                .prepare(
-                    "select a.activity_id, a.activity_name, a.task
-                     from activity_tasks a
-                     join workflow_instances i on i.run_id = a.run_id
-                     where a.namespace = ?1
-                       and a.task_queue = ?2
-                       and a.completed = 0
-                       and a.claim_token is null
-                       and (a.visible_at_ms is null or a.visible_at_ms <= ?3)
-                       and i.terminal = 0
-                     order by a.rowid asc",
-                )
+                .prepare_cached(ACTIVITY_CLAIM_SQL)
                 .map_err(sqlite_error)?;
             let rows = stmt
                 .query_map(params![opts.namespace.0, opts.task_queue.0, now.0], |row| {
@@ -3285,10 +3294,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
         create index if not exists idx_activity_tasks_heartbeat_due
             on activity_tasks(namespace, completed, heartbeat_deadline_at_ms, activity_id);
 
-        create index if not exists idx_activity_tasks_claim
-            on activity_tasks(namespace, task_queue, activity_id)
-            where completed = 0
-              and claim_token is null;
+        create index if not exists idx_activity_tasks_run on activity_tasks(run_id);
+        create index if not exists idx_child_outbox_parent on child_outbox(parent_run_id);
         ",
     )
     .map_err(sqlite_error)?;
@@ -3370,6 +3377,11 @@ fn init_schema(conn: &Connection) -> Result<()> {
     command_seq_migration.commit().map_err(sqlite_error)?;
     ensure_index(
         conn,
+        "idx_activity_tasks_claim",
+        ACTIVITY_TASKS_CLAIM_INDEX_SQL,
+    )?;
+    ensure_index(
+        conn,
         "idx_workflow_instances_ready",
         WORKFLOW_INSTANCES_READY_INDEX_SQL,
     )
@@ -3414,16 +3426,15 @@ fn backfill_history_event_command_seqs(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-// The ready-scan index must not filter on workflow_claim_token: lease-expiry
-// reclaims match rows whose token is still set, so a claim-token predicate
-// would exclude them from the index. Databases created before lease-based
-// reclaim carry that narrower predicate, and `create index if not exists`
-// never updates an existing index, so init_schema recreates the index from
-// this definition whenever the stored one differs.
+// SQLite appends rowid to each index key. Expired workflow leases remain
+// eligible even when the old holder's token is still present.
 const WORKFLOW_INSTANCES_READY_INDEX_SQL: &str = "create index idx_workflow_instances_ready
-    on workflow_instances(namespace, task_queue, ready_at_ms, run_id)
-    where ready_reason is not null
-      and terminal = 0";
+    on workflow_instances(namespace, task_queue, nullif(ready_at_ms, 0))
+    where ready_reason is not null and terminal = 0";
+
+const ACTIVITY_TASKS_CLAIM_INDEX_SQL: &str = "create index idx_activity_tasks_claim
+    on activity_tasks(namespace, task_queue)
+    where completed = 0 and claim_token is null";
 
 fn ensure_index(conn: &Connection, index: &str, create_sql: &str) -> Result<()> {
     // sqlite_master stores the create statement verbatim, so a stale
@@ -3439,10 +3450,11 @@ fn ensure_index(conn: &Connection, index: &str, create_sql: &str) -> Result<()> 
     if existing.as_deref() == Some(create_sql) {
         return Ok(());
     }
-    conn.execute(&format!("drop index if exists {index}"), [])
+    let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+    tx.execute(&format!("drop index if exists {index}"), [])
         .map_err(sqlite_error)?;
-    conn.execute(create_sql, []).map_err(sqlite_error)?;
-    Ok(())
+    tx.execute(create_sql, []).map_err(sqlite_error)?;
+    tx.commit().map_err(sqlite_error)
 }
 
 // Returns whether the column was added by this call.
@@ -5973,25 +5985,126 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_open_creates_queue_perf_indexes_after_reopen() {
+    fn sqlite_reopen_indexes_terminal_cleanup_by_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cleanup-indexes.sqlite3");
+        drop(SqliteBackend::open(&path).unwrap());
+        let reopened = SqliteBackend::open(&path).unwrap();
+        let conn = reopened.connection().unwrap();
+        for (sql, index) in [
+            (
+                "delete from activity_tasks where run_id = ?1",
+                "idx_activity_tasks_run",
+            ),
+            (
+                "delete from child_outbox where parent_run_id = ?1 and dispatched = 1",
+                "idx_child_outbox_parent",
+            ),
+            (
+                "select run_id, current_event_id from workflow_instances
+                 where parent_run_id = ?1 and parent_close_policy = 'cancel' and terminal = 0",
+                "idx_workflow_instances_parent",
+            ),
+        ] {
+            let plan: String = conn
+                .query_row(&format!("explain query plan {sql}"), ["parent"], |row| {
+                    row.get(3)
+                })
+                .unwrap();
+            assert!(plan.contains(index), "{sql} should use {index}, got {plan}");
+        }
+    }
+
+    #[test]
+    fn sqlite_reopen_bounds_claim_work_with_a_queue_backlog() {
+        use rusqlite::StatementStatus;
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue-indexes.sqlite3");
-        drop(SqliteBackend::open(&path).unwrap());
+        {
+            let backend = SqliteBackend::open(&path).unwrap();
+            // Exercise upgrades from the indexes shipped before queue-order scans.
+            let conn = backend.connection().unwrap();
+            conn.execute_batch(
+                "drop index idx_workflow_instances_ready;
+                 create index idx_workflow_instances_ready
+                     on workflow_instances(namespace, task_queue, ready_at_ms, run_id)
+                     where ready_reason is not null and terminal = 0;
+                 drop index idx_activity_tasks_claim;
+                 create index idx_activity_tasks_claim
+                     on activity_tasks(namespace, task_queue, activity_id)
+                     where completed = 0 and claim_token is null;",
+            )
+            .unwrap();
+        }
 
         let reopened = SqliteBackend::open(&path).unwrap();
         let conn = reopened.connection().unwrap();
-        for index_name in ["idx_workflow_instances_ready", "idx_activity_tasks_claim"] {
-            let exists = conn
-                .query_row(
-                    "select 1 from sqlite_master where type = 'index' and name = ?1",
-                    params![index_name],
-                    |_| Ok(()),
-                )
+        // Count actual SQLite instructions up to the first row. Merely finding
+        // an index in the plan misses a sort of every eligible task.
+        let steps = |sql: &str, expected: Option<&str>| {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let id = stmt
+                .query_row(params!["ns", "q", 100], |row| row.get::<_, String>(0))
                 .optional()
-                .unwrap()
-                .is_some();
-            assert!(exists, "missing SQLite index `{index_name}`");
+                .unwrap();
+            assert_eq!(id.as_deref(), expected);
+            stmt.get_status(StatementStatus::VmStep)
+        };
+        let enqueue = |first: i64, last: i64| {
+            conn.execute(
+                "with recursive ids(n) as (
+                    select ?1 union all select n+1 from ids where n < ?2
+                 )
+                 insert into workflow_instances
+                    (namespace, workflow_id, run_id, workflow_name, workflow_version,
+                     task_queue, current_event_id, ready_reason, terminal)
+                 select 'ns', 'wf-'||n, 'run-'||n, 'wf', 1, 'q', 1, 'start', 0 from ids",
+                params![first, last],
+            )
+            .unwrap();
+            conn.execute(
+                "insert into activity_tasks
+                    (activity_id, namespace, run_id, activity_name, task_queue, task, completed)
+                 select 'act-'||run_id, namespace, run_id, 'act', task_queue, x'00', 0
+                 from workflow_instances where rowid between ?1 and ?2 order by rowid",
+                params![first, last],
+            )
+            .unwrap();
+        };
+        enqueue(1, 1);
+        let workflow = steps(WORKFLOW_CLAIM_SQL, Some("run-1"));
+        let activity = steps(ACTIVITY_CLAIM_SQL, Some("act-run-1"));
+        enqueue(2, 1024);
+        for analyzed in [false, true] {
+            if analyzed {
+                conn.execute_batch("analyze").unwrap();
+            }
+            let workflows = steps(WORKFLOW_CLAIM_SQL, Some("run-1"));
+            let activities = steps(ACTIVITY_CLAIM_SQL, Some("act-run-1"));
+            assert!(
+                workflows <= 2 * workflow && activities <= 2 * activity,
+                "VM steps for 1 vs 1024 rows (analyzed={analyzed}): \
+                 workflow {workflow} -> {workflows}, activity {activity} -> {activities}"
+            );
         }
+        conn.execute("update workflow_instances set ready_at_ms = 101", [])
+            .unwrap();
+        let hidden = steps(WORKFLOW_CLAIM_SQL, None);
+        assert!(
+            hidden <= 2 * workflow,
+            "future releases took {hidden} VM steps"
+        );
+        conn.execute(
+            "update workflow_instances set ready_at_ms = 0 where rowid = 1024",
+            [],
+        )
+        .unwrap();
+        let behind_hidden = steps(WORKFLOW_CLAIM_SQL, Some("run-1024"));
+        assert!(
+            behind_hidden <= 2 * workflow,
+            "ready task after future releases took {behind_hidden} VM steps"
+        );
     }
 
     // Databases created before `history_events.command_seq` must have their
