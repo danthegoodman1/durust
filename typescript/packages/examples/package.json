@@ -1,6 +1,6 @@
 {
   "name": "@durust/examples",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "type": "module",
   "private": true,
   "engines": {
@@ -11,8 +11,8 @@
     "test": "vitest run --root ../.. --config vitest.config.ts packages/examples/test"
   },
   "dependencies": {
-    "@durust/core": "^0.2.6",
-    "@durust/native": "^0.2.6"
+    "@durust/core": "^0.2.7",
+    "@durust/native": "^0.2.7"
   },
   "license": "MIT",
   "repository": {
