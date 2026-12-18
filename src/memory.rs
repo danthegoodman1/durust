@@ -1159,7 +1159,7 @@ impl DurableBackend for MemoryBackend {
         let ready_task = state
             .remove_task(&claim.run_id)
             .expect("validated workflow claim");
-        let (next_event_id, unobserved_fact_reason) = {
+        let (next_event_id, closing, unobserved_fact_reason) = {
             let Some(run) = state.runs.get_mut(&claim.run_id) else {
                 return Box::pin(ready(Err(Error::RunNotFound(claim.run_id))));
             };
@@ -1210,7 +1210,7 @@ impl DurableBackend for MemoryBackend {
                 ));
             }
 
-            ((next_event_id, terminal), unobserved_fact_reason)
+            (next_event_id, terminal, unobserved_fact_reason)
         };
         // A map scheduled with an empty input manifest is terminal at
         // descriptor creation, so its terminal fact is appended by this very
@@ -1250,7 +1250,7 @@ impl DurableBackend for MemoryBackend {
             let Some(map_state) = activity_map_state(&state, &map_task.map_command_id) else {
                 continue;
             };
-            let parent_terminal = next_event_id.1;
+            let parent_terminal = closing;
             match step_map(
                 &mut state,
                 &config,
@@ -1280,7 +1280,7 @@ impl DurableBackend for MemoryBackend {
             let Some(map_state) = child_workflow_map_state(&state, &map_task.map_command_id) else {
                 continue;
             };
-            let parent_terminal = next_event_id.1;
+            let parent_terminal = closing;
             match step_map(
                 &mut state,
                 &config,
@@ -1303,7 +1303,7 @@ impl DurableBackend for MemoryBackend {
         // commit can act on state it does not own.
         // A closing run clears every wait below. No intermediate change
         // to its waits can be observed within the transaction.
-        if !next_event_id.1 {
+        if !closing {
             for wait in upsert_waits {
                 state.waits.upsert(&claim.run_id, wait);
             }
@@ -1331,11 +1331,13 @@ impl DurableBackend for MemoryBackend {
             }
         }
         for command_id in cancel_commands {
-            if let Err(err) = cancel_command_operational_state(&mut state, &config, &command_id) {
+            if let Err(err) =
+                cancel_command_operational_state(&mut state, &config, &command_id, closing)
+            {
                 return Box::pin(ready(Err(err)));
             }
         }
-        if next_event_id.1 {
+        if closing {
             let cleanup = terminal_event
                 .as_ref()
                 .map(TerminalCleanup::for_terminal_event)
@@ -1406,7 +1408,7 @@ impl DurableBackend for MemoryBackend {
             .get(&claim.run_id)
             .and_then(|run| run.history.last())
             .map(|event| event.event_id)
-            .unwrap_or_else(|| map_tail_event_id.unwrap_or(next_event_id.0));
+            .unwrap_or_else(|| map_tail_event_id.unwrap_or(next_event_id));
 
         state.commit();
         self.notify_work();
@@ -2873,10 +2875,12 @@ fn cancel_command_operational_state(
     state: &mut MemoryState,
     config: &PayloadStorageConfig,
     command_id: &crate::CommandId,
+    closing: bool,
 ) -> Result<()> {
-    // validate_owner accepts only the canonical scalar ID for a
-    // submitted activity. Map item IDs have their own suffix.
-    if !state.activities.is_empty() {
+    // Closing removes all scalar tasks in a single cleanup below. Only
+    // an open run needs to retain the cancelled task as completed. Map
+    // items have distinct IDs and follow their own cancellation policies.
+    if !closing && !state.activities.is_empty() {
         state.finish_activity(&ActivityId::new(command_id));
     }
     // A cancelled map is a terminal map: the engine's `ParentCancelled`
@@ -4694,6 +4698,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cancelling_siblings_does_not_affect_another_runs_activities() {
+        block_on(async {
+            for closing in [false, true] {
+                let backend = MemoryBackend::new();
+                let other = start_and_claim(&backend, "other", "q").await;
+                let other_id = crate::command_id(&other.run_id, 1);
+                backend
+                    .commit_workflow_task(
+                        other.claim,
+                        WorkflowTaskCommit {
+                            schedule_activities: vec![commit_test_support::activity_task(
+                                &other.run_id,
+                                &other_id,
+                            )],
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let run = start_and_claim(&backend, "race", "q").await;
+                let ids: Vec<_> = (1..=257)
+                    .map(|n| crate::command_id(&run.run_id, n))
+                    .collect();
+                let commit = WorkflowTaskCommit {
+                    schedule_activities: ids
+                        .iter()
+                        .map(|id| commit_test_support::activity_task(&run.run_id, id))
+                        .collect(),
+                    cancel_commands: ids.clone(),
+                    append_events: if closing {
+                        vec![crate::NewHistoryEvent::new(
+                            HistoryEventData::WorkflowCompleted {
+                                result: crate::encode_payload(&0_u64).unwrap(),
+                            },
+                        )]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                };
+                backend
+                    .commit_workflow_task(run.claim, commit)
+                    .await
+                    .unwrap();
+                let state = backend.state.lock().unwrap();
+                assert_eq!(state.activities.len(), 1);
+                assert!(state.activities.contains_key(&ActivityId::new(&other_id)));
+                assert_eq!(
+                    state.completed_activities.len(),
+                    if closing { 0 } else { ids.len() }
+                );
+                for id in ids {
+                    assert_eq!(
+                        state
+                            .completed_activities
+                            .contains_key(&ActivityId::new(&id)),
+                        !closing
+                    );
+                    assert!(missing_activity_outcome(&state, &ActivityId::new(&id)).is_ok());
+                }
+            }
+        })
     }
 
     #[test]
