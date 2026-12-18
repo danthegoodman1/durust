@@ -1432,6 +1432,76 @@ fn timer_due_scan_wakeup(c: &mut Criterion) {
     });
 }
 
+#[durust::workflow(name = "bench.signal-race", version = 1)]
+async fn signal_race(input: BenchInput) -> durust::Result<(usize, u64)> {
+    let branches = (0..input.value).map(|i| durust::signal::<u64>(format!("gate-{i}")));
+    let winner = durust::select_all(branches).await?;
+    Ok((winner.branch_index, winner.value))
+}
+
+// Time one cached wake, including the inbox batch, withdrawal of all
+// losing requests, and the commit. The last branch is the only ready one.
+fn cached_signal_race(c: &mut Criterion) {
+    let mut group = c.benchmark_group("cached_signal_race_memory");
+    group.sample_size(10);
+    group.sampling_mode(criterion::SamplingMode::Flat);
+    for width in [8, 256, 2048, 8192, 16384] {
+        group.bench_function(width.to_string(), |b| {
+            b.iter_custom(|iterations| {
+                block_on(async {
+                    let mut elapsed = Duration::ZERO;
+                    for _ in 0..iterations {
+                        let backend = MemoryBackend::new();
+                        let client = Client::new(backend.clone());
+                        let run_id = client
+                            .start_workflow::<signal_race>("race", "default", bench_input(width))
+                            .await
+                            .unwrap();
+                        let mut worker = Worker::builder(backend.clone())
+                            .register_workflow(signal_race)
+                            .build();
+                        assert!(worker.run_workflow_once().await.unwrap());
+                        client
+                            .signal_workflow(
+                                "race",
+                                format!("gate-{}", width - 1),
+                                "winner",
+                                42_u64,
+                            )
+                            .await
+                            .unwrap();
+                        let start = Instant::now();
+                        assert!(worker.run_workflow_once().await.unwrap());
+                        elapsed += start.elapsed();
+                        let history = backend
+                            .stream_history(durust::provider::StreamHistoryRequest {
+                                run_id,
+                                after_event_id: EventId::ZERO,
+                                up_to_event_id: EventId(5),
+                                max_events: 5,
+                                max_bytes: usize::MAX,
+                            })
+                            .await
+                            .unwrap();
+                        assert_eq!(history.events.len(), 4);
+                        let HistoryEventData::WorkflowCompleted { result } =
+                            &history.events[3].data
+                        else {
+                            panic!("signal race did not finish");
+                        };
+                        assert_eq!(
+                            durust::decode_payload::<(usize, u64)>(result).unwrap(),
+                            (width as usize - 1, 42)
+                        );
+                    }
+                    elapsed
+                })
+            });
+        });
+    }
+    group.finish();
+}
+
 fn signal_send_consume(c: &mut Criterion) {
     c.bench_function("signal_send_consume_memory", |b| {
         b.iter_batched(
@@ -3794,6 +3864,7 @@ criterion_group!(
     payload_provider_refs,
     payload_replay,
     timer_due_scan_wakeup,
+    cached_signal_race,
     signal_send_consume,
     activity_map_materialize,
     activity_map_item_complete,

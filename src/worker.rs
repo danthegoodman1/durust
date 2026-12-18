@@ -1852,13 +1852,13 @@ where
             }
             let signal_requests = context.take_signal_requests();
             if !signal_requests.is_empty() {
-                // The names move into the inbox requests; only the command ids
-                // are kept to hand the records back.
-                let mut command_ids = Vec::with_capacity(signal_requests.len());
+                // Every request belongs to this run. Keep only the command
+                // sequence to route each response back to its waiter.
+                let mut command_seqs = Vec::with_capacity(signal_requests.len());
                 let inbox_requests = signal_requests
                     .into_iter()
                     .map(|request| {
-                        command_ids.push(request.command_id);
+                        command_seqs.push(request.command_seq);
                         ReadSignalInboxRequest {
                             run_id: run_id.clone(),
                             signal_name: request.signal_name,
@@ -1871,11 +1871,11 @@ where
                         requests: inbox_requests,
                     })
                     .await?;
-                if signals.len() != command_ids.len() {
+                if signals.len() != command_seqs.len() {
                     return Err(Error::Backend(format!(
                         "backend returned {} signal inbox records for {} requests",
                         signals.len(),
-                        command_ids.len()
+                        command_seqs.len()
                     )));
                 }
                 // Only an accepted record counts as progress: the runtime
@@ -1883,13 +1883,13 @@ where
                 // task, and re-polling on a rejected record would re-request
                 // and re-read the same record forever.
                 let mut fulfilled = false;
-                for (command_id, signal) in command_ids.into_iter().zip(signals) {
+                for (command_seq, signal) in command_seqs.into_iter().zip(signals) {
                     let signal = signal.map(|signal| crate::runtime::SignalInboxRecordForRuntime {
                         signal_id: signal.signal_id,
                         signal_name: signal.signal_name,
                         payload: signal.payload,
                     });
-                    fulfilled |= context.fulfill_signal_request(command_id, signal);
+                    fulfilled |= context.fulfill_signal_request(command_seq, signal);
                 }
                 if fulfilled {
                     continue;

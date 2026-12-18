@@ -12,7 +12,7 @@ use crate::{
 };
 use futures::future::BoxFuture;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -219,11 +219,16 @@ pub(crate) struct RuntimeContext {
     next_command_seq: u64,
     indexes: ReadyEventIndexes,
     live_signals: BTreeMap<CommandSeq, SignalInboxRecordForRuntime>,
+    // One entry per outstanding or consumed delivery in this task. A
+    // consumed ID stays reserved until the provider commits the task.
+    reserved_signal_ids: BTreeSet<SignalId>,
     // Keyed by payload content, so a fanout whose items share one payload
     // makes one request; the request carries how many consumers wait on it.
     payload_hydration_requests: BTreeMap<String, PayloadHydrationRequest>,
     hydrated_payloads: BTreeMap<String, (usize, PayloadRef)>,
-    signal_requests: Vec<LiveSignalRequest>,
+    // The vector preserves poll order. A loser clears its own slot so a
+    // wide select never shifts the remaining requests once per loser.
+    signal_requests: Vec<Option<LiveSignalRequest>>,
     commit: crate::WorkflowTaskCommit,
 }
 
@@ -411,7 +416,7 @@ enum CommandDisposition {
 
 #[derive(Clone, Debug)]
 pub(crate) struct LiveSignalRequest {
-    pub command_id: CommandId,
+    pub command_seq: CommandSeq,
     pub signal_name: SignalName,
 }
 
@@ -527,6 +532,7 @@ impl RuntimeContext {
             next_command_seq,
             indexes,
             live_signals: BTreeMap::new(),
+            reserved_signal_ids: BTreeSet::new(),
             payload_hydration_requests: BTreeMap::new(),
             hydrated_payloads: BTreeMap::new(),
             signal_requests: Vec::new(),
@@ -582,6 +588,9 @@ impl RuntimeContext {
 
     pub(crate) fn take_signal_requests(&mut self) -> Vec<LiveSignalRequest> {
         std::mem::take(&mut self.signal_requests)
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Hands an inbox record to a live signal waiter and reports whether the
@@ -592,21 +601,16 @@ impl RuntimeContext {
     /// distinct delivery arrives.
     pub(crate) fn fulfill_signal_request(
         &mut self,
-        command_id: CommandId,
+        command_seq: CommandSeq,
         signal: Option<SignalInboxRecordForRuntime>,
     ) -> bool {
         let Some(signal) = signal else {
             return false;
         };
-        let consumed_by_task = self.commit.consume_signals.contains(&signal.signal_id);
-        let handed_to_other_waiter = self
-            .live_signals
-            .values()
-            .any(|live| live.signal_id == signal.signal_id);
-        if consumed_by_task || handed_to_other_waiter {
+        if !self.reserved_signal_ids.insert(signal.signal_id.clone()) {
             return false;
         }
-        self.live_signals.insert(command_id.seq, signal);
+        self.live_signals.insert(command_seq, signal);
         true
     }
 
@@ -1048,7 +1052,16 @@ impl RuntimeContext {
         self.indexes.consumed_signals.contains_key(&command_id.seq)
     }
 
-    fn request_signal(&mut self, command_id: &CommandId, signal_name: &SignalName) {
+    fn signal_request_pending(&self, command_id: &CommandId, slot: usize) -> bool {
+        matches!(self.signal_requests.get(slot), Some(Some(req)) if req.command_seq == command_id.seq)
+    }
+
+    fn request_signal(
+        &mut self,
+        command_id: &CommandId,
+        signal_name: &SignalName,
+        slot: &mut usize,
+    ) {
         // Requesting a live inbox record before replay is drained could hand
         // the waiter a fresh record while its recorded consumption still sits
         // in a not-yet-loaded chunk, consuming two records for one wait.
@@ -1064,15 +1077,12 @@ impl RuntimeContext {
         // the same input. Gating the read on the claim reason was measured
         // and rejected for that reason.
         // Cloned only when the request is new to this poll.
-        if !self
-            .signal_requests
-            .iter()
-            .any(|request| request.command_id.seq == command_id.seq)
-        {
-            self.signal_requests.push(LiveSignalRequest {
-                command_id: command_id.clone(),
+        if !self.signal_request_pending(command_id, *slot) {
+            *slot = self.signal_requests.len();
+            self.signal_requests.push(Some(LiveSignalRequest {
+                command_seq: command_id.seq,
                 signal_name: signal_name.clone(),
-            });
+            }));
         }
     }
 
@@ -1080,10 +1090,13 @@ impl RuntimeContext {
     /// when a select loser is cancelled so an already-fulfilled inbox record
     /// becomes available to other waiters instead of being blocked by the
     /// duplicate-delivery guard in `fulfill_signal_request`.
-    fn abandon_live_signal(&mut self, command_id: &CommandId) {
-        self.live_signals.remove(&command_id.seq);
-        self.signal_requests
-            .retain(|request| request.command_id.seq != command_id.seq);
+    fn abandon_live_signal(&mut self, command_id: &CommandId, slot: usize) {
+        if let Some(signal) = self.live_signals.remove(&command_id.seq) {
+            self.reserved_signal_ids.remove(&signal.signal_id);
+        }
+        if self.signal_request_pending(command_id, slot) {
+            self.signal_requests[slot] = None;
+        }
     }
 
     /// The activity options *before* the worker's task-queue fallback.
@@ -3555,6 +3568,7 @@ pub fn signal<T>(signal_name: impl Into<String>) -> SignalFuture<T> {
     SignalFuture {
         signal_name: SignalName::new(signal_name),
         state: SignalFutureState::Init,
+        request_slot: 0,
         _output: std::marker::PhantomData,
     }
 }
@@ -3562,6 +3576,10 @@ pub fn signal<T>(signal_name: impl Into<String>) -> SignalFuture<T> {
 pub struct SignalFuture<T> {
     signal_name: SignalName,
     state: SignalFutureState,
+    // Hint only. The worker drains requests between polls, and cached
+    // futures can outlive the whole task. Always check the command before
+    // reusing or clearing a slot, even when the position is still valid.
+    request_slot: usize,
     _output: std::marker::PhantomData<T>,
 }
 
@@ -3616,7 +3634,7 @@ where
         if let SignalFutureState::Waiting(command_id) = &self.state {
             with_context(|runtime| {
                 runtime.commit.delete_waits.push(signal_wait_id(command_id));
-                runtime.abandon_live_signal(command_id);
+                runtime.abandon_live_signal(command_id, self.request_slot);
             });
         }
     }
@@ -3694,12 +3712,12 @@ where
             return Poll::Ready(crate::decode_payload::<T>(&signal.payload));
         }
 
-        runtime.request_signal(command_id, &self.signal_name);
+        runtime.request_signal(command_id, &self.signal_name, &mut self.request_slot);
         runtime.request_more_history_if_available();
         Poll::Pending
     }
 
-    fn register_wait(&self, runtime: &mut RuntimeContext, command_id: &CommandId) {
+    fn register_wait(&mut self, runtime: &mut RuntimeContext, command_id: &CommandId) {
         runtime.commit.upsert_waits.push(WaitRecord {
             wait_id: signal_wait_id(command_id),
             run_id: runtime.run_id.clone(),
@@ -3708,7 +3726,7 @@ where
             key: self.signal_name.0.clone(),
             ready_at: None,
         });
-        runtime.request_signal(command_id, &self.signal_name);
+        runtime.request_signal(command_id, &self.signal_name, &mut self.request_slot);
     }
 }
 
@@ -4156,6 +4174,70 @@ mod tests {
 
     fn workflow_context(run_id: &str) -> RuntimeContext {
         runtime_with_history(RunId::new(run_id), Vec::new())
+    }
+
+    #[test]
+    fn signal_requests_follow_poll_order_across_withdrawal_and_repoll() {
+        let mut runtime = workflow_context("run/order");
+        let ids: Vec<_> = (0..24).map(|_| runtime.next_command_id()).collect();
+        let mut slots = [0; 24];
+        let name = SignalName::new("same");
+        // Poll order can differ from command order. Compare the batch to
+        // the simple ordered model across repeated polls and withdrawals.
+        let mut expected = Vec::new();
+        for round in 0..4 {
+            for step in 0..48 {
+                let index = (step * 13 + round * 5) % ids.len();
+                let id = &ids[index];
+                if (step + round) % 5 == 0 {
+                    runtime.abandon_live_signal(id, slots[index]);
+                    expected.retain(|seq| *seq != id.seq);
+                } else {
+                    runtime.request_signal(id, &name, &mut slots[index]);
+                    if !expected.contains(&id.seq) {
+                        expected.push(id.seq);
+                    }
+                }
+            }
+            let batch = runtime.take_signal_requests();
+            assert_eq!(
+                batch.iter().map(|r| r.command_seq).collect::<Vec<_>>(),
+                expected,
+            );
+            assert!(runtime.take_signal_requests().is_empty());
+            expected.clear();
+        }
+    }
+
+    #[test]
+    fn signal_delivery_stays_reserved_through_hydration_and_consumption() {
+        let mut runtime = workflow_context("run/reserve");
+        let first = runtime.next_command_id();
+        let second = runtime.next_command_id();
+        let inline = payload(&17_u64);
+        let record = SignalInboxRecordForRuntime {
+            signal_id: SignalId::new("id"),
+            signal_name: SignalName::new("gate"),
+            payload: inline.to_blob_ref("test://gate".to_owned()).unwrap(),
+        };
+        assert!(runtime.fulfill_signal_request(first.seq, Some(record.clone())));
+        assert!(runtime.take_live_signal(&first).is_none());
+        assert!(!runtime.fulfill_signal_request(second.seq, Some(record.clone())));
+        let hydration = runtime.take_payload_hydration_requests().pop().unwrap();
+        runtime
+            .fulfill_payload_hydration(hydration, inline)
+            .unwrap();
+        // A select loser gives up its reservation. A consumed delivery
+        // remains unavailable even if the waiter is later withdrawn.
+        runtime.abandon_live_signal(&first, 0);
+        assert!(runtime.fulfill_signal_request(second.seq, Some(record.clone())));
+        assert!(matches!(
+            signal::<u64>("gate").poll_waiting(&mut runtime, &second),
+            Poll::Ready(Ok(17))
+        ));
+        runtime.abandon_live_signal(&second, 0);
+        assert!(!runtime.fulfill_signal_request(first.seq, Some(record)));
+        assert_eq!(runtime.commit.consume_signals, [SignalId::new("id")]);
     }
 
     fn activity_context() -> ActivityRuntimeContext {

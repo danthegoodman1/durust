@@ -1444,6 +1444,15 @@ async fn same_signal_twice_workflow(_: UnitInput) -> durust::Result<String> {
     Ok(format!("{first}:{second}"))
 }
 
+#[durust::workflow(name = "tests.wide-signal-race", version = 1)]
+async fn wide_signal_race(_: UnitInput) -> durust::Result<(usize, u64, u64, u64)> {
+    let branches = (0..97).map(|i| durust::signal::<u64>(format!("gate-{i}")));
+    let winner = durust::select_all(branches).await?;
+    let released = durust::signal::<u64>("gate-95").await?;
+    let next = durust::signal::<u64>("gate-4").await?;
+    Ok((winner.branch_index, winner.value, released, next))
+}
+
 #[durust::workflow(name = "tests.same-signal-join", version = 1)]
 async fn same_signal_join_workflow(_: UnitInput) -> durust::Result<String> {
     let (first, second) = durust::join!(
@@ -3440,6 +3449,74 @@ fn consumed_signal_ids(history: &[durust::provider::HistoryEvent]) -> Vec<durust
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn wide_signal_race_withdraws_losers_and_replays_the_same_deliveries() {
+    block_on(async {
+        for cold in [false, true] {
+            let backend = RecordingBackend::new(MemoryBackend::new()).without_claim_prefetch();
+            let client = Client::new(backend.clone());
+            let id = client
+                .start_workflow::<wide_signal_race>("wf/race", "workflows", unit())
+                .await
+                .unwrap();
+            let build = || {
+                Worker::builder(backend.clone())
+                    .workflow_task_queue("workflows")
+                    .register_workflow(wide_signal_race)
+                    .history_chunk_events(1)
+                    .build()
+            };
+            let mut worker = build();
+            // Both offers arrive in one poll. Branch order breaks the tie.
+            for (name, signal_id, value) in [("gate-95", "late", 95_u64), ("gate-4", "early", 4)] {
+                client
+                    .signal_workflow("wf/race", name, signal_id, value)
+                    .await
+                    .unwrap();
+            }
+            assert!(worker.run_workflow_once().await.unwrap());
+            let requests = backend.signal_batch_requests();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[0].requests.len(), 97);
+            for (batch, name) in requests[1..].iter().zip(["gate-95", "gate-4"]) {
+                assert_eq!(batch.requests.len(), 1, "withdrawn waiter reached provider");
+                assert_eq!(batch.requests[0].signal_name.0, name);
+            }
+            // Neither an abandoned waiter nor a duplicate can wake this run.
+            client
+                .signal_workflow("wf/race", "gate-94", "unused", 94_u64)
+                .await
+                .unwrap();
+            client
+                .signal_workflow("wf/race", "gate-4", "early", 999_u64)
+                .await
+                .unwrap();
+            assert!(!worker.run_workflow_once().await.unwrap());
+            if cold {
+                worker = build();
+            }
+            client
+                .signal_workflow("wf/race", "gate-4", "fresh", 44_u64)
+                .await
+                .unwrap();
+            assert!(worker.run_workflow_once().await.unwrap());
+            let history = stream_all(&backend.inner, &id).await;
+            assert_eq!(
+                consumed_signal_ids(&history),
+                ["early", "late", "fresh"].map(durust::SignalId::new)
+            );
+            let HistoryEventData::WorkflowCompleted { result } = &history.last().unwrap().data
+            else {
+                panic!("signal race failed to resume, cold={cold}");
+            };
+            assert_eq!(
+                durust::decode_payload::<(usize, u64, u64, u64)>(result).unwrap(),
+                (4, 4, 95, 44)
+            );
+        }
+    });
 }
 
 // One live delivery must satisfy at most one waiter: signal consumption only
