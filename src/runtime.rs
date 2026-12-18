@@ -229,6 +229,9 @@ pub(crate) struct RuntimeContext {
     // The vector preserves poll order. A loser clears its own slot so a
     // wide select never shifts the remaining requests once per loser.
     signal_requests: Vec<Option<LiveSignalRequest>>,
+    // The commit keeps first-cancellation order. Multiple branches may
+    // refer to the same handle, so membership is separate from that order.
+    cancelled_commands: BTreeSet<CommandId>,
     commit: crate::WorkflowTaskCommit,
 }
 
@@ -536,6 +539,7 @@ impl RuntimeContext {
             payload_hydration_requests: BTreeMap::new(),
             hydrated_payloads: BTreeMap::new(),
             signal_requests: Vec::new(),
+            cancelled_commands: BTreeSet::new(),
             commit: crate::WorkflowTaskCommit::default(),
         }
     }
@@ -656,12 +660,7 @@ impl RuntimeContext {
     }
 
     fn cancel_command(&mut self, command_id: CommandId) {
-        if !self
-            .commit
-            .cancel_commands
-            .iter()
-            .any(|existing| existing == &command_id)
-        {
+        if self.cancelled_commands.insert(command_id.clone()) {
             self.commit.cancel_commands.push(command_id);
         }
     }
@@ -4174,6 +4173,23 @@ mod tests {
 
     fn workflow_context(run_id: &str) -> RuntimeContext {
         runtime_with_history(RunId::new(run_id), Vec::new())
+    }
+
+    #[test]
+    fn repeated_cancellations_keep_first_occurrence_order_and_full_identity() {
+        let mut runtime = workflow_context("run/cancel");
+        let mut ids: Vec<_> = (0..64).map(|_| runtime.next_command_id()).collect();
+        // A foreign command must still reach the provider's ownership check.
+        ids.push(command_id(&RunId::new("other"), 1));
+        let mut expected = Vec::new();
+        for step in 0..3 * ids.len() {
+            let id = &ids[(step * 17) % ids.len()];
+            if !expected.contains(id) {
+                expected.push(id.clone());
+            }
+            runtime.cancel_command(id.clone());
+        }
+        assert_eq!(runtime.into_commit().0.cancel_commands, expected);
     }
 
     #[test]
