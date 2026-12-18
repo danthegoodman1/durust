@@ -3215,9 +3215,7 @@ impl PostgresBackend {
         .await?;
         delete_wait_rows_tx(tx, schema, [(&claim.run_id, batch.delete_waits.as_slice())]).await?;
 
-        for command_id in batch.cancel_commands {
-            cancel_command_operational_state_tx(self, tx, schema, &command_id).await?;
-        }
+        cancel_commands_tx(self, tx, schema, &batch.cancel_commands).await?;
 
         if let Some(payload) = query_projection {
             let payload_blob = rmp_serde::to_vec_named(&payload)
@@ -6526,26 +6524,62 @@ async fn close_child_batch_tx(
     Ok(child_run_ids)
 }
 
-async fn cancel_command_operational_state_tx(
+// The caller has locked the run, checked command ownership and inserted
+// this commit's tasks and maps. No concurrent commit can add a descriptor
+// to this run. Only actual maps need a locked state read and engine step.
+async fn cancel_commands_tx(
+    backend: &PostgresBackend,
+    tx: &Transaction<'_>,
+    schema: &str,
+    commands: &[CommandId],
+) -> Result<()> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let activity_ids = commands
+        .iter()
+        .map(|id| ActivityId::new(id).0)
+        .collect::<Vec<_>>();
+    let keys = commands.iter().map(map_command_key).collect::<Vec<_>>();
+    let rows = tx
+        .query_cached(
+            &format!(
+                "with cancelled as (
+                 update {schema}.activity_tasks
+                 set completed = true, claim_token = null,
+                     heartbeat_deadline_at_ms = null, implicit_heartbeat_ms = null
+                 where activity_id = any($1::text[])
+             )
+             select map_command_id from {schema}.activity_maps
+             where map_command_id = any($2::text[])
+             union all
+             select map_command_id from {schema}.child_workflow_maps
+             where map_command_id = any($2::text[])"
+            ),
+            &[&activity_ids, &keys],
+        )
+        .await
+        .map_err(postgres_error)?;
+    if !rows.is_empty() {
+        let maps = rows
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<BTreeSet<_>>();
+        for (id, key) in commands.iter().zip(keys) {
+            if maps.contains(&key) {
+                cancel_map_command_tx(backend, tx, schema, id).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cancel_map_command_tx(
     backend: &PostgresBackend,
     tx: &Transaction<'_>,
     schema: &str,
     command_id: &CommandId,
 ) -> Result<()> {
-    let activity_id = ActivityId::new(command_id);
-    tx.execute_cached(
-        &format!(
-            "update {schema}.activity_tasks
-             set completed = true,
-                 claim_token = null,
-                 heartbeat_deadline_at_ms = null,
-                 implicit_heartbeat_ms = null
-             where activity_id = $1"
-        ),
-        &[&activity_id.0],
-    )
-    .await
-    .map_err(postgres_error)?;
     // A cancelled map is a terminal map: the engine's `ParentCancelled`
     // transition tombstones its pending work and closes the descriptor, so
     // this path cannot drift from the fail-fast one.
@@ -6904,56 +6938,9 @@ async fn insert_history_event_rows(
     Ok(())
 }
 
-/// Which commits the set-based batch path can take, and — for `cancel_commands`
-/// specifically — why the bail is left as it is.
-///
-/// **The decision is to leave it. The first version of this comment justified
-/// that with a claim that was false, and the correction is the useful part.**
-///
-/// The claim was that Rust has no cost that grows with database size on this
-/// path, every statement being a primary-key lookup, unlike TypeScript's
-/// `canUseSqlNativeWorkflowCommit`, whose fallback rebuilds normalized state
-/// over whole tables (9.5x at 10 runs, 42x at 200, recorded at
-/// `packages/postgres/src/index.ts:5467`). Two statements *are* primary-key
-/// lookups — `activity_map_state_tx` and `child_workflow_map_state_tx` both key
-/// on `map_command_id`, a `primary key` column. But when the cancelled command
-/// **is** a live child-workflow map, they return `Some` and
-/// `cancel_child_workflow_map_children_tx` runs, and that query finds children
-/// by `parent_run_id`/`parent_command_seq`. Until `idx_workflow_instances_parent`
-/// was added next to the other indexes above, no index covered those columns
-/// and it was a sequential scan of every workflow instance: measured 0.246 ms
-/// at 1k rows, 1.210 ms at 10k, 8.637 ms at 100k, `Rows Removed by Filter`
-/// tracking the table. Linear, on a hot path, and shared with the fail-fast map
-/// effect applier — so it was never specific to cancellation.
-///
-/// The benchmark that produced the ratios below **did not reach that branch**:
-/// its cancels named a command sequence that no map had ever used, so both
-/// descriptor lookups missed and the children query never ran. What those
-/// numbers measure is therefore the fixed cost of dropping one commit off the
-/// set-based path onto the scalar one, which is real and is the common case,
-/// but they were not evidence about scaling and the earlier version of this
-/// comment presented them as if they were. They read flat across a 3,000-row
-/// change because at that size the scan is a fraction of a millisecond against
-/// a ~1.8 ms batch — below the noise, not absent.
-///
-/// The measurement that stands, batches of 32 commits, medians of 10 timed
-/// batches after 4 warmup rounds, interleaved A/B in one process:
-///
-/// - every commit carrying a cancel: 19.0x / 20.5x / 18.7x at 0 extra runs and
-///   19.2x / 18.1x / 21.1x at 3000;
-/// - one cancel in 32, which is what a losing `select` branch produces:
-///   1.63x / 1.67x / 1.70x at 0 and 1.63x / 1.68x / 1.65x at 3000.
-///
-/// So a losing-select cancel costs about one extra scalar commit, ~1.1 ms
-/// against a ~1.8 ms batch. The bail stays for two reasons. Narrowing it to
-/// admit plain-activity cancels would not remove the children query, because
-/// that query runs whenever the cancelled command really is a map, on this path
-/// and on the fail-fast one alike — the growth was never the bail's to fix, and
-/// the index is what fixes it. And narrowing needs a lookup to tell an activity
-/// id from a map descriptor id, which the commit alone cannot do, placing it on
-/// the hottest path in the provider where a wrong answer silently skips a map
-/// cancellation. Revisit if a workload appears where most commits in a batch
-/// carry cancels; there the 19x figure applies, not the 1.65x one.
+/// Cancellations stay on the per-commit path. A command can name a map,
+/// whose engine effects and child cancellations must share its savepoint.
+/// Within that commit, cancel_commands_tx batches ordinary activity updates.
 fn postgres_simple_batch_commit_eligible(commit: &WorkflowTaskCommit) -> bool {
     let has_terminal_event = postgres_simple_batch_commit_has_terminal_event(commit);
     commit.schedule_activity_maps.is_empty()

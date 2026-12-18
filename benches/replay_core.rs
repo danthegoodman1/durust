@@ -1106,9 +1106,10 @@ fn postgres_provider_hot_paths(c: &mut Criterion) {
         });
     });
 
-    for (name, count) in [
-        ("workflow_task_append_commit_postgres", 1),
-        ("workflow_task_append_commit_256_postgres", 256),
+    for (name, count, cancel) in [
+        ("workflow_task_append_commit_postgres", 1, false),
+        ("workflow_task_append_commit_256_postgres", 256, false),
+        ("workflow_task_schedule_and_cancel_256_postgres", 256, true),
     ] {
         group.bench_function(name, |b| {
             let database_url = database_url.clone();
@@ -1118,7 +1119,16 @@ fn postgres_provider_hot_paths(c: &mut Criterion) {
                     "commit",
                     iters,
                     |fixture, iteration| {
-                        setup_postgres_claimed_workflow_for_commit(fixture, iteration, count)
+                        let (claimed, mut commit) =
+                            setup_postgres_claimed_workflow_for_commit(fixture, iteration, count);
+                        if cancel {
+                            commit.cancel_commands = commit
+                                .schedule_activities
+                                .iter()
+                                .map(|task| task.command_id.clone())
+                                .collect();
+                        }
+                        (claimed, commit)
                     },
                     |fixture, values| {
                         fixture.runtime.block_on(async {

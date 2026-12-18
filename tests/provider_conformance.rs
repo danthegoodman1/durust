@@ -7875,6 +7875,8 @@ where
             "sha256:cancel-command-options".to_owned(),
         ),
     };
+    let mut other = scheduled.clone();
+    other.command_id = durust::provider::command_id(&run_id, 3);
     let claimed = backend
         .claim_workflow_task(
             WorkerId::new("cancel-command-scheduler"),
@@ -7901,6 +7903,7 @@ where
                             ),
                         },
                     )),
+                    NewHistoryEvent::new(HistoryEventData::ActivityScheduled(other.clone())),
                 ],
                 upsert_waits: vec![durust::provider::WaitRecord {
                     wait_id: durust::WaitId::new(format!(
@@ -7913,9 +7916,10 @@ where
                     key: "timer".to_owned(),
                     ready_at: Some(durust::TimestampMs(10)),
                 }],
-                schedule_activities: vec![durust::provider::ActivityTask::from_scheduled(
-                    &scheduled,
-                )],
+                schedule_activities: vec![
+                    durust::provider::ActivityTask::from_scheduled(&scheduled),
+                    durust::provider::ActivityTask::from_scheduled(&other),
+                ],
                 ..WorkflowTaskCommit::default()
             },
         )
@@ -7951,12 +7955,12 @@ where
         .await
         .unwrap()
         .expect("timer-ready workflow task");
-    assert_eq!(claimed.replay_target_event_id, EventId(4));
+    assert_eq!(claimed.replay_target_event_id, EventId(5));
     let outcome = backend
         .commit_workflow_task(
             claimed.claim,
             WorkflowTaskCommit {
-                cancel_commands: vec![activity_command],
+                cancel_commands: vec![other.command_id, activity_command.clone(), activity_command],
                 ..WorkflowTaskCommit::default()
             },
         )
@@ -7964,6 +7968,21 @@ where
         .unwrap();
     assert!(outcome.0 > 0);
 
+    assert!(
+        backend
+            .claim_activity_task(
+                WorkerId::new("check-pending-cancel"),
+                ClaimActivityOptions {
+                    namespace: Namespace::default(),
+                    task_queue: TaskQueue::new("activities"),
+                    registered_activity_names: vec![ActivityName::new("conformance.echo")],
+                    lease_duration: Duration::from_secs(30),
+                },
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     let late_completion = backend
         .complete_activity(CompleteActivityRequest {
             claim: claimed_activity.claim,
@@ -10363,7 +10382,11 @@ where
         .commit_workflow_task(
             ready.claim,
             WorkflowTaskCommit {
-                cancel_commands: vec![map_command_id.clone()],
+                cancel_commands: vec![
+                    durust::provider::command_id(&parent_run_id, 99),
+                    map_command_id.clone(),
+                    map_command_id.clone(),
+                ],
                 ..WorkflowTaskCommit::default()
             },
         )
