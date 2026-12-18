@@ -82,6 +82,9 @@ Implemented:
 - [Wide signal waits](evidence/0012-signal-scaling.md) measure cached
   `select_all` races and `join_all` over pre-buffered deliveries. The
   workload verifier follows history pages through the terminal event.
+- [Memory backend scaling](evidence/0012-memory-scaling.md) covers ready
+  queues, cancellation of losing activities, timer scans with signal
+  waiters, map refills, and verified mixed and child-map workloads.
 - `durust-benchmark-compare`, a strict benchmark comparator that reads one
   candidate JSON file and one baseline JSON file, requires `correct=true`,
   validates comparable dimensions before comparing throughput, and fails when
