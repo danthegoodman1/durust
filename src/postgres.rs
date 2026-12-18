@@ -832,6 +832,14 @@ impl PostgresBackend {
                     where completed = false
                       and claim_token is null;
 
+                -- Terminal cleanup targets the owning run, across all queues.
+                create index if not exists idx_activity_tasks_run
+                    on {schema}.activity_tasks(run_id);
+                create index if not exists idx_activity_maps_run
+                    on {schema}.activity_maps(run_id);
+                create index if not exists idx_child_workflow_maps_run
+                    on {schema}.child_workflow_maps(run_id);
+
                 insert into {schema}.meta(key, value)
                 values ('schema_version', {POSTGRES_SCHEMA_VERSION})
                 on conflict(key) do update set value = excluded.value;
@@ -5683,77 +5691,42 @@ async fn cleanup_runs_operational_state_tx(
     if run_ids.is_empty() {
         return Ok(());
     }
-    let run_id_values = run_ids
-        .iter()
-        .map(|run_id| run_id.0.clone())
-        .collect::<Vec<_>>();
-    tx.execute_cached(
-        &format!("delete from {schema}.active_waits where run_id = any($1::text[])"),
-        &[&run_id_values],
-    )
-    .await
-    .map_err(postgres_error)?;
-    tx.execute_cached(
-        &format!("delete from {schema}.activity_tasks where run_id = any($1::text[])"),
-        &[&run_id_values],
-    )
-    .await
-    .map_err(postgres_error)?;
-    tx.execute_cached(
-        &format!("delete from {schema}.map_input_pages where map_command_id in (
-            select map_command_id from {schema}.activity_maps where run_id = any($1::text[])
-            union all select map_command_id from {schema}.child_workflow_maps where run_id = any($1::text[]))"),
-        &[&run_id_values],
-    ).await.map_err(postgres_error)?;
+    let run_id_values = run_ids.iter().map(|id| id.0.as_str()).collect::<Vec<_>>();
+    // The caller holds the run locks. Each table is modified once. The
+    // RETURNING rows carry descriptor identity to the page and result
+    // deletes without relying on the execution order of sibling statements.
     tx.execute_cached(
         &format!(
-            "delete from {schema}.activity_map_results
-             where map_command_id in (
-                 select map_command_id from {schema}.activity_maps
-                 where run_id = any($1::text[])
-             )"
+            "with removed_waits as (
+                 delete from {schema}.active_waits where run_id = any($1::text[])
+             ), removed_tasks as (
+                 delete from {schema}.activity_tasks where run_id = any($1::text[])
+             ), activity_maps as (
+                 delete from {schema}.activity_maps where run_id = any($1::text[])
+                 returning map_command_id
+             ), child_maps as (
+                 delete from {schema}.child_workflow_maps where run_id = any($1::text[])
+                 returning map_command_id
+             ), removed_pages as (
+                 delete from {schema}.map_input_pages where map_command_id in (
+                     select map_command_id from activity_maps
+                     union all select map_command_id from child_maps
+                 )
+             ), removed_activity_results as (
+                 delete from {schema}.activity_map_results
+                 where map_command_id in (select map_command_id from activity_maps)
+             ), removed_child_results as (
+                 delete from {schema}.child_workflow_map_results
+                 where map_command_id in (select map_command_id from child_maps)
+             )
+             delete from {schema}.signals s using {schema}.workflow_instances i
+             where $2 and i.run_id = any($1::text[]) and s.namespace = i.namespace
+               and s.workflow_id = i.workflow_id and s.consumed = true"
         ),
-        &[&run_id_values],
+        &[&run_id_values, &cleanup.deletes_consumed_signals()],
     )
     .await
     .map_err(postgres_error)?;
-    tx.execute_cached(
-        &format!("delete from {schema}.activity_maps where run_id = any($1::text[])"),
-        &[&run_id_values],
-    )
-    .await
-    .map_err(postgres_error)?;
-    tx.execute_cached(
-        &format!(
-            "delete from {schema}.child_workflow_map_results
-             where map_command_id in (
-                 select map_command_id from {schema}.child_workflow_maps
-                 where run_id = any($1::text[])
-             )"
-        ),
-        &[&run_id_values],
-    )
-    .await
-    .map_err(postgres_error)?;
-    tx.execute_cached(
-        &format!("delete from {schema}.child_workflow_maps where run_id = any($1::text[])"),
-        &[&run_id_values],
-    )
-    .await
-    .map_err(postgres_error)?;
-    if cleanup.deletes_consumed_signals() {
-        // Unconsumed deliveries stay readable through the inbox after the run
-        // closes; only the consumed dedup rows go.
-        tx.execute_cached(
-            &format!(
-                "delete from {schema}.signals s using {schema}.workflow_instances i
-                 where i.run_id = any($1::text[]) and s.namespace=i.namespace and s.workflow_id=i.workflow_id and s.consumed = true"
-            ),
-            &[&run_id_values],
-        )
-        .await
-        .map_err(postgres_error)?;
-    }
     Ok(())
 }
 

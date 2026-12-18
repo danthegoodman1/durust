@@ -5715,6 +5715,84 @@ fn a_vanished_child_start_is_an_error_naming_the_child() {
 }
 
 #[test]
+fn postgres_cleanup_uses_run_indexes_and_removes_only_owned_map_data() {
+    block_on_tokio(async {
+        let Some(url) = postgres_url_or_skip("Postgres indexed cleanup") else {
+            return;
+        };
+        let backend = PostgresBackend::connect_with_config(
+            PostgresBackendConfig::new(url).schema(test_schema("indexed_cleanup")),
+        )
+        .await
+        .unwrap();
+        let schema = backend.schema_sql();
+        let mut client = backend.client().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.batch_execute(&format!(
+            "insert into {schema}.activity_tasks
+                (activity_id, namespace, run_id, activity_name, task_queue, task, completed)
+             select 'task-'||i, 'default', 'run-'||i, 'a', 'q', ''::bytea, false
+             from generate_series(1, 4000) i;
+             analyze {schema}.activity_tasks;"
+        ))
+        .await
+        .unwrap();
+        for (kind, column) in [("activity", "result"), ("child_workflow", "outcome")] {
+            tx.batch_execute(&format!(
+                "insert into {schema}.{kind}_maps
+                    (map_command_id, namespace, run_id, command_seq, task, item_count,
+                     next_ordinal, in_flight, completed)
+                 select '{kind}-'||i, 'default', 'run-'||i, 1, ''::bytea, 2, 2, 1, false
+                 from generate_series(1, 4000) i;
+                 insert into {schema}.{kind}_map_results(map_command_id, item_ordinal, {column})
+                 select map_command_id, 0, ''::bytea from {schema}.{kind}_maps;
+                 insert into {schema}.map_input_pages
+                 select map_command_id, 0, 2, ''::bytea from {schema}.{kind}_maps;
+                 analyze {schema}.{kind}_maps;"
+            ))
+            .await
+            .unwrap();
+        }
+        let runs = [RunId::new("run-7"), RunId::new("run-83")];
+        for table in ["activity_tasks", "activity_maps", "child_workflow_maps"] {
+            let plan = tx
+                .query(
+                    &format!("explain delete from {schema}.{table} where run_id = any($1::text[])"),
+                    &[&vec!["run-7", "run-83"]],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.get::<_, String>(0))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(plan.contains(&format!("idx_{table}_run")), "{plan}");
+        }
+        cleanup_runs_operational_state_tx(&tx, &schema, &runs, TerminalCleanup::Closed)
+            .await
+            .unwrap();
+        for (table, key, expected) in [
+            ("activity_tasks", "run_id", 3998),
+            ("activity_maps", "run_id", 3998),
+            ("child_workflow_maps", "run_id", 3998),
+            ("activity_map_results", "map_command_id", 3998),
+            ("child_workflow_map_results", "map_command_id", 3998),
+            ("map_input_pages", "map_command_id", 7996),
+        ] {
+            let row = tx.query_one(
+                &format!("select count(*), count(*) filter (where {key} ~ '-(7|83)$') from {schema}.{table}"),
+                &[],
+            ).await.unwrap();
+            assert_eq!(row.get::<_, i64>(0), expected, "{table}");
+            assert_eq!(row.get::<_, i64>(1), 0, "{table}");
+        }
+        tx.rollback().await.unwrap();
+        drop(client);
+        backend.drop_schema().await.unwrap();
+    });
+}
+
+#[test]
 fn postgres_child_map_child_lookup_is_served_by_an_index_when_configured() {
     block_on_tokio(async {
         let Some(url) = postgres_url_or_skip("Postgres parent-index plan test") else {

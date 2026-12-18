@@ -1147,6 +1147,41 @@ fn postgres_provider_hot_paths(c: &mut Criterion) {
         });
     }
 
+    group.bench_function("terminal_commit_with_16384_pending_activities", |b| {
+        let fixture = setup_postgres_backend(database_url.clone(), "terminal");
+        let (busy, backlog) = setup_postgres_claimed_workflow_for_commit(&fixture, 0, 16_384);
+        fixture
+            .runtime
+            .block_on(fixture.backend.commit_workflow_task(busy.claim, backlog))
+            .unwrap();
+        let mut ordinal = 0;
+        b.iter_custom(|iters| {
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..iters {
+                ordinal += 1;
+                start_postgres_workflow(&fixture, "close", ordinal);
+                let task = claim_postgres_workflow_task(&fixture, "closing-worker");
+                let commit = WorkflowTaskCommit {
+                    append_events: vec![NewHistoryEvent::new(
+                        HistoryEventData::WorkflowCompleted {
+                            result: durust::encode_payload(&()).unwrap(),
+                        },
+                    )],
+                    ..WorkflowTaskCommit::default()
+                };
+                let start = Instant::now();
+                let tail = fixture
+                    .runtime
+                    .block_on(fixture.backend.commit_workflow_task(task.claim, commit))
+                    .unwrap();
+                elapsed += start.elapsed();
+                assert_eq!(tail, EventId(2));
+            }
+            elapsed
+        });
+        finish_postgres_bench(fixture);
+    });
+
     group.bench_function("history_stream_postgres", |b| {
         let database_url = database_url.clone();
         b.iter_custom(|iters| {
