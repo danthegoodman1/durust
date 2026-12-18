@@ -705,6 +705,31 @@ enum PreparedWorkflowTaskOutcome {
     Deferred,
 }
 
+type WorkflowPreparation<F> = (
+    crate::WorkflowTaskClaim,
+    Pin<Box<futures::future::MaybeDone<F>>>,
+);
+
+// A sibling read can hold the last connection needed by a commit or
+// release. Give the write first poll, then keep those reads moving on
+// every wake. MaybeDone keeps each result in its original claim slot.
+async fn write_while_preparing<T, F: Future>(
+    write: impl Future<Output = T>,
+    pending: &mut [WorkflowPreparation<F>],
+) -> T {
+    let mut write = std::pin::pin!(write);
+    futures::future::poll_fn(|cx| {
+        if let Poll::Ready(result) = write.as_mut().poll(cx) {
+            return Poll::Ready(result);
+        }
+        for (_, future) in pending.iter_mut() {
+            let _ = future.as_mut().poll(cx);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 struct PreparedWorkflowTask {
     run_id: RunId,
     claim: crate::WorkflowTaskClaim,
@@ -2371,26 +2396,24 @@ where
             .map(|task| {
                 let cached = self.remove_cached_workflow(&task.run_id);
                 let claim = task.claim.clone();
-                (
-                    claim,
-                    Box::pin(shared.prepare_claimed_workflow_task(task, cached, Some(now))),
-                )
+                let prepare = shared.prepare_claimed_workflow_task(task, cached, Some(now));
+                (claim, Box::pin(futures::future::maybe_done(prepare)))
             })
             .collect::<Vec<_>>();
         let mut committed = 0usize;
         let chunk_size = shared.workflow_task_concurrency.commit_batch_size.max(1);
         while !in_flight.is_empty() {
-            // Poll distinct runs once each in claim order. Ready work commits
-            // before another recovery quantum; waiting for the entire batch
-            // would hold cached wakes behind arbitrarily long cold histories.
+            // Drain in claim order, including any preparations that finished
+            // during a write. A partial batch never waits for cold replay.
             let outcomes = futures::future::poll_fn(|cx| {
                 let mut ready = Vec::new();
-                in_flight.retain_mut(|(_, future)| match future.as_mut().poll(cx) {
-                    Poll::Ready(outcome) => {
-                        ready.push(outcome);
-                        false
-                    }
-                    Poll::Pending => true,
+                in_flight.retain_mut(|(_, future)| {
+                    let _ = future.as_mut().poll(cx);
+                    let Some(outcome) = future.as_mut().take_output() else {
+                        return true;
+                    };
+                    ready.push(outcome);
+                    false
                 });
                 if ready.is_empty() {
                     Poll::Pending
@@ -2427,22 +2450,36 @@ where
                         commit: std::mem::take(&mut task.commit),
                     })
                     .collect::<Vec<_>>();
-                let results = match self
+                let write = self
                     .shared
                     .backend
-                    .commit_workflow_tasks(crate::WorkflowTaskCommitBatch { commits })
-                    .await
-                {
+                    .commit_workflow_tasks(crate::WorkflowTaskCommitBatch { commits });
+                let results = match write_while_preparing(write, &mut in_flight).await {
                     Ok(results) => results,
                     Err(err) => {
-                        // No remaining task in this pass may commit after a
-                        // wholesale RPC failure. Dropping a pending preparation
-                        // does not execute its async error funnel: release those
-                        // claims explicitly as well as all prepared neighbors.
+                        // Drop all reads before releases compete for their
+                        // connections. Deferred and failed preparations have
+                        // already released their own claims.
+                        let outstanding = in_flight
+                            .drain(..)
+                            .filter_map(|(claim, mut future)| match future.as_mut().take_output() {
+                                None | Some(Ok(PreparedWorkflowTaskOutcome::Prepared(_))) => {
+                                    Some(claim)
+                                }
+                                Some(Ok(PreparedWorkflowTaskOutcome::Deferred)) => {
+                                    deferred += 1;
+                                    None
+                                }
+                                Some(Err(err)) => {
+                                    record_workflow_task_error(&mut pass_error, &mut failed, err);
+                                    None
+                                }
+                            })
+                            .collect::<Vec<_>>();
                         for claim in prepared[start..]
                             .iter()
                             .map(|task| &task.claim)
-                            .chain(in_flight.iter().map(|(claim, _)| claim))
+                            .chain(&outstanding)
                         {
                             if let Err(err) = self
                                 .shared
@@ -2452,7 +2489,6 @@ where
                                 record_workflow_task_error(&mut pass_error, &mut failed, err);
                             }
                         }
-                        in_flight.clear();
                         break;
                     }
                 };
@@ -2460,11 +2496,10 @@ where
                     let last_event_id = match result.result {
                         Ok(new_tail_event_id) => new_tail_event_id,
                         Err(err) => {
-                            if let Err(err) = self
+                            let release = self
                                 .shared
-                                .release_failed_workflow_task(task.claim.clone(), err)
-                                .await
-                            {
+                                .release_failed_workflow_task(task.claim.clone(), err);
+                            if let Err(err) = write_while_preparing(release, &mut in_flight).await {
                                 record_workflow_task_error(&mut pass_error, &mut failed, err);
                             }
                             continue;

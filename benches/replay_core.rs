@@ -914,6 +914,60 @@ fn postgres_provider_hot_paths(c: &mut Criterion) {
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(5));
 
+    group.bench_function("workflow_batch_under_pool_pressure", |b| {
+        // One run can commit immediately. Its 15 neighbors need signal
+        // reads through the same eight connections as the commit.
+        const BATCH: usize = 16;
+        b.iter_custom(|iters| {
+            let fixture = setup_postgres_backend(database_url.clone(), "pressure");
+            let elapsed = fixture.runtime.block_on(async {
+                let client = Client::new(fixture.backend.clone());
+                let mut worker = Worker::builder(fixture.backend.clone())
+                    .workflow_task_queue("workflows")
+                    .register_workflow(child_double)
+                    .register_workflow(select_signal_timer)
+                    .max_concurrent_workflow_tasks(BATCH)
+                    .workflow_task_prefetch_limit(BATCH)
+                    .workflow_task_commit_batch_size(BATCH)
+                    .build();
+                let mut elapsed = Duration::ZERO;
+                for i in 0..iters {
+                    client
+                        .start_workflow::<child_double>(
+                            format!("ready/{i}"),
+                            "workflows",
+                            bench_input(5),
+                        )
+                        .await
+                        .unwrap();
+                    for j in 1..BATCH {
+                        client
+                            .start_workflow::<select_signal_timer>(
+                                format!("waiting/{i}/{j}"),
+                                "workflows",
+                                bench_input(60_000),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    let start = Instant::now();
+                    let committed = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        worker.run_workflow_batch_once(),
+                    )
+                    .await
+                    .expect("workflow batch stalled with pending reads")
+                    .unwrap();
+                    elapsed += start.elapsed();
+                    assert_eq!(committed, BATCH);
+                }
+                elapsed
+            });
+            finish_postgres_bench(fixture);
+            elapsed
+        });
+    });
+
     group.bench_function("workflow_task_claim_postgres", |b| {
         let database_url = database_url.clone();
         b.iter_custom(|iters| {

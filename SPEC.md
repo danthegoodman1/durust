@@ -994,9 +994,13 @@ No new provider API is required. Existing fencing rejects the task if ownership
 changes during replay. Admission saturation and provider backpressure still
 release the task with delayed visibility. Cached workflow wakes use their
 existing tail and are not blocked behind cold replay saturation. Within a claimed
-batch, the worker polls preparations in claim order and commits ready tasks in
-bounded batches before resuming pending recoveries; a partially filled commit
-batch does not wait for cold replay to finish.
+batch, the worker polls preparations in claim order and submits ready tasks in
+bounded batches without waiting for cold replay to finish. A commit or claim
+release gets the first poll. While it is pending, preparations keep making
+progress so they can return shared provider resources. Prepared results stay
+in their claim slots until the current commit has settled. If the entire
+commit fails, the worker cancels the remaining reads before releasing any
+outstanding claims.
 
 Provider implementations own physical protection for the storage system:
 

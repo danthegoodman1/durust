@@ -75,6 +75,10 @@ Implemented:
   from entering Rust `Worker::run` to the final workflow commit for a chain
   of three activities. The Criterion group covers SQLite and Postgres with
   the default polling intervals and a single worker serving both queues.
+- [Batched commits under pool pressure](evidence/0012-batch-progress.md)
+  cover pending preparations that hold connections while a ready task
+  needs one to commit. The tests cover blocked commits and claim releases.
+  Measurements cover Postgres pools of 1, 8 and 40 connections.
 - `durust-benchmark-compare`, a strict benchmark comparator that reads one
   candidate JSON file and one baseline JSON file, requires `correct=true`,
   validates comparable dimensions before comparing throughput, and fails when
