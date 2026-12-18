@@ -534,6 +534,9 @@ where
     max_cached_workflows: usize,
     run_timer_maintenance: bool,
     loop_config: WorkerLoopConfig,
+    // Local hints only. A woken loop must still claim through the provider.
+    workflow_ready: tokio::sync::Notify,
+    activity_ready: tokio::sync::Notify,
     metrics: WorkerMetricsState,
     event_sink: Option<WorkerEventSink>,
 }
@@ -706,6 +709,7 @@ struct PreparedWorkflowTask {
     run_id: RunId,
     claim: crate::WorkflowTaskClaim,
     commit: WorkflowTaskCommit,
+    wakes_activity_loop: bool,
     future: Pin<Box<dyn Future<Output = Result<crate::PayloadRef>> + Send>>,
     runtime_appended_tail: EventId,
     next_command_seq: u64,
@@ -822,14 +826,13 @@ where
     /// end state and is deliberately not built here, because there is no fatal
     /// condition yet for a deterministic test to exercise it against.
     ///
-    /// Connection-pool sizing: each loop keeps at most one backend call in
-    /// flight, so a running worker demands three pooled connections in steady
-    /// state, plus one per activity that heartbeats while others run
-    /// (heartbeats are issued by activity code, concurrently with the activity
-    /// loop's own call). Size the pool at three or more per worker, or at
-    /// `3 + max_concurrent_activities` if activities heartbeat. Below three the
-    /// loops queue against each other and the activity loop can delay workflow
-    /// commits — the coupling this split exists to remove.
+    /// Idle loops listen for publications by their peers as well as provider
+    /// readiness. A notification only prompts a fresh claim. Work published
+    /// by other workers still depends on the provider and the polling deadline.
+    ///
+    /// When sizing the provider pool, account for concurrent task preparation,
+    /// payload hydration, activity heartbeats and the other workers sharing
+    /// the pool. A single workflow loop can issue multiple reads at once.
     pub async fn run(&mut self) -> Result<()> {
         let Worker {
             shared,
@@ -1003,19 +1006,24 @@ where
         state: &mut WorkflowState,
         shutdown: &WorkerShutdown,
     ) -> Result<()> {
-        self.run_task_loop(shutdown, WorkerLoop::Workflow, async || {
-            let mut worker = WorkflowWorker {
-                shared: self,
-                state: &mut *state,
-            };
-            let stage = worker.run_workflow_stage_once().await?;
-            // Drained rather than reported: the local activities a workflow
-            // stage ran were already counted where they finished. Taking them
-            // keeps the counter from growing across a run, and makes "the stage
-            // did something" true when the only thing it did was drain them.
-            let local_activities = worker.take_completed_local_activity_tasks();
-            Ok(stage.consumed_a_claim() || local_activities > 0)
-        })
+        self.run_task_loop(
+            shutdown,
+            WorkerLoop::Workflow,
+            &self.workflow_ready,
+            async || {
+                let mut worker = WorkflowWorker {
+                    shared: self,
+                    state: &mut *state,
+                };
+                let stage = worker.run_workflow_stage_once().await?;
+                // Drained rather than reported: the local activities a workflow
+                // stage ran were already counted where they finished. Taking them
+                // keeps the counter from growing across a run, and makes "the stage
+                // did something" true when the only thing it did was drain them.
+                let local_activities = worker.take_completed_local_activity_tasks();
+                Ok(stage.consumed_a_claim() || local_activities > 0)
+            },
+        )
         .await
     }
 
@@ -1023,9 +1031,12 @@ where
     // activity holds only this loop; workflow commits and maintenance keep
     // running beside it.
     async fn run_activity_loop(&self, shutdown: &WorkerShutdown) -> Result<()> {
-        self.run_task_loop(shutdown, WorkerLoop::Activity, async || {
-            Ok(self.run_activity_batch_once().await? > 0)
-        })
+        self.run_task_loop(
+            shutdown,
+            WorkerLoop::Activity,
+            &self.activity_ready,
+            async || Ok(self.run_activity_batch_once().await? > 0),
+        )
         .await
     }
 
@@ -1043,6 +1054,7 @@ where
         &self,
         shutdown: &WorkerShutdown,
         worker_loop: WorkerLoop,
+        ready: &tokio::sync::Notify,
         mut step: F,
     ) -> Result<()>
     where
@@ -1055,6 +1067,11 @@ where
             if shutdown.is_requested() {
                 return Ok(());
             }
+            // Snapshot before claiming. notify_waiters reaches this future
+            // even if the other loop publishes while an empty claim is in
+            // flight. A productive step drops its snapshot and claims again,
+            // so a burst leaves no spare permits after the queue drains.
+            let published = ready.notified();
             match step().await {
                 Ok(progressed) => {
                     error_backoff = self.loop_config.error_backoff;
@@ -1073,7 +1090,9 @@ where
                     // reaching either one discharges the progress-yield debt.
                     passes_since_yield = 0;
                     self.metrics.idle_waits.fetch_add(1, Ordering::Relaxed);
-                    if self.wait_for_ready_or_shutdown(shutdown, idle_wait).await
+                    if self
+                        .wait_for_ready_or_shutdown(shutdown, idle_wait, published)
+                        .await
                         == LoopWait::ShutdownRequested
                     {
                         return Ok(());
@@ -1201,6 +1220,7 @@ where
         &self,
         shutdown: &WorkerShutdown,
         max_wait: Duration,
+        published: impl Future<Output = ()>,
     ) -> LoopWait {
         let wait = self.backend.wait_for_ready(WaitForReadyRequest {
             namespace: self.namespace.clone(),
@@ -1208,7 +1228,8 @@ where
             activity_task_queue: self.activity_task_queue.clone(),
             max_wait,
         });
-        wait_or_shutdown(shutdown, wait).await
+        let published = std::pin::pin!(published);
+        wait_or_shutdown(shutdown, futures::future::select(published, wait)).await
     }
 
     fn emit(&self, event: WorkerEvent<'_>) {
@@ -1256,7 +1277,16 @@ where
         self.emit(WorkerEvent::WorkflowTaskDeferred { run_id });
     }
 
-    fn record_workflow_task_committed(&self, run_id: &RunId) {
+    fn wake_workflow_loop(&self) {
+        if !self.registered_workflow_types.is_empty() {
+            self.workflow_ready.notify_waiters();
+        }
+    }
+
+    fn record_workflow_task_committed(&self, run_id: &RunId, wakes_activity_loop: bool) {
+        if wakes_activity_loop {
+            self.activity_ready.notify_waiters();
+        }
         self.metrics
             .workflow_tasks_committed
             .fetch_add(1, Ordering::Relaxed);
@@ -1284,7 +1314,7 @@ where
             .backend
             .commit_workflow_task(prepared.claim, prepared.commit)
             .await?;
-        self.record_workflow_task_committed(&run_id);
+        self.record_workflow_task_committed(&run_id, prepared.wakes_activity_loop);
         Ok(cache_entry_after_commit(
             terminal,
             runtime_appended_tail,
@@ -1500,7 +1530,11 @@ where
                 self.emit(WorkerEvent::ActivityTaskCompleted {
                     activity_id: &req.claim.activity_id,
                 });
-                self.backend.complete_activity(req).await?;
+                if let crate::CompleteActivityOutcome::Completed { .. } =
+                    self.backend.complete_activity(req).await?
+                {
+                    self.wake_workflow_loop();
+                }
             }
             ActivityFinish::Fail(req) => {
                 self.metrics
@@ -1510,7 +1544,11 @@ where
                     activity_id: &req.claim.activity_id,
                     failure: &req.failure,
                 });
-                self.backend.fail_activity(req).await?;
+                if let crate::FailActivityOutcome::Failed { .. } =
+                    self.backend.fail_activity(req).await?
+                {
+                    self.wake_workflow_loop();
+                }
             }
         }
         Ok(())
@@ -1542,6 +1580,16 @@ where
                     .backend
                     .complete_activity_tasks(crate::CompleteActivityTasksRequest { completions })
                     .await?;
+                // A successful sibling is visible even when the first
+                // result is an error or another activity is still running.
+                if results.iter().any(|r| {
+                    matches!(
+                        r.result,
+                        Ok(crate::CompleteActivityOutcome::Completed { .. })
+                    )
+                }) {
+                    self.wake_workflow_loop();
+                }
                 for result in results {
                     result.result?;
                 }
@@ -1594,6 +1642,12 @@ where
                 activity_limit: 1024,
             })
             .await?;
+        if outcome.timers_fired > 0 || outcome.activities_timed_out > 0 {
+            self.wake_workflow_loop();
+        }
+        if outcome.activities_timed_out > 0 && !self.registered_activity_names.is_empty() {
+            self.activity_ready.notify_waiters();
+        }
         self.metrics.timers_fired.fetch_add(
             u64::try_from(outcome.timers_fired).unwrap_or(u64::MAX),
             Ordering::Relaxed,
@@ -1613,6 +1667,9 @@ where
                 limit: 1024,
             })
             .await?;
+        if outcome.dispatched > 0 {
+            self.wake_workflow_loop();
+        }
         self.metrics.child_workflow_starts_dispatched.fetch_add(
             u64::try_from(outcome.dispatched).unwrap_or(u64::MAX),
             Ordering::Relaxed,
@@ -2106,10 +2163,26 @@ where
                 .0
                 .saturating_add(u64::try_from(append_events.len()).unwrap_or(u64::MAX)),
         );
+        // The batch path moves the commit into the RPC. Keep just the hint
+        // until we know whether this particular item committed.
+        let matches = |queue: &TaskQueue, name: &crate::ActivityName| {
+            queue == &self.activity_task_queue && self.registry.activity(name).is_some()
+        };
+        let wakes_activity_loop = !terminal
+            && !self.registered_activity_names.is_empty()
+            && (commit
+                .schedule_activities
+                .iter()
+                .any(|t| matches(&t.task_queue, &t.activity_name))
+                || commit
+                    .schedule_activity_maps
+                    .iter()
+                    .any(|t| matches(&t.task_queue, &t.activity_name)));
         Ok(PreparedWorkflowTask {
             run_id: claimed.run_id,
             claim: claimed.claim,
             commit,
+            wakes_activity_loop,
             future,
             runtime_appended_tail,
             next_command_seq,
@@ -2398,7 +2471,8 @@ where
                         }
                     };
                     committed += 1;
-                    self.shared.record_workflow_task_committed(&task.run_id);
+                    self.shared
+                        .record_workflow_task_committed(&task.run_id, task.wakes_activity_loop);
                     let future = std::mem::replace(
                         &mut task.future,
                         Box::pin(std::future::ready(Err(Error::Backend(
@@ -3347,6 +3421,8 @@ where
                 max_cached_workflows: self.max_cached_workflows,
                 run_timer_maintenance: self.run_timer_maintenance,
                 loop_config,
+                workflow_ready: tokio::sync::Notify::new(),
+                activity_ready: tokio::sync::Notify::new(),
                 metrics: WorkerMetricsState::default(),
                 event_sink: self.event_sink,
             },

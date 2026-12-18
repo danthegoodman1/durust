@@ -71,6 +71,10 @@ Implemented:
   data is present and well-formed, and reports p50/p95/p99 plus throughput per
   benchmark. This is the first reusable reporting primitive for the phase 0012
   regression gate.
+- [Worker loop wakeups](evidence/0012-worker-wakeups.md) measure the time
+  from entering Rust `Worker::run` to the final workflow commit for a chain
+  of three activities. The Criterion group covers SQLite and Postgres with
+  the default polling intervals and a single worker serving both queues.
 - `durust-benchmark-compare`, a strict benchmark comparator that reads one
   candidate JSON file and one baseline JSON file, requires `correct=true`,
   validates comparable dimensions before comparing throughput, and fails when

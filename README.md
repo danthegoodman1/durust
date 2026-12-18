@@ -268,11 +268,15 @@ only when that default preserves the old semantics. Breaking input changes shoul
 use the normal Durust versioning tools rather than relying on replay to reinterpret
 old payloads.
 
-If an activity is registered locally on the workflow worker and
-`max_local_activities_per_workflow_task` has available slots, Durust executes
-that activity in the workflow worker process before remote workers can claim
-remaining queued work. Set the local limit to `0` to leave all activity tasks for
-remote workers polling the selected task queue.
+`Worker::run` wakes its activity loop when a workflow commit schedules work
+for a matching queue and registered activity. Activity outcomes wake the
+workflow loop. Each loop still claims work through the provider, and work
+published elsewhere still depends on provider notifications or polling.
+
+`max_local_activities_per_workflow_task` gives the workflow loop an extra
+chance to claim activities after a commit. Its default of zero leaves those
+claims to normal activity polling, including on the same worker. To run
+activities only on other workers, register them only there.
 
 Workflow code can set defaults for later activity calls:
 

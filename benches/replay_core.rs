@@ -22,9 +22,7 @@ use std::hint::black_box;
 #[cfg(feature = "postgres")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
-#[cfg(feature = "postgres")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const SQLITE_SINGLE_FILE_WORKFLOWS: usize = 1_000;
 const SQLITE_SINGLE_FILE_WORKERS: usize = 4;
@@ -58,6 +56,17 @@ async fn double_plus_one(input: BenchInput) -> durust::Result<u64> {
         .task_queue("activities")
         .await?;
     Ok(doubled + 1)
+}
+
+#[durust::workflow(name = "bench.activity-chain", version = 1)]
+async fn activity_chain(input: BenchInput) -> durust::Result<u64> {
+    let mut value = input.value;
+    for _ in 0..3 {
+        value = durust::call_activity!(double(BenchInput { value }))
+            .task_queue("activities")
+            .await?;
+    }
+    Ok(value)
 }
 
 #[durust::workflow(name = "bench.large-payload-then-timer", version = 1)]
@@ -314,6 +323,98 @@ fn workflow_task_schedule(c: &mut Criterion) {
             BatchSize::SmallInput,
         );
     });
+}
+
+// Exercise the actual idle waits in Worker::run. The deterministic pass
+// driver never parks, so its throughput cannot expose delays between loops.
+async fn measure_activity_chain<B: DurableBackend>(backend: &B, iterations: u64) -> Duration {
+    let mut elapsed = Duration::ZERO;
+    let client = Client::new(backend.clone());
+    for i in 0..iterations {
+        let run_id = client
+            .start_workflow::<activity_chain>(format!("chain/{i}"), "workflows", bench_input(5))
+            .await
+            .unwrap();
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let done = std::sync::Mutex::new((0, Some(sent)));
+        let mut worker = Worker::builder(backend.clone())
+            .workflow_task_queue("workflows")
+            .activity_task_queue("activities")
+            .register_workflow(activity_chain)
+            .register_activity(double)
+            .on_event(move |event| {
+                if let durust::WorkerEvent::WorkflowTaskCommitted { .. } = event {
+                    let mut state = done.lock().unwrap();
+                    state.0 += 1;
+                    if state.0 == 4 {
+                        state.1.take().unwrap().send(()).unwrap();
+                    }
+                }
+            })
+            .build();
+        let shutdown = worker.shutdown_handle();
+        let start = Instant::now();
+        let (result, latency) = tokio::time::timeout(
+            Duration::from_secs(15),
+            futures::future::join(worker.run(), async {
+                received.await.unwrap();
+                let latency = start.elapsed();
+                shutdown.shutdown();
+                latency
+            }),
+        )
+        .await
+        .expect("activity chain stalled");
+        result.unwrap();
+        elapsed += latency;
+        assert_eq!(worker.metrics().activity_tasks_completed, 3);
+        let history = backend
+            .stream_history(durust::provider::StreamHistoryRequest {
+                run_id,
+                after_event_id: EventId::ZERO,
+                up_to_event_id: EventId(9),
+                max_events: 9,
+                max_bytes: usize::MAX,
+            })
+            .await
+            .unwrap();
+        assert_eq!(history.events.len(), 8);
+        let HistoryEventData::WorkflowCompleted { result } = &history.events[7].data else {
+            panic!("chain did not complete");
+        };
+        assert_eq!(durust::decode_payload::<u64>(result).unwrap(), 40);
+    }
+    elapsed
+}
+
+fn worker_run_activity_chain(c: &mut Criterion) {
+    let mut group = c.benchmark_group("worker_run_activity_chain");
+    group.sample_size(10);
+    group.sampling_mode(criterion::SamplingMode::Flat);
+    group.bench_function("sqlite", |b| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        b.iter_custom(|iterations| {
+            let (_dir, backend) = sqlite_backend();
+            runtime.block_on(measure_activity_chain(&backend, iterations))
+        });
+    });
+    #[cfg(feature = "postgres")]
+    if let Some(url) = postgres_benchmark_url() {
+        group.bench_function("postgres", |b| {
+            b.iter_custom(|iterations| {
+                let fixture = setup_postgres_backend(url.clone(), "chain");
+                let elapsed = fixture
+                    .runtime
+                    .block_on(measure_activity_chain(&fixture.backend, iterations));
+                finish_postgres_bench(fixture);
+                elapsed
+            });
+        });
+    }
+    group.finish();
 }
 
 fn workflow_task_claim(c: &mut Criterion) {
@@ -3612,6 +3713,7 @@ fn paged_map_refill(c: &mut Criterion) {
 criterion_group!(
     benches,
     paged_map_refill,
+    worker_run_activity_chain,
     workflow_task_schedule,
     workflow_task_claim,
     workflow_task_append_commit,

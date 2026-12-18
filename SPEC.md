@@ -799,8 +799,12 @@ let shutdown = worker.shutdown_handle();
 worker.run().await?;
 ```
 
-`Worker::run` loops full work passes and parks in the provider's
-`wait_for_ready` while idle; `shutdown.shutdown()` stops it gracefully.
+`Worker::run` drives workflow, activity and maintenance loops independently.
+Idle task loops wait for provider readiness, a publication by another loop
+on the same worker, or the polling deadline. Local hints coalesce and only
+trigger a fresh claim. They cannot grant a lease, interrupt error backoff
+or change maintenance pacing. External work still relies on provider
+readiness and bounded polling. `shutdown.shutdown()` stops the worker gracefully.
 `WorkerBuilder::run` builds and runs in one step for workers that never need
 the `Worker` value itself.
 
@@ -880,7 +884,8 @@ also has the requested activity registered for the selected activity task queue
 and `max_local_activities_per_workflow_task` has available slots, it should
 execute locally after the workflow task commit. Otherwise the scheduled activity
 task remains available to remote workers polling that queue. Setting the local
-limit to `0` disables local activity preference and forces remote dispatch.
+limit to `0` disables the extra local pass. The independent activity loop
+can still claim work for its registered activities on that queue.
 
 Worker builder registration should fail before polling starts if two handlers register the same durable workflow identity or activity identity on the same worker. A worker that receives a task for an unregistered type should reject or release it without executing user code; provider conformance should ensure that such tasks can be claimed by a capable worker later.
 
