@@ -91,9 +91,17 @@ async fn join_four_activities(input: BenchInput) -> durust::Result<u64> {
 
 #[durust::workflow(name = "bench.select-all-activities", version = 1)]
 async fn select_all_activities(input: BenchInput) -> durust::Result<u64> {
-    let input = input.value;
+    race_activities(input.value, 4).await
+}
+
+#[durust::workflow(name = "bench.wide-activity-race", version = 1)]
+async fn wide_activity_race(input: BenchInput) -> durust::Result<u64> {
+    race_activities(10, input.value).await
+}
+
+async fn race_activities(input: u64, width: u64) -> durust::Result<u64> {
     let mut branches = Vec::new();
-    for offset in 0..4_u64 {
+    for offset in 0..width {
         let handle = durust::call_activity!(double(BenchInput {
             value: input + offset,
         }))
@@ -445,6 +453,100 @@ fn workflow_task_claim(c: &mut Criterion) {
     });
 }
 
+// Use a fresh backend for each drain. A single-task fixture hides scans
+// over closed runs, completed items and siblings of cancelled activities.
+fn memory_backlog(c: &mut Criterion) {
+    let mut group = c.benchmark_group("memory_backlog");
+    group.sample_size(10);
+    group.sampling_mode(criterion::SamplingMode::Flat);
+    for count in [128, 4096] {
+        group.throughput(Throughput::Elements(count));
+        group.bench_function(format!("workflows/{count}"), |b| {
+            b.iter_batched(
+                || {
+                    block_on(async {
+                        let backend = MemoryBackend::new();
+                        let client = Client::new(backend.clone());
+                        for i in 0..count {
+                            client
+                                .start_workflow::<double_plus_one>(
+                                    format!("drain/{i}"),
+                                    "workflows",
+                                    bench_input(i),
+                                )
+                                .await
+                                .unwrap();
+                        }
+                        backend
+                    })
+                },
+                |backend| {
+                    block_on(async {
+                        let result = durust::encode_payload(&20_u64).unwrap();
+                        let worker = WorkerId::new("drain");
+                        for _ in 0..count {
+                            let task = backend
+                                .claim_workflow_task(worker.clone(), claim_workflow_options())
+                                .await
+                                .unwrap()
+                                .expect("ready workflow");
+                            let event = HistoryEventData::WorkflowCompleted {
+                                result: result.clone(),
+                            };
+                            let tail = backend
+                                .commit_workflow_task(
+                                    task.claim,
+                                    WorkflowTaskCommit {
+                                        append_events: vec![NewHistoryEvent::new(event)],
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                                .unwrap();
+                            assert_eq!(tail, EventId(2));
+                        }
+                        assert!(
+                            backend
+                                .claim_workflow_task(worker, claim_workflow_options())
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        backend
+                    })
+                },
+                BatchSize::PerIteration,
+            );
+        });
+        group.bench_function(format!("activity_map/{count}"), |b| {
+            b.iter(|| block_on(run_paged_map(MemoryBackend::new(), 0, count as usize, 16)));
+        });
+        group.bench_function(format!("activity_race/{count}"), |b| {
+            b.iter_batched(
+                || setup_wide_activity_race(count),
+                |(mut worker, backend)| {
+                    block_on(async {
+                        assert!(worker.run_workflow_once().await.unwrap());
+                        assert!(
+                            backend
+                                .claim_activity_task(
+                                    WorkerId::new("loser"),
+                                    claim_activity_options("activities")
+                                )
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        (worker, backend)
+                    })
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+}
+
 fn workflow_task_append_commit(c: &mut Criterion) {
     c.bench_function("workflow_task_append_commit_memory", |b| {
         b.iter_batched(
@@ -733,20 +835,22 @@ fn select_all_activity_race(c: &mut Criterion) {
 fn child_start_dispatch(c: &mut Criterion) {
     c.bench_function("child_start_dispatch_memory", |b| {
         b.iter_batched(
-            setup_child_start_outbox,
-            |backend| {
-                block_on(async {
-                    let outcome = backend
-                        .dispatch_child_workflow_starts(
-                            durust::provider::DispatchChildWorkflowStartsRequest {
-                                namespace: Namespace::default(),
-                                limit: 16,
-                            },
-                        )
-                        .await
-                        .unwrap();
-                    assert_eq!(outcome.dispatched, 1);
-                });
+            || {
+                let (backend, worker, options) = setup_claimable_workflow();
+                let parent = block_on(backend.claim_workflow_task(worker, options))
+                    .unwrap()
+                    .unwrap();
+                let (parent, commit) = child_start_commit(parent, durust::WorkflowId::new("child"));
+                (backend, parent.claim, commit)
+            },
+            |(backend, claim, commit)| {
+                // The commit dispatches the child synchronously. The parent
+                // tail must include both the request and the start event.
+                assert_eq!(
+                    block_on(backend.commit_workflow_task(claim, commit)).unwrap(),
+                    EventId(3)
+                );
+                backend
             },
             BatchSize::SmallInput,
         );
@@ -2125,23 +2229,6 @@ fn child_fanout_sqlite_worker(backend: SqliteBackend) -> Worker<SqliteBackend> {
         .build()
 }
 
-fn setup_child_start_outbox() -> MemoryBackend {
-    block_on(async {
-        let backend = MemoryBackend::new();
-        let client = Client::new(backend.clone());
-        client
-            .start_workflow::<child_start>("bench/child-parent", "workflows", bench_input(42))
-            .await
-            .unwrap();
-        let mut worker = Worker::builder(backend.clone())
-            .workflow_task_queue("workflows")
-            .register_workflow(child_start)
-            .build();
-        assert!(worker.run_workflow_once().await.unwrap());
-        backend
-    })
-}
-
 fn setup_version_marker_replay() -> MemoryBackend {
     block_on(async {
         let backend = MemoryBackend::new();
@@ -2206,25 +2293,46 @@ fn setup_select_all_activity_race() -> (Worker<MemoryBackend>, MemoryBackend) {
             )
             .await
             .unwrap();
-        let mut worker = select_all_worker(backend.clone());
-        worker.run_workflow_once().await.unwrap();
-        let claimed = backend
-            .claim_activity_task(
-                WorkerId::new("bench-select-all-activity"),
-                claim_activity_options("activities"),
-            )
-            .await
-            .unwrap()
-            .expect("select_all activity");
-        backend
-            .complete_activity(CompleteActivityRequest {
-                claim: claimed.claim,
-                result: durust::encode_payload(&20_u64).unwrap(),
-            })
+        let worker = select_all_worker(backend.clone());
+        finish_first_activity(backend, worker).await
+    })
+}
+
+fn setup_wide_activity_race(width: u64) -> (Worker<MemoryBackend>, MemoryBackend) {
+    block_on(async {
+        let backend = MemoryBackend::new();
+        Client::new(backend.clone())
+            .start_workflow::<wide_activity_race>("race", "default", bench_input(width))
             .await
             .unwrap();
-        (worker, backend)
+        let worker = Worker::builder(backend.clone())
+            .register_workflow(wide_activity_race)
+            .build();
+        finish_first_activity(backend, worker).await
     })
+}
+
+async fn finish_first_activity(
+    backend: MemoryBackend,
+    mut worker: Worker<MemoryBackend>,
+) -> (Worker<MemoryBackend>, MemoryBackend) {
+    worker.run_workflow_once().await.unwrap();
+    let claimed = backend
+        .claim_activity_task(
+            WorkerId::new("bench-select-all-activity"),
+            claim_activity_options("activities"),
+        )
+        .await
+        .unwrap()
+        .expect("select_all activity");
+    backend
+        .complete_activity(CompleteActivityRequest {
+            claim: claimed.claim,
+            result: durust::encode_payload(&20_u64).unwrap(),
+        })
+        .await
+        .unwrap();
+    (worker, backend)
 }
 
 fn setup_claimed_projection_update() -> (MemoryBackend, ClaimedWorkflowTask, durust::PayloadRef) {
@@ -2782,7 +2890,8 @@ fn setup_materialized_child_workflow_map() -> (MemoryBackend, ClaimedWorkflowTas
             })
             .await
             .unwrap();
-        assert_eq!(dispatched.dispatched, 64);
+        // The scheduling commit has already dispatched all admitted items.
+        assert_eq!(dispatched.dispatched, 0);
         let child_claim = backend
             .claim_workflow_task(
                 WorkerId::new("bench-child-map-worker"),
@@ -3560,10 +3669,19 @@ fn setup_postgres_child_start(
 ) -> (ClaimedWorkflowTask, WorkflowTaskCommit) {
     start_postgres_workflow(fixture, "child_parent", iteration);
     let claimed = claim_postgres_workflow_task(fixture, "bench-postgres-child-worker");
+    child_start_commit(
+        claimed,
+        postgres_workflow_id("child_target", &fixture.schema, iteration),
+    )
+}
+
+fn child_start_commit(
+    claimed: ClaimedWorkflowTask,
+    workflow_id: durust::WorkflowId,
+) -> (ClaimedWorkflowTask, WorkflowTaskCommit) {
     let command_id = durust::provider::command_id(&claimed.run_id, 1);
     let input = durust::encode_payload(&10_u64).unwrap();
     let workflow_type = WorkflowType::new("bench.child-double", 1);
-    let workflow_id = postgres_workflow_id("child_target", &fixture.schema, iteration);
     let task_queue = TaskQueue::new("workflows");
     let requested = durust::provider::ChildWorkflowStartRequested {
         command_id: command_id.clone(),
@@ -3840,6 +3958,7 @@ criterion_group!(
     worker_run_activity_chain,
     workflow_task_schedule,
     workflow_task_claim,
+    memory_backlog,
     workflow_task_append_commit,
     cached_wake_poll,
     crash_replay,
