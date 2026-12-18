@@ -382,38 +382,50 @@ impl DerefMut for MemoryTransaction<'_> {
     }
 }
 
-// Wait IDs are opaque and globally fenced. Keep the same record in both
-// the timer scan order and a run-local range for signals and cleanup.
+// Wait IDs are opaque and globally fenced across both kinds. Partition the
+// ID index so timer scans never visit signal waits. The run index shares the
+// same records in cleanup order.
 #[derive(Clone, Default)]
 struct Waits {
-    by_id: Table<WaitId, WaitRecord>,
+    timers: Table<WaitId, WaitRecord>,
+    signals: Table<WaitId, WaitRecord>,
     by_run: Table<(RunId, WaitId), WaitRecord>,
 }
 
 impl Waits {
     fn upsert(&mut self, owner: &RunId, wait: WaitRecord) {
-        if wait.run_id != *owner
-            || wait.command_id.run_id != *owner
-            || self
-                .by_id
-                .get(&wait.wait_id)
-                .is_some_and(|old| old.run_id != *owner)
-        {
+        if wait.run_id != *owner || wait.command_id.run_id != *owner {
             return;
+        }
+        let (current, other) = match wait.kind {
+            WaitKind::Timer => (&mut self.timers, &mut self.signals),
+            WaitKind::Signal => (&mut self.signals, &mut self.timers),
+        };
+        if let Some(old) = current
+            .get(&wait.wait_id)
+            .or_else(|| other.get(&wait.wait_id))
+        {
+            if old.run_id != *owner {
+                return;
+            }
+            if old.kind != wait.kind {
+                other.remove(&wait.wait_id);
+            }
         }
         let wait = Arc::new(wait);
         self.by_run.insert_shared(
             Arc::new((owner.clone(), wait.wait_id.clone())),
             wait.clone(),
         );
-        self.by_id
-            .insert_shared(Arc::new(wait.wait_id.clone()), wait);
+        current.insert_shared(Arc::new(wait.wait_id.clone()), wait);
     }
 
     fn remove(&mut self, owner: &RunId, id: &WaitId) {
-        if self.by_id.get(id).is_some_and(|wait| wait.run_id == *owner) {
-            self.by_id.remove(id);
-            self.by_run.remove(&(owner.clone(), id.clone()));
+        if let Some((_, wait)) = self.by_run.remove(&(owner.clone(), id.clone())) {
+            match wait.kind {
+                WaitKind::Timer => self.timers.remove(id),
+                WaitKind::Signal => self.signals.remove(id),
+            };
         }
     }
 
@@ -431,14 +443,9 @@ impl Waits {
         if self.by_run.spans_only(|(id, _), _| id == owner) {
             *self = Self::default();
         } else {
-            self.by_run.remove_group(
-                (owner.clone(), WaitId::new("")),
-                |(id, _), _| id == owner,
-                |(_, id), _| {
-                    self.by_id.remove(id);
-                    true
-                },
-            );
+            for wait in self.clone().for_run(owner) {
+                self.remove(owner, &wait.wait_id);
+            }
         }
     }
 }
@@ -1346,7 +1353,7 @@ impl DurableBackend for MemoryBackend {
             }
         }
         let signal_wait_ready = !state.pending_signals.is_empty()
-            && !state.waits.by_run.is_empty()
+            && !state.waits.signals.is_empty()
             && state.waits.for_run(&claim.run_id).any(|wait| {
                 wait.kind == WaitKind::Signal
                     && state
@@ -1490,7 +1497,7 @@ impl DurableBackend for MemoryBackend {
                 consumed: false,
             },
         );
-        let has_wait = !state.waits.by_run.is_empty()
+        let has_wait = !state.waits.signals.is_empty()
             && state
                 .waits
                 .for_run(&run_id)
@@ -1547,11 +1554,10 @@ impl DurableBackend for MemoryBackend {
         // counts candidates only.
         let due = state
             .waits
-            .by_id
+            .timers
             .iter()
             .filter(|(_, wait)| {
-                wait.kind == WaitKind::Timer
-                    && wait.ready_at.is_some_and(|ready_at| ready_at <= req.now)
+                wait.ready_at.is_some_and(|ready_at| ready_at <= req.now)
                     && state
                         .runs
                         .get(&wait.run_id)
@@ -4639,7 +4645,17 @@ mod tests {
                 wait.ready_at = Some(TimestampMs(10));
                 waits.upsert(owner, wait.clone());
             }
+            if i % 4 == 0 {
+                wait.kind = WaitKind::Signal;
+                wait.ready_at = None;
+                waits.upsert(owner, wait.clone());
+            }
             expected.insert(id.clone(), (owner, wait.kind.clone()));
+            wait.kind = if wait.kind == WaitKind::Timer {
+                WaitKind::Signal
+            } else {
+                WaitKind::Timer
+            };
             wait.run_id = other.clone();
             wait.command_id.run_id = other.clone();
             waits.upsert(other, wait);
@@ -4663,13 +4679,20 @@ mod tests {
             waits.clear_run(owner);
             expected.retain(|_, (run, _)| *run != owner);
             assert_eq!(waits.by_run.len(), expected.len());
-            assert!(
-                waits
-                    .by_id
-                    .iter()
-                    .map(|(id, w)| (id, &w.run_id, &w.kind))
-                    .eq(expected.iter().map(|(id, (run, k))| (id, *run, k)))
-            );
+            for (kind, index) in [
+                (WaitKind::Timer, &waits.timers),
+                (WaitKind::Signal, &waits.signals),
+            ] {
+                assert!(
+                    index
+                        .iter()
+                        .map(|(id, w)| (id, &w.run_id, &w.kind))
+                        .eq(expected
+                            .iter()
+                            .filter(|(_, (_, k))| *k == kind)
+                            .map(|(id, (run, k))| (id, *run, k)))
+                );
+            }
         }
     }
 

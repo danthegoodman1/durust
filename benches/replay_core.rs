@@ -1534,6 +1534,40 @@ fn timer_due_scan_wakeup(c: &mut Criterion) {
             BatchSize::SmallInput,
         );
     });
+
+    // The one timer stays in the future throughout the idle scans. Signal
+    // waiters on the same provider must not affect its deadline or budget.
+    let mut group = c.benchmark_group("idle_timer_scan_memory");
+    for width in [0, 128, 4096] {
+        group.bench_function(width.to_string(), |b| {
+            let backend = setup_due_timer();
+            if width > 0 {
+                block_on(async {
+                    Client::new(backend.clone())
+                        .start_workflow::<signal_race>("waiting", "default", bench_input(width))
+                        .await
+                        .unwrap();
+                    let mut worker = Worker::builder(backend.clone())
+                        .register_workflow(signal_race)
+                        .build();
+                    assert!(worker.run_workflow_once().await.unwrap());
+                });
+            }
+            let scan = |now| {
+                block_on(backend.fire_due_timers(FireDueTimersRequest {
+                    namespace: Namespace::default(),
+                    now: TimestampMs(now),
+                    limit: 1,
+                }))
+                .unwrap()
+                .fired
+            };
+            b.iter(|| assert_eq!(scan(9), 0));
+            assert_eq!(scan(10), 1);
+            assert_eq!(scan(10), 0);
+        });
+    }
+    group.finish();
 }
 
 #[durust::workflow(name = "bench.signal-race", version = 1)]
