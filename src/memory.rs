@@ -738,6 +738,16 @@ impl DurableBackend for MemoryBackend {
         )))
     }
 
+    fn hydrate_child_workflow_map_result_manifest(
+        &self,
+        payload: PayloadRef,
+    ) -> BoxFuture<'static, Result<PayloadRef>> {
+        let state = self.state.lock().expect("memory backend mutex poisoned");
+        Box::pin(ready(
+            hydrate_child_workflow_map_result_manifest_from_storage(&state, payload),
+        ))
+    }
+
     fn commit_workflow_task(
         &self,
         claim: WorkflowTaskClaim,

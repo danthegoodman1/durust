@@ -788,6 +788,27 @@ where
         })
     }
 
+    fn hydrate_child_workflow_map_result_manifest(
+        &self,
+        payload: durust::PayloadRef,
+    ) -> BoxFuture<'static, durust::Result<durust::PayloadRef>> {
+        let inner = self.inner.clone();
+        let metrics = self.metrics.clone();
+        Box::pin(async move {
+            let started = Instant::now();
+            let result = inner
+                .hydrate_child_workflow_map_result_manifest(payload)
+                .await;
+            metrics.record_operation(
+                "hydrate_child_workflow_map_result_manifest",
+                started.elapsed(),
+                success_item(&result),
+                result.is_ok(),
+            );
+            result
+        })
+    }
+
     fn commit_workflow_task(
         &self,
         claim: durust::provider::WorkflowTaskClaim,
@@ -4704,6 +4725,23 @@ mod tests {
         assert_eq!(result.counters.child_completions, 4);
         assert_eq!(result.mixed_actions, 32);
         assert_eq!(result.worker_stats.workflow_tasks, 32);
+    }
+
+    #[test]
+    fn child_map_workload_hydrates_offloaded_result_pages() {
+        let mut options = default_options();
+        options.backend = BenchmarkBackend::Memory;
+        options.mode = "child-map".to_owned();
+        options.workflows = 1;
+        options.workers = 1;
+        options.child_map_items = 128;
+        options.child_map_max_in_flight = 16;
+        let result = run_memory_benchmark(options).unwrap();
+        assert!(result.correct);
+        assert_eq!(result.completed_workflows, 1);
+        assert_eq!(result.worker_stats.workflow_tasks, 258);
+        let reads = &result.processing_backend_metrics.operations["hydrate_child_workflow_map_result_manifest"];
+        assert_eq!((reads.calls, reads.items), (1, 1));
     }
 
     #[test]

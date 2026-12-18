@@ -3538,6 +3538,25 @@ where
     complete_child_run_string(&backend, third, &large_payload("child-map-result-2")).await;
     complete_child_run_string(&backend, second, &large_payload("child-map-result-1")).await;
 
+    // Replay reads the stored manifest. Its pages and the results inside
+    // those pages can be offloaded independently of the root.
+    let raw = backend
+        .stream_history_for_replay(durust::provider::StreamHistoryRequest {
+            run_id: run_id.clone(),
+            after_event_id: EventId(2),
+            up_to_event_id: EventId(3),
+            max_events: 1,
+            max_bytes: usize::MAX,
+        })
+        .await
+        .unwrap();
+    let HistoryEventData::ChildWorkflowMapCompleted(stored) = &raw.events[0].data else {
+        panic!("expected stored child workflow map completion");
+    };
+    let replayed = backend
+        .hydrate_child_workflow_map_result_manifest(stored.result_manifest.clone())
+        .await
+        .unwrap();
     let history = stream_history(&backend, run_id.clone()).await;
     let HistoryEventData::ChildWorkflowMapScheduled(scheduled) = &history[1].data else {
         panic!("expected child workflow map scheduled event");
@@ -3557,6 +3576,11 @@ where
     let HistoryEventData::ChildWorkflowMapCompleted(completed) = &history[2].data else {
         panic!("expected child workflow map completed event");
     };
+    assert_eq!(
+        durust::provider::decode_child_workflow_map_success_refs(&replayed).unwrap(),
+        durust::provider::decode_child_workflow_map_success_refs(&completed.result_manifest)
+            .unwrap(),
+    );
     let results =
         durust::provider::decode_child_workflow_map_success_refs(&completed.result_manifest)
             .unwrap();
