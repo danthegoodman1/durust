@@ -1106,46 +1106,48 @@ fn postgres_provider_hot_paths(c: &mut Criterion) {
         });
     });
 
-    for (name, count, cancel) in [
-        ("workflow_task_append_commit_postgres", 1, false),
-        ("workflow_task_append_commit_256_postgres", 256, false),
-        ("workflow_task_schedule_and_cancel_256_postgres", 256, true),
-    ] {
-        group.bench_function(name, |b| {
-            let database_url = database_url.clone();
-            b.iter_custom(|iters| {
-                measure_postgres_bench(
-                    database_url.clone(),
-                    "commit",
-                    iters,
-                    |fixture, iteration| {
-                        let (claimed, mut commit) =
-                            setup_postgres_claimed_workflow_for_commit(fixture, iteration, count);
-                        if cancel {
-                            commit.cancel_commands = commit
-                                .schedule_activities
-                                .iter()
-                                .map(|task| task.command_id.clone())
-                                .collect();
+    let commit_activities = |b: &mut criterion::Bencher<'_>, count: u64, cancel: bool| {
+        b.iter_custom(|iters| {
+            measure_postgres_bench(
+                database_url.clone(),
+                "commit",
+                iters,
+                |fixture, iteration| {
+                    let (claimed, mut commit) =
+                        setup_postgres_claimed_workflow_for_commit(fixture, iteration, count);
+                    if cancel {
+                        commit.cancel_commands = commit
+                            .schedule_activities
+                            .iter()
+                            .map(|task| task.command_id.clone())
+                            .collect();
+                    }
+                    (claimed, commit)
+                },
+                |fixture, values| {
+                    fixture.runtime.block_on(async {
+                        for (claimed, batch) in values {
+                            let outcome = fixture
+                                .backend
+                                .commit_workflow_task(claimed.claim, batch)
+                                .await
+                                .unwrap();
+                            assert_eq!(outcome.0, 1 + count);
                         }
-                        (claimed, commit)
-                    },
-                    |fixture, values| {
-                        fixture.runtime.block_on(async {
-                            for (claimed, batch) in values {
-                                let outcome = fixture
-                                    .backend
-                                    .commit_workflow_task(claimed.claim, batch)
-                                    .await
-                                    .unwrap();
-                                assert_eq!(outcome.0, 1 + count);
-                            }
-                        });
-                    },
-                )
-            });
+                    });
+                },
+            )
         });
-    }
+    };
+    group.bench_function("workflow_task_append_commit_postgres", |b| {
+        commit_activities(b, 1, false)
+    });
+    group.bench_function("workflow_task_append_commit_256_postgres", |b| {
+        commit_activities(b, 256, false)
+    });
+    group.bench_function("workflow_task_schedule_and_cancel_256_postgres", |b| {
+        commit_activities(b, 256, true)
+    });
 
     group.bench_function("terminal_commit_with_16384_pending_activities", |b| {
         let fixture = setup_postgres_backend(database_url.clone(), "terminal");
@@ -1327,37 +1329,34 @@ fn postgres_provider_hot_paths(c: &mut Criterion) {
         });
     });
 
-    for (name, count) in [
-        ("timer_due_scan_wakeup_postgres", 1),
-        ("timer_due_scan_wakeup_64_postgres", 64),
-    ] {
-        group.bench_function(name, |b| {
-            b.iter_custom(|iters| {
-                measure_postgres_bench(
-                    database_url.clone(),
-                    "timer",
-                    iters,
-                    |fixture, iteration| setup_postgres_due_timers(fixture, iteration, count),
-                    |fixture, values| {
-                        fixture.runtime.block_on(async {
-                            for _ in values {
-                                let fired = fixture
-                                    .backend
-                                    .fire_due_timers(FireDueTimersRequest {
-                                        namespace: Namespace::default(),
-                                        now: TimestampMs(10),
-                                        limit: count,
-                                    })
-                                    .await
-                                    .unwrap();
-                                assert_eq!(fired.fired, count);
-                            }
-                        });
-                    },
-                )
-            });
+    let wake_timers = |b: &mut criterion::Bencher<'_>, count: usize| {
+        b.iter_custom(|iters| {
+            measure_postgres_bench(
+                database_url.clone(),
+                "timer",
+                iters,
+                |fixture, iteration| setup_postgres_due_timers(fixture, iteration, count),
+                |fixture, values| {
+                    fixture.runtime.block_on(async {
+                        for _ in values {
+                            let fired = fixture
+                                .backend
+                                .fire_due_timers(FireDueTimersRequest {
+                                    namespace: Namespace::default(),
+                                    now: TimestampMs(10),
+                                    limit: count,
+                                })
+                                .await
+                                .unwrap();
+                            assert_eq!(fired.fired, count);
+                        }
+                    });
+                },
+            )
         });
-    }
+    };
+    group.bench_function("timer_due_scan_wakeup_postgres", |b| wake_timers(b, 1));
+    group.bench_function("timer_due_scan_wakeup_64_postgres", |b| wake_timers(b, 64));
 
     group.bench_function("signal_send_consume_postgres", |b| {
         let database_url = database_url.clone();
