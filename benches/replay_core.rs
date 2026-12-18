@@ -453,6 +453,42 @@ fn workflow_task_claim(c: &mut Criterion) {
     });
 }
 
+fn workflow_task_append_commit(c: &mut Criterion) {
+    c.bench_function("workflow_task_append_commit_memory", |b| {
+        b.iter_batched(
+            setup_claimed_workflow_for_commit,
+            |state| {
+                block_on(async {
+                    let outcome = state
+                        .backend
+                        .commit_workflow_task(state.claimed.claim, state.batch)
+                        .await
+                        .unwrap();
+                    assert!(outcome.0 > 0);
+                });
+            },
+            BatchSize::SmallInput,
+        );
+    });
+
+    c.bench_function("workflow_task_append_commit_sqlite", |b| {
+        b.iter_batched(
+            setup_claimed_workflow_for_commit_sqlite,
+            |state| {
+                block_on(async {
+                    let outcome = state
+                        .backend
+                        .commit_workflow_task(state.claimed.claim, state.batch)
+                        .await
+                        .unwrap();
+                    assert!(outcome.0 > 0);
+                });
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 // Use a fresh backend for each drain. A single-task fixture hides scans
 // over closed runs, completed items and siblings of cancelled activities.
 fn memory_backlog(c: &mut Criterion) {
@@ -545,42 +581,6 @@ fn memory_backlog(c: &mut Criterion) {
         });
     }
     group.finish();
-}
-
-fn workflow_task_append_commit(c: &mut Criterion) {
-    c.bench_function("workflow_task_append_commit_memory", |b| {
-        b.iter_batched(
-            setup_claimed_workflow_for_commit,
-            |state| {
-                block_on(async {
-                    let outcome = state
-                        .backend
-                        .commit_workflow_task(state.claimed.claim, state.batch)
-                        .await
-                        .unwrap();
-                    assert!(outcome.0 > 0);
-                });
-            },
-            BatchSize::SmallInput,
-        );
-    });
-
-    c.bench_function("workflow_task_append_commit_sqlite", |b| {
-        b.iter_batched(
-            setup_claimed_workflow_for_commit_sqlite,
-            |state| {
-                block_on(async {
-                    let outcome = state
-                        .backend
-                        .commit_workflow_task(state.claimed.claim, state.batch)
-                        .await
-                        .unwrap();
-                    assert!(outcome.0 > 0);
-                });
-            },
-            BatchSize::SmallInput,
-        );
-    });
 }
 
 fn cached_wake_poll(c: &mut Criterion) {
@@ -3992,8 +3992,8 @@ criterion_group!(
     worker_run_activity_chain,
     workflow_task_schedule,
     workflow_task_claim,
-    memory_backlog,
     workflow_task_append_commit,
+    memory_backlog,
     cached_wake_poll,
     crash_replay,
     held_handle_wake,
