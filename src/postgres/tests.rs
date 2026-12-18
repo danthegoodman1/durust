@@ -5715,6 +5715,138 @@ fn a_vanished_child_start_is_an_error_naming_the_child() {
 }
 
 #[test]
+fn postgres_reversed_child_completions_lock_maps_in_key_order() {
+    block_on_tokio(async {
+        let Some(url) = postgres_url_or_skip("Postgres child map lock order") else {
+            return;
+        };
+        let backend = PostgresBackend::connect_with_config(
+            PostgresBackendConfig::new(url)
+                .schema(test_schema("map_order"))
+                .max_pool_size(2),
+        )
+        .await
+        .unwrap();
+        let schema = backend.schema_sql();
+        let mut commits = Vec::new();
+        for id in ["first", "second"] {
+            let parent = start_and_claim_for_test(&backend, id, "parents").await;
+            let task = ChildWorkflowMapTask {
+                map_command_id: crate::provider::command_id(&parent.run_id, 1),
+                workflow_type: WorkflowType::new("map-child", 1),
+                task_queue: crate::TaskQueue::new("children"),
+                input_manifest: crate::encode_activity_map_input_manifest(
+                    vec![crate::encode_payload(&1_u64).unwrap()],
+                    1,
+                )
+                .unwrap(),
+                result_manifest_name: format!("result/{id}"),
+                workflow_id_prefix: format!("child/{id}"),
+                max_in_flight: 1,
+                parent_close_policy: ParentClosePolicy::Abandon,
+                failure_mode: ChildWorkflowMapFailureMode::CollectAll,
+            };
+            backend
+                .commit_workflow_task(
+                    parent.claim,
+                    WorkflowTaskCommit {
+                        schedule_child_workflow_maps: vec![task.clone()],
+                        ..WorkflowTaskCommit::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let child = backend
+                .claim_workflow_task(
+                    WorkerId::new("children"),
+                    ClaimWorkflowTaskOptions {
+                        namespace: Namespace::default(),
+                        task_queue: task.task_queue,
+                        registered_workflow_types: vec![task.workflow_type],
+                        lease_duration: Duration::from_secs(30),
+                        shard_filter: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            commits.push(crate::WorkflowTaskCommitInput {
+                claim: child.claim,
+                commit: WorkflowTaskCommit {
+                    append_events: vec![crate::NewHistoryEvent::new(
+                        HistoryEventData::WorkflowCompleted {
+                            result: crate::encode_payload(&1_u64).unwrap(),
+                        },
+                    )],
+                    ..WorkflowTaskCommit::default()
+                },
+            });
+        }
+        commits.reverse();
+        let mut blocker = backend.client().await.unwrap();
+        // With a pool of two, the batch can only use this other connection.
+        let submit_pid: i32 = backend
+            .client()
+            .await
+            .unwrap()
+            .query_one("select pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let tx = blocker.transaction().await.unwrap();
+        let keys = tx.query(
+            &format!("select map_command_id from {schema}.child_workflow_maps order by map_command_id"),
+            &[],
+        ).await.unwrap().into_iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>();
+        assert_eq!(keys.len(), 2);
+        let lock = format!(
+            "select 1 from {schema}.child_workflow_maps where map_command_id = $1 for update nowait"
+        );
+        tx.query_one(&lock, &[&keys[0]]).await.unwrap();
+        // Hold the first key until the batch is actually waiting on us.
+        // Its first submitted child belongs to the other map. If the batch
+        // had locked that map first, NOWAIT below would fail.
+        let observe = async {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    let waiting: bool = tx
+                        .query_one(
+                            "select pg_backend_pid() = any(pg_blocking_pids($1))",
+                            &[&submit_pid],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    if waiting {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("child batch never waited on the first descriptor");
+            tx.query_one(&lock, &[&keys[1]]).await.unwrap();
+            tx.rollback().await.unwrap();
+        };
+        let submit = backend.commit_workflow_tasks(crate::WorkflowTaskCommitBatch { commits });
+        let (results, ()) = futures::join!(submit, observe);
+        let results = results.unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|row| row.result.is_ok()));
+        let completed: i64 = blocker
+            .query_one(
+                &format!("select count(*) from {schema}.child_workflow_maps where completed"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(completed, 2);
+        drop(blocker);
+        backend.drop_schema().await.unwrap();
+    });
+}
+
+#[test]
 fn postgres_cleanup_uses_run_indexes_and_removes_only_owned_map_data() {
     block_on_tokio(async {
         let Some(url) = postgres_url_or_skip("Postgres indexed cleanup") else {

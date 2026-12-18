@@ -2452,6 +2452,7 @@ impl PostgresBackend {
                             claim_tail_event_id
                      from {schema}.workflow_instances
                      where run_id = any($1::text[])
+                     order by run_id
                      for update"
                 ),
                 &[&run_id_values],
@@ -5828,6 +5829,25 @@ struct DirectChildTerminalNotification {
     terminal_event: HistoryEventData,
 }
 
+// Two workers can finish disjoint children of the same maps in opposite
+// orders. Acquire all descriptor locks first, then the parent rows, each in
+// database key order. Keep the existing order of engine steps and re-read
+// each descriptor after preceding siblings have changed its counters.
+async fn lock_child_maps_tx(tx: &Transaction<'_>, schema: &str, keys: &[String]) -> Result<()> {
+    tx.query_cached(
+        &format!(
+            "select map_command_id from {schema}.child_workflow_maps
+             where map_command_id = any($1::text[])
+             order by map_command_id
+             for update"
+        ),
+        &[&keys],
+    )
+    .await
+    .map_err(postgres_error)?;
+    Ok(())
+}
+
 async fn notify_parents_of_child_terminals_tx(
     backend: &PostgresBackend,
     tx: &Transaction<'_>,
@@ -5837,10 +5857,6 @@ async fn notify_parents_of_child_terminals_tx(
     if terminal_runs.is_empty() {
         return Ok(());
     }
-    let terminal_events = terminal_runs
-        .iter()
-        .map(|(run_id, event)| (run_id.clone(), event.clone()))
-        .collect::<BTreeMap<_, _>>();
     let run_ids = terminal_runs
         .iter()
         .map(|(run_id, _)| run_id.0.clone())
@@ -5857,10 +5873,16 @@ async fn notify_parents_of_child_terminals_tx(
         )
         .await
         .map_err(postgres_error)?;
+    // Lock order and SQL scan order must not decide the order of the
+    // notifications. Apply sibling outcomes in the submitted commit order.
+    let links = rows
+        .into_iter()
+        .map(|row| (row.get::<_, String>(0), row))
+        .collect::<BTreeMap<_, _>>();
+    let mut map_notifications = Vec::new();
     let mut direct_notifications = Vec::new();
-    for row in rows {
-        let child_run_id = RunId::new(row.get::<_, String>(0));
-        let Some(terminal_event) = terminal_events.get(&child_run_id).cloned() else {
+    for (child_run_id, terminal_event) in terminal_runs {
+        let Some(row) = links.get(&child_run_id.0) else {
             continue;
         };
         let parent_run_id: Option<String> = row.get(1);
@@ -5881,27 +5903,45 @@ async fn notify_parents_of_child_terminals_tx(
         if let Some(item_ordinal) =
             parent_child_map_ordinal.and_then(|ordinal| u64::try_from(ordinal).ok())
         {
-            let Some(outcome) = child_terminal_map_item_outcome(&terminal_event) else {
+            let Some(outcome) = child_terminal_map_item_outcome(terminal_event) else {
                 continue;
             };
-            complete_child_workflow_map_item_tx(
-                backend,
-                tx,
-                schema,
+            map_notifications.push((
                 ChildWorkflowMapItem {
                     map_command_id: command_id,
                     item_ordinal,
                 },
                 outcome,
-            )
-            .await?;
+            ));
             continue;
         }
         direct_notifications.push(DirectChildTerminalNotification {
             parent_run_id,
             command_id,
-            terminal_event,
+            terminal_event: terminal_event.clone(),
         });
+    }
+    if !map_notifications.is_empty() && map_notifications.len() + direct_notifications.len() > 1 {
+        let keys = map_notifications
+            .iter()
+            .map(|(item, _)| map_command_key(&item.map_command_id))
+            .collect::<BTreeSet<_>>();
+        if keys.len() > 1 || !direct_notifications.is_empty() {
+            lock_child_maps_tx(tx, schema, &keys.into_iter().collect::<Vec<_>>()).await?;
+            let parents = map_notifications
+                .iter()
+                .map(|(item, _)| &item.map_command_id.run_id)
+                .chain(direct_notifications.iter().map(|n| &n.parent_run_id))
+                .map(|id| id.0.clone())
+                .collect::<BTreeSet<_>>();
+            if parents.len() > 1 {
+                lock_workflow_tails_tx(tx, schema, &parents.into_iter().collect::<Vec<_>>())
+                    .await?;
+            }
+        }
+    }
+    for (item, outcome) in map_notifications {
+        complete_child_workflow_map_item_tx(backend, tx, schema, item, outcome).await?;
     }
     notify_direct_parents_of_child_terminals_tx(tx, schema, direct_notifications).await
 }
@@ -5930,6 +5970,7 @@ async fn notify_direct_parents_of_child_terminals_tx(
                 "select run_id, current_event_id, terminal
                  from {schema}.workflow_instances
                  where run_id = any($1::text[])
+                 order by run_id
                  for update"
             ),
             &[&parent_run_id_values],
