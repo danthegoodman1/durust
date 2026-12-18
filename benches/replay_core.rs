@@ -985,25 +985,30 @@ fn sqlite_single_file_mixed_throughput(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(10));
     group.throughput(Throughput::Elements(SQLITE_SINGLE_FILE_WORKFLOWS as u64));
     group.bench_function("drain_1000_mixed_workflows_4_workers", |b| {
-        b.iter_batched(
-            setup_sqlite_single_file_mixed_workflows,
-            |(_dir, backend)| {
+        b.iter_custom(|iterations| {
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..iterations {
+                let (_dir, backend) = sqlite_backend();
+                let runs = block_on(start_sqlite_mixed_workflows(
+                    &backend,
+                    SQLITE_SINGLE_FILE_WORKFLOWS,
+                ));
+                let start = Instant::now();
                 let stats =
                     drain_sqlite_workers_concurrently(backend.clone(), SQLITE_SINGLE_FILE_WORKERS);
                 assert_mixed_sqlite_stats(stats);
-                block_on(async {
-                    let mut idle_check = sqlite_mixed_worker(backend, SQLITE_SINGLE_FILE_WORKERS);
-                    let idle_stats = idle_check
-                        .run_until_idle_with(WorkerRunOptions {
-                            max_iterations: SQLITE_DRAIN_MAX_ITERATIONS,
-                        })
-                        .await
-                        .unwrap();
-                    assert_eq!(idle_stats, WorkerRunStats::default());
-                });
-            },
-            BatchSize::SmallInput,
-        );
+                let mut idle_check =
+                    sqlite_mixed_worker(backend.clone(), SQLITE_SINGLE_FILE_WORKERS);
+                let idle_stats = block_on(idle_check.run_until_idle_with(WorkerRunOptions {
+                    max_iterations: SQLITE_DRAIN_MAX_ITERATIONS,
+                }))
+                .unwrap();
+                assert_eq!(idle_stats, WorkerRunStats::default());
+                elapsed += start.elapsed();
+                block_on(verify_sqlite_mixed_workflows(&backend, runs));
+            }
+            elapsed
+        });
     });
     group.finish();
 }
@@ -3115,70 +3120,93 @@ fn large_payload_replay_worker(backend: MemoryBackend) -> Worker<MemoryBackend> 
         .build()
 }
 
-fn setup_sqlite_single_file_mixed_workflows() -> (tempfile::TempDir, SqliteBackend) {
-    block_on(async {
-        let (dir, backend) = sqlite_backend();
-        start_sqlite_mixed_workflows(&backend, SQLITE_SINGLE_FILE_WORKFLOWS).await;
-        (dir, backend)
-    })
-}
-
-async fn start_sqlite_mixed_workflows(backend: &SqliteBackend, workflows: usize) {
+async fn start_sqlite_mixed_workflows(
+    backend: &SqliteBackend,
+    workflows: usize,
+) -> Vec<durust::RunId> {
+    let mut runs = Vec::with_capacity(workflows);
     let client = Client::new(backend.clone());
     for index in 0..workflows {
         let input = index as u64;
-        match index % 5 {
-            0 => {
-                client
-                    .start_workflow::<double_plus_one>(
-                        format!("bench/sqlite-mixed/double/{index}"),
-                        "workflows",
-                        bench_input(input),
-                    )
-                    .await
-                    .unwrap();
-            }
-            1 => {
-                client
-                    .start_workflow::<join_all_activities>(
-                        format!("bench/sqlite-mixed/join-all/{index}"),
-                        "workflows",
-                        bench_input(input),
-                    )
-                    .await
-                    .unwrap();
-            }
-            2 => {
-                client
-                    .start_workflow::<select_all_activities>(
-                        format!("bench/sqlite-mixed/select-all/{index}"),
-                        "workflows",
-                        bench_input(input),
-                    )
-                    .await
-                    .unwrap();
-            }
-            3 => {
-                client
-                    .start_workflow::<child_start>(
-                        format!("bench/sqlite-mixed/child-start/{index}"),
-                        "workflows",
-                        bench_input(input),
-                    )
-                    .await
-                    .unwrap();
-            }
-            _ => {
-                client
-                    .start_workflow::<select_all_mixed>(
-                        format!("bench/sqlite-mixed/mixed/{index}"),
-                        "workflows",
-                        bench_input(input),
-                    )
-                    .await
-                    .unwrap();
-            }
+        let run = match index % 5 {
+            0 => client
+                .start_workflow::<double_plus_one>(
+                    format!("bench/sqlite-mixed/double/{index}"),
+                    "workflows",
+                    bench_input(input),
+                )
+                .await
+                .unwrap(),
+            1 => client
+                .start_workflow::<join_all_activities>(
+                    format!("bench/sqlite-mixed/join-all/{index}"),
+                    "workflows",
+                    bench_input(input),
+                )
+                .await
+                .unwrap(),
+            2 => client
+                .start_workflow::<select_all_activities>(
+                    format!("bench/sqlite-mixed/select-all/{index}"),
+                    "workflows",
+                    bench_input(input),
+                )
+                .await
+                .unwrap(),
+            3 => client
+                .start_workflow::<child_start>(
+                    format!("bench/sqlite-mixed/child-start/{index}"),
+                    "workflows",
+                    bench_input(input),
+                )
+                .await
+                .unwrap(),
+            _ => client
+                .start_workflow::<select_all_mixed>(
+                    format!("bench/sqlite-mixed/mixed/{index}"),
+                    "workflows",
+                    bench_input(input),
+                )
+                .await
+                .unwrap(),
         };
+        runs.push(run);
+    }
+    runs
+}
+
+// Dispatch may happen in the scheduling commit. Count the recorded starts
+// for both child-producing workflows, independent of which worker saw them.
+async fn verify_sqlite_mixed_workflows(backend: &SqliteBackend, runs: Vec<durust::RunId>) {
+    for (i, run_id) in runs.into_iter().enumerate() {
+        let history = backend
+            .stream_history_for_replay(durust::provider::StreamHistoryRequest {
+                run_id,
+                after_event_id: EventId::ZERO,
+                up_to_event_id: EventId(i64::MAX as u64),
+                max_events: 64,
+                max_bytes: usize::MAX,
+            })
+            .await
+            .unwrap();
+        assert!(!history.has_more);
+        assert!(
+            matches!(
+                history.events.last().map(|e| &e.data),
+                Some(HistoryEventData::WorkflowCompleted { .. })
+            ),
+            "mixed workflow {i} did not complete"
+        );
+        let starts = history
+            .events
+            .iter()
+            .filter(|e| matches!(e.data, HistoryEventData::ChildWorkflowStarted(_)))
+            .count();
+        assert_eq!(
+            starts,
+            usize::from(matches!(i % 5, 3 | 4)),
+            "child starts on workflow {i}"
+        );
     }
 }
 
@@ -3803,6 +3831,8 @@ fn setup_postgres_claimed_activity_map_workflow(
 
 fn add_worker_stats(mut left: WorkerRunStats, right: WorkerRunStats) -> WorkerRunStats {
     left.workflow_tasks += right.workflow_tasks;
+    left.workflow_tasks_failed += right.workflow_tasks_failed;
+    left.workflow_tasks_deferred += right.workflow_tasks_deferred;
     left.activity_tasks += right.activity_tasks;
     left.timers_fired += right.timers_fired;
     left.activities_timed_out += right.activities_timed_out;
@@ -3819,10 +3849,7 @@ fn assert_mixed_sqlite_stats(stats: WorkerRunStats) {
         stats.activity_tasks >= SQLITE_SINGLE_FILE_WORKFLOWS,
         "expected activity work from double and join_all workflows, got {stats:?}"
     );
-    assert!(
-        stats.child_workflow_starts_dispatched >= SQLITE_SINGLE_FILE_WORKFLOWS / 5,
-        "expected child dispatch work from child workflows, got {stats:?}"
-    );
+    assert_eq!(stats.workflow_tasks_failed, 0, "{stats:?}");
     assert!(
         stats.timers_fired > 0,
         "expected timer work from mixed select workflows, got {stats:?}"
