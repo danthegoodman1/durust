@@ -459,7 +459,7 @@ fn postgres_map_blob_io_is_linear_when_configured() {
             )
             .await
             .unwrap();
-            crate::map_pages::assert_map_load_budget(&backend, 1).await;
+            crate::map_pages::assert_map_load_budget(&backend, 1, usize::saturating_sub).await;
             backend.drop_schema().await.unwrap();
         });
 }

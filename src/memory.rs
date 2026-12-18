@@ -349,6 +349,7 @@ struct MemoryState {
     activities: Table<ActivityId, ActivityRecord>,
     activity_maps: Table<crate::CommandId, ActivityMapRecord>,
     child_workflow_maps: Table<crate::CommandId, ChildWorkflowMapRecord>,
+    input_page: Option<Arc<InputPage>>,
     // Retain messages for deduplication and payload roots until cleanup.
     // Only outstanding IDs participate in dispatch.
     child_outbox: Table<String, ChildStartOutboxMessage>,
@@ -1914,11 +1915,18 @@ impl DurableBackend for MemoryBackend {
     }
 }
 
-// The in-memory index is derived from the same normalized root that GC
-// walks. A refill borrows the index only until it has the active item refs.
+// One partially admitted page per backend, shared by staged transactions.
+// A weak reference identifies the exact immutable manifest without retaining
+// a closed map. Changing maps or evicting the page only costs a decode.
+struct InputPage {
+    index: std::sync::Weak<map_pages::Index>,
+    first: i64,
+    decoded: ActivityMapInputPage,
+}
+
 fn map_inputs(
-    state: &MemoryState,
-    index: &map_pages::Index,
+    state: &mut MemoryState,
+    index: &Arc<map_pages::Index>,
     first: u64,
     count: u64,
 ) -> Result<impl Iterator<Item = (u64, PayloadRef)> + use<>> {
@@ -1929,7 +1937,36 @@ fn map_inputs(
         .iter()
         .take_while(|p| p.first < range.end)
     {
-        refill.push(page, hydrate_payload_from_storage(state, page.payload()?)?)?;
+        if let Some(saved) = &state.input_page
+            && saved.first == page.first
+            && saved
+                .index
+                .upgrade()
+                .is_some_and(|source| Arc::ptr_eq(&source, index))
+        {
+            refill.push_borrowed(page, &saved.decoded)?;
+            if range.end >= page.end {
+                state.input_page = None;
+            }
+            continue;
+        }
+        let payload = hydrate_payload_from_storage(state, page.payload()?)?;
+        // Callers can supply custom page sizes. Bound both decoded slots
+        // and encoded bytes, even when the inline threshold is unbounded.
+        if range.end < page.end
+            && page.end - page.first <= crate::ACTIVITY_MAP_MANIFEST_PAGE_SIZE as i64
+            && payload.encoded_len() <= 1024 * 1024
+        {
+            let decoded = crate::decode_payload(&payload)?;
+            refill.push_borrowed(page, &decoded)?;
+            state.input_page = Some(Arc::new(InputPage {
+                index: Arc::downgrade(index),
+                first: page.first,
+                decoded,
+            }));
+        } else {
+            refill.push(page, payload)?;
+        }
     }
     refill.finish()
 }
@@ -1945,37 +1982,29 @@ fn insert_activity_map_item_batch(
     first_ordinal: u64,
     count: u64,
 ) -> Result<()> {
-    let mut tasks = Vec::new();
-    {
-        let Some(map) = state.activity_maps.get(map_command_id) else {
-            return Ok(());
+    let Some(map) = state.activity_maps.get(map_command_id) else {
+        return Ok(());
+    };
+    let descriptor = map.task.clone();
+    let index = map.input_manifest.clone();
+    for (item_ordinal, input) in map_inputs(state, &index, first_ordinal, count)? {
+        let activity_id = ActivityId::map_item(map_command_id, item_ordinal);
+        let task = ActivityTask {
+            activity_id: activity_id.clone(),
+            run_id: map_command_id.run_id.clone(),
+            command_id: map_command_id.clone(),
+            activity_name: descriptor.activity_name.clone(),
+            task_queue: descriptor.task_queue.clone(),
+            retry_policy: descriptor.retry_policy.clone(),
+            start_to_close_timeout: descriptor.start_to_close_timeout,
+            heartbeat_timeout: descriptor.heartbeat_timeout,
+            attempt: 1,
+            input,
+            map_item: Some(ActivityMapItem {
+                map_command_id: map_command_id.clone(),
+                item_ordinal,
+            }),
         };
-        for (item_ordinal, input) in map_inputs(state, &map.input_manifest, first_ordinal, count)? {
-            let activity_id = ActivityId::map_item(map_command_id, item_ordinal);
-            tasks.push((
-                activity_id.clone(),
-                None,
-                ActivityTask {
-                    activity_id,
-                    run_id: map_command_id.run_id.clone(),
-                    command_id: map_command_id.clone(),
-                    activity_name: map.task.activity_name.clone(),
-                    task_queue: map.task.task_queue.clone(),
-                    retry_policy: map.task.retry_policy.clone(),
-                    start_to_close_timeout: map.task.start_to_close_timeout,
-                    heartbeat_timeout: map.task.heartbeat_timeout,
-                    attempt: 1,
-                    input,
-                    map_item: Some(ActivityMapItem {
-                        map_command_id: map_command_id.clone(),
-                        item_ordinal,
-                    }),
-                },
-            ));
-        }
-    }
-
-    for (activity_id, timeout_at, task) in tasks {
         let task = normalize_activity_task_for_storage(state, config, task)?;
         // Preserve idempotent materialization if an item already exists.
         state
@@ -1985,7 +2014,7 @@ fn insert_activity_map_item_batch(
                 task,
                 claim: None,
                 completed: false,
-                timeout_at,
+                timeout_at: None,
                 heartbeat_deadline_at: None,
                 implicit_heartbeat_ms: None,
                 visible_at: None,
@@ -2782,7 +2811,8 @@ fn insert_child_workflow_map_item_batch(
         return Ok(());
     };
     let task = map.task.clone();
-    for (item_ordinal, input) in map_inputs(state, &map.input_manifest, first_ordinal, count)? {
+    let index = map.input_manifest.clone();
+    for (item_ordinal, input) in map_inputs(state, &index, first_ordinal, count)? {
         let message = ChildStartOutboxMessage {
             command_id: map_command_id.clone(),
             workflow_type: task.workflow_type.clone(),
@@ -3887,6 +3917,52 @@ mod tests {
     use crate::provider_util::commit_test_support;
     use crate::{CodecId, CompressionId, SchemaFingerprint};
     use futures::executor::block_on;
+
+    #[test]
+    fn partial_input_pages_are_bounded_and_scoped_to_one_manifest() {
+        fn manifest(values: Vec<PayloadRef>, size: usize) -> Arc<map_pages::Index> {
+            let root = crate::encode_activity_map_input_manifest(values, size).unwrap();
+            Arc::new(map_pages::index(crate::decode_payload(&root).unwrap()).unwrap())
+        }
+
+        let mut state = MemoryState::default();
+        let items = |start: u64| {
+            (start..start + 9)
+                .map(|n| crate::encode_payload(&n).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let a = manifest(items(0), 4);
+        let b = manifest(items(100), 4);
+        for (index, base, start, count) in [
+            (&a, 0, 0, 1),
+            (&b, 100, 0, 2),
+            (&a, 0, 1, 2),
+            (&a, 0, 3, 4),
+            (&b, 100, 2, 5),
+            (&b, 100, 7, 2),
+        ] {
+            let values = map_inputs(&mut state, index, start, count)
+                .unwrap()
+                .map(|(n, input)| (n, crate::decode_payload::<u64>(&input).unwrap()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                values,
+                (start..start + count)
+                    .map(|n| (n, base + n))
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(state.input_page.is_none());
+        for values in [
+            vec![crate::encode_payload(&0).unwrap(); crate::ACTIVITY_MAP_MANIFEST_PAGE_SIZE + 1],
+            vec![crate::encode_payload(&"x".repeat(512 * 1024)).unwrap(); 2],
+        ] {
+            let index = manifest(values.clone(), values.len());
+            let mut refill = map_inputs(&mut state, &index, 0, 1).unwrap();
+            assert_eq!(refill.next().unwrap().1, values[0]);
+            assert!(state.input_page.is_none());
+        }
+    }
 
     #[test]
     fn pending_heads_match_fifo_across_index_splits_and_removals() {
