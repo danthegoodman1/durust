@@ -2634,7 +2634,7 @@ fn default_durable_names_include_package_module_and_function() {
 ///
 /// [`run_conformance_scenarios`] counts what it expands and this number is the
 /// floor. Removing a scenario is meant to move it in the same commit.
-const CONFORMANCE_SCENARIOS: usize = 59;
+const CONFORMANCE_SCENARIOS: usize = 60;
 
 /// Runs each named scenario against a clone of `backend`, in order, and
 /// returns how many it ran.
@@ -2681,6 +2681,7 @@ where
         signal_and_cancel_of_an_unknown_workflow_are_not_found,
         consumed_signal_dedup_survives_continue_as_new,
         timer_waits_fire_only_when_due_and_make_workflow_claimable,
+        due_timers_preserve_each_runs_order_across_batches,
         activity_retry_reschedules_until_max_attempts,
         non_retryable_activity_failure_skips_retry_and_wakes_workflow,
         activity_timeout_retries_until_max_attempts_then_wakes_workflow,
@@ -6246,6 +6247,78 @@ where
         ready.reason,
         durust::provider::WorkflowTaskReason::TimerFired
     );
+}
+
+async fn due_timers_preserve_each_runs_order_across_batches<B>(backend: B)
+where
+    B: DurableBackend,
+{
+    let queue = "interleaved-timers";
+    let now = durust::TimestampMs(123);
+    let mut runs = Vec::new();
+    // Wait IDs interleave the runs and put the second command first on each.
+    for (name, ids) in [("left", ["c", "a"]), ("right", ["d", "b"])] {
+        let run_id = Client::new(backend.clone())
+            .start_workflow::<workflow>(format!("wf/timers/{name}"), queue, input(1))
+            .await
+            .unwrap();
+        let task = backend
+            .claim_workflow_task(WorkerId::new(name), workflow_claim_opts(queue))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut commit = WorkflowTaskCommit::default();
+        for (seq, id) in [1, 2].into_iter().zip(ids) {
+            let command_id = durust::provider::command_id(&run_id, seq);
+            commit
+                .append_events
+                .push(NewHistoryEvent::new(HistoryEventData::TimerStarted(
+                    durust::provider::TimerStarted {
+                        command_id: command_id.clone(),
+                        fire_at: now,
+                        fingerprint: durust::provider::timer_fingerprint("sleep_until", now),
+                    },
+                )));
+            commit.upsert_waits.push(durust::provider::WaitRecord {
+                wait_id: durust::WaitId::new(format!("interleaved-{id}")),
+                run_id: run_id.clone(),
+                command_id,
+                kind: durust::provider::WaitKind::Timer,
+                key: "timer".to_owned(),
+                ready_at: Some(now),
+            });
+        }
+        backend
+            .commit_workflow_task(task.claim, commit)
+            .await
+            .unwrap();
+        runs.push(run_id);
+    }
+    for (expected, lengths) in [(3, [5, 4]), (1, [5, 5]), (0, [5, 5])] {
+        let fired = backend
+            .fire_due_timers(durust::provider::FireDueTimersRequest {
+                namespace: Namespace::default(),
+                now,
+                limit: 3,
+            })
+            .await
+            .unwrap();
+        assert_eq!(fired.fired, expected);
+        for (run_id, len) in runs.iter().zip(lengths) {
+            let history = stream_history(&backend, run_id.clone()).await;
+            assert_eq!(history.len(), len);
+            for (index, event) in history[3..].iter().enumerate() {
+                assert_eq!(event.event_id, EventId(4 + index as u64));
+                assert_eq!(
+                    event.data,
+                    HistoryEventData::TimerFired(durust::provider::TimerFired {
+                        command_id: durust::provider::command_id(run_id, 2 - index as u64),
+                        fired_at: now,
+                    })
+                );
+            }
+        }
+    }
 }
 
 async fn activity_retry_reschedules_until_max_attempts<B>(backend: B)

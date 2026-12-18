@@ -270,6 +270,95 @@ async fn force_terminal_for_tests(backend: &PostgresBackend, schema: &str, run_i
 }
 
 #[test]
+fn postgres_due_timer_batch_skips_locked_waits_and_retries_after_rollback() {
+    block_on_tokio(async {
+        let Some(url) = postgres_url_or_skip("Postgres timer rollback") else {
+            return;
+        };
+        let backend = PostgresBackend::connect_with_config(
+            PostgresBackendConfig::new(url)
+                .schema(test_schema("timer_rollback"))
+                .max_pool_size(2),
+        )
+        .await
+        .unwrap();
+        let schema = backend.schema_sql();
+        let live = start_and_claim_for_test(&backend, "live", "timers").await;
+        let closed = start_and_claim_for_test(&backend, "closed", "timers").await;
+        force_terminal_for_tests(&backend, backend.schema(), &closed.run_id).await;
+        let mut client = backend.client().await.unwrap();
+        // Include two impossible leftovers to check the scan's repair boundary.
+        client
+            .execute(
+                &format!(
+                    "insert into {schema}.active_waits
+                    (wait_id, namespace, run_id, command_seq, kind, wait_key, ready_at_ms) values
+                    ('closed', $1, $2, 1, $4, 'timer', 1),
+                    ('missing', $1, 'absent', 1, $4, 'timer', 2),
+                    ('later', $1, $3, 1, $4, 'timer', 4),
+                    ('earlier', $1, $3, 2, $4, 'timer', 3)"
+                ),
+                &[
+                    &Namespace::default().0,
+                    &closed.run_id.0,
+                    &live.run_id.0,
+                    &wait_kind_to_str(&WaitKind::Timer),
+                ],
+            )
+            .await
+            .unwrap();
+        let request = FireDueTimersRequest {
+            namespace: Namespace::default(),
+            now: TimestampMs(4),
+            limit: 4,
+        };
+        let tx = client.transaction().await.unwrap();
+        assert_eq!(
+            fire_due_timers_tx(&tx, &schema, request.clone())
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            backend
+                .fire_due_timers(request.clone())
+                .await
+                .unwrap()
+                .fired,
+            0
+        );
+        tx.rollback().await.unwrap();
+        assert_eq!(
+            backend
+                .fire_due_timers(request.clone())
+                .await
+                .unwrap()
+                .fired,
+            2
+        );
+        assert_eq!(backend.fire_due_timers(request).await.unwrap().fired, 0);
+        let remaining = client
+            .query_one(&format!("select wait_id from {schema}.active_waits"), &[])
+            .await
+            .unwrap();
+        assert_eq!(remaining.get::<_, String>(0), "closed");
+        let fired = client.query(
+            &format!("select event_id, command_seq from {schema}.history_events where run_id = $1 and event_id > 1 order by event_id"),
+            &[&live.run_id.0],
+        ).await.unwrap();
+        assert_eq!(
+            fired
+                .iter()
+                .map(|r| (r.get::<_, i64>(0), r.get::<_, i64>(1)))
+                .collect::<Vec<_>>(),
+            [(2, 2), (3, 1)]
+        );
+        drop(client);
+        backend.drop_schema().await.unwrap();
+    });
+}
+
+#[test]
 fn postgres_terminal_run_with_live_claim_rejects_every_mutating_commit_kind_when_configured() {
     block_on_tokio(async {
         let Some(url) = postgres_url_or_skip("Postgres terminal guard test") else {

@@ -4154,31 +4154,7 @@ impl PostgresBackend {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>();
-            let rows = tx
-                .query(
-                    &format!(
-                        "select run_id, current_event_id, terminal
-                         from {schema}.workflow_instances
-                         where run_id = any($1::text[])
-                         order by run_id asc
-                         for update"
-                    ),
-                    &[&run_ids],
-                )
-                .await
-                .map_err(postgres_error)?;
-            let mut workflows = BTreeMap::<String, WorkflowCompletionState>::new();
-            for row in rows {
-                workflows.insert(
-                    row.get(0),
-                    WorkflowCompletionState {
-                        current_event_id: EventId(
-                            u64::try_from(row.get::<_, i64>(1)).unwrap_or(u64::MAX),
-                        ),
-                        terminal: row.get(2),
-                    },
-                );
-            }
+            let mut workflows = lock_workflow_tails_tx(&tx, &schema, &run_ids).await?;
 
             let mut candidates = Vec::new();
             for index in pending_indices {
@@ -4204,21 +4180,15 @@ impl PostgresBackend {
             }
 
             if !candidates.is_empty() {
-                let mut next_event_ids = workflows
-                    .iter()
-                    .map(|(run_id, state)| (run_id.clone(), state.current_event_id))
-                    .collect::<BTreeMap<_, _>>();
-                let mut updated_tails = BTreeMap::<String, EventId>::new();
                 let mut history_events = Vec::with_capacity(candidates.len());
                 let mut completed_activity_ids = Vec::with_capacity(candidates.len());
 
                 for candidate in candidates {
-                    let tail = next_event_ids
+                    let workflow = workflows
                         .get_mut(&candidate.run_id.0)
                         .expect("candidate run should have workflow state");
-                    let event_id = tail.next();
-                    *tail = event_id;
-                    updated_tails.insert(candidate.run_id.0.clone(), event_id);
+                    let event_id = workflow.current_event_id.next();
+                    workflow.current_event_id = event_id;
 
                     let result = self
                         .normalize_payload_for_storage_tx(&tx, candidate.result)
@@ -4236,42 +4206,13 @@ impl PostgresBackend {
                         Some(Ok(CompleteActivityOutcome::Completed { event_id }));
                 }
 
-                let history_inserts = history_events
-                    .iter()
-                    .map(|(run_id, event_id, data)| HistoryEventInsert {
-                        run_id,
-                        event_id: *event_id,
-                        data,
-                    })
-                    .collect::<Vec<_>>();
-                insert_history_event_rows(&tx, &schema, &history_inserts).await?;
-
-                let update_run_ids = updated_tails.keys().cloned().collect::<Vec<_>>();
-                let update_event_ids = updated_tails
-                    .values()
-                    .map(|event_id| i64::try_from(event_id.0).unwrap_or(i64::MAX))
-                    .collect::<Vec<_>>();
-                tx.execute(
-                    &format!(
-                        "with updates(run_id, event_id) as (
-                             select run_id, event_id
-                             from unnest($1::text[], $2::bigint[]) as updates(run_id, event_id)
-                         )
-                         update {schema}.workflow_instances as workflows
-                         set current_event_id = updates.event_id,
-                             ready_reason = $3,
-                             ready_at_ms = 0
-                         from updates
-                         where workflows.run_id = updates.run_id"
-                    ),
-                    &[
-                        &update_run_ids,
-                        &update_event_ids,
-                        &reason_to_str(&WorkflowTaskReason::ActivityCompleted),
-                    ],
+                append_wake_events_tx(
+                    &tx,
+                    &schema,
+                    &history_events,
+                    WorkflowTaskReason::ActivityCompleted,
                 )
-                .await
-                .map_err(postgres_error)?;
+                .await?;
 
                 tx.execute(
                     &format!(
@@ -6670,6 +6611,76 @@ async fn publish_commit_tail_before_map_append_tx(
     Ok(())
 }
 
+// Lock once per affected run in a common order, independent of the order
+// in which timers came due or activities completed.
+async fn lock_workflow_tails_tx(
+    tx: &Transaction<'_>,
+    schema: &str,
+    run_ids: &[String],
+) -> Result<BTreeMap<String, WorkflowCompletionState>> {
+    let rows = tx
+        .query(
+            &format!(
+                "select run_id, current_event_id, terminal
+                 from {schema}.workflow_instances
+                 where run_id = any($1::text[])
+                 order by run_id asc
+                 for update"
+            ),
+            &[&run_ids],
+        )
+        .await
+        .map_err(postgres_error)?;
+    let mut workflows = BTreeMap::<String, WorkflowCompletionState>::new();
+    for row in rows {
+        workflows.insert(
+            row.get(0),
+            WorkflowCompletionState {
+                current_event_id: EventId(u64::try_from(row.get::<_, i64>(1)).unwrap_or(u64::MAX)),
+                terminal: row.get(2),
+            },
+        );
+    }
+    Ok(workflows)
+}
+
+// Input is in append order for each locked run. Publish just its last
+// event ID, including when other runs are interleaved in the batch.
+async fn append_wake_events_tx(
+    tx: &Transaction<'_>,
+    schema: &str,
+    events: &[(RunId, EventId, HistoryEventData)],
+    reason: WorkflowTaskReason,
+) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let mut tails = BTreeMap::new();
+    let mut inserts = Vec::with_capacity(events.len());
+    for (run_id, event_id, data) in events {
+        tails.insert(&run_id.0, i64::try_from(event_id.0).unwrap_or(i64::MAX));
+        inserts.push(HistoryEventInsert {
+            run_id,
+            event_id: *event_id,
+            data,
+        });
+    }
+    insert_history_event_rows(tx, schema, &inserts).await?;
+    let (run_ids, event_ids): (Vec<_>, Vec<_>) = tails.into_iter().unzip();
+    tx.execute(
+        &format!(
+            "update {schema}.workflow_instances as workflows
+             set current_event_id = updates.event_id, ready_reason = $3, ready_at_ms = 0
+             from unnest($1::text[], $2::bigint[]) as updates(run_id, event_id)
+             where workflows.run_id = updates.run_id"
+        ),
+        &[&run_ids, &event_ids, &reason_to_str(&reason)],
+    )
+    .await
+    .map_err(postgres_error)?;
+    Ok(())
+}
+
 async fn set_workflow_ready_tx(
     tx: &Transaction<'_>,
     schema: &str,
@@ -8715,97 +8726,54 @@ async fn fire_due_timers_tx(
         .await
         .map_err(postgres_error)?;
 
-    let due = rows
-        .into_iter()
-        .map(|row| {
-            (
-                row.get::<_, String>(0),
-                RunId::new(row.get::<_, String>(1)),
-                CommandSeq(u64::try_from(row.get::<_, i64>(2)).unwrap_or(u64::MAX)),
-            )
-        })
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let run_ids = rows
+        .iter()
+        .map(|row| row.get::<_, String>(1))
         .collect::<Vec<_>>();
-
-    let mut fired = 0usize;
-    for (wait_id, run_id, command_seq) in due {
-        let Some(row) = tx
-            .query_opt(
-                &format!(
-                    "select current_event_id, terminal
-                     from {schema}.workflow_instances
-                     where run_id = $1
-                     for update"
-                ),
-                &[&run_id.0],
-            )
-            .await
-            .map_err(postgres_error)?
-        else {
-            tx.execute(
-                &format!("delete from {schema}.active_waits where wait_id = $1"),
-                &[&wait_id],
-            )
-            .await
-            .map_err(postgres_error)?;
+    let mut workflows = lock_workflow_tails_tx(tx, schema, &run_ids).await?;
+    let mut events = Vec::with_capacity(rows.len());
+    let mut delete_ids = Vec::with_capacity(rows.len());
+    for (row, run_id) in rows.into_iter().zip(run_ids) {
+        let wait_id = row.get::<_, String>(0);
+        let Some(workflow) = workflows.get_mut(&run_id) else {
+            delete_ids.push(wait_id);
             continue;
         };
-        let tail = EventId(u64::try_from(row.get::<_, i64>(0)).unwrap_or(u64::MAX));
-        let terminal: bool = row.get(1);
-        // Skipped, not deleted (`SPEC.md` §14). A wait that outlived its run's
-        // terminal event is a defect, not a state to handle: §19.1 requires the
-        // terminal commit to delete the run's waits in the same transaction, so
-        // this row can only exist because that cleanup did not run. Deleting it
-        // here would hide the defect the cleanup was supposed to have prevented
-        // — the scan would silently repair the symptom once and leave no trace,
-        // and `only_the_live_runs_timer_spends_the_due_scan_budget` would stop
-        // detecting a broken cleanup, because a leftover that disappears after
-        // one sweep stops contending for the scan's budget. The guard's job is
-        // only to refuse the append: a `TimerFired` past a terminal event is a
-        // history every replay, audit and cleanup path assumes cannot exist.
-        //
-        // Deliberately a per-row skip rather than a `terminal = false`
-        // predicate on the selecting query: the predicate (TypeScript's
-        // Postgres provider takes that route) would keep a leftover out of the
-        // scan's `limit` budget, but it would also make this provider blind to
-        // a terminal cleanup that stopped deleting waits, which is what the
-        // budget case above actually tests. The starvation the predicate would
-        // avoid is reachable only once that invariant is already broken.
-        if terminal {
+        // A stray terminal wait must spend its scan slot and remain visible
+        // for diagnosis (SPEC §14, §19.1). Never append past the terminal.
+        if workflow.terminal {
             continue;
         }
 
-        let event_id = tail.next();
-        insert_history_event(
-            tx,
-            schema,
-            &run_id,
-            event_id,
+        workflow.current_event_id = workflow.current_event_id.next();
+        let run_id = RunId::new(run_id);
+        let command_id = CommandId {
+            run_id: run_id.clone(),
+            seq: CommandSeq(u64::try_from(row.get::<_, i64>(2)).unwrap_or(u64::MAX)),
+        };
+        events.push((
+            run_id,
+            workflow.current_event_id,
             HistoryEventData::TimerFired(crate::TimerFired {
-                command_id: CommandId {
-                    run_id: run_id.clone(),
-                    seq: command_seq,
-                },
+                command_id,
                 fired_at: req.now,
             }),
-        )
-        .await?;
-        set_workflow_ready_tx(
-            tx,
-            schema,
-            &run_id,
-            event_id,
-            WorkflowTaskReason::TimerFired,
-        )
-        .await?;
+        ));
+        delete_ids.push(wait_id);
+    }
+    append_wake_events_tx(tx, schema, &events, WorkflowTaskReason::TimerFired).await?;
+    if !delete_ids.is_empty() {
         tx.execute(
-            &format!("delete from {schema}.active_waits where wait_id = $1"),
-            &[&wait_id],
+            &format!("delete from {schema}.active_waits where wait_id = any($1::text[])"),
+            &[&delete_ids],
         )
         .await
         .map_err(postgres_error)?;
-        fired += 1;
     }
-    Ok(fired)
+    Ok(events.len())
 }
 
 async fn timeout_due_activities_tx(

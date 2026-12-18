@@ -1275,33 +1275,37 @@ fn postgres_provider_hot_paths(c: &mut Criterion) {
         });
     });
 
-    group.bench_function("timer_due_scan_wakeup_postgres", |b| {
-        let database_url = database_url.clone();
-        b.iter_custom(|iters| {
-            measure_postgres_bench(
-                database_url.clone(),
-                "timer",
-                iters,
-                setup_postgres_due_timer,
-                |fixture, values| {
-                    fixture.runtime.block_on(async {
-                        for _ in values {
-                            let fired = fixture
-                                .backend
-                                .fire_due_timers(FireDueTimersRequest {
-                                    namespace: Namespace::default(),
-                                    now: TimestampMs(10),
-                                    limit: 1,
-                                })
-                                .await
-                                .unwrap();
-                            assert_eq!(fired.fired, 1);
-                        }
-                    });
-                },
-            )
+    for (name, count) in [
+        ("timer_due_scan_wakeup_postgres", 1),
+        ("timer_due_scan_wakeup_64_postgres", 64),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter_custom(|iters| {
+                measure_postgres_bench(
+                    database_url.clone(),
+                    "timer",
+                    iters,
+                    |fixture, iteration| setup_postgres_due_timers(fixture, iteration, count),
+                    |fixture, values| {
+                        fixture.runtime.block_on(async {
+                            for _ in values {
+                                let fired = fixture
+                                    .backend
+                                    .fire_due_timers(FireDueTimersRequest {
+                                        namespace: Namespace::default(),
+                                        now: TimestampMs(10),
+                                        limit: count,
+                                    })
+                                    .await
+                                    .unwrap();
+                                assert_eq!(fired.fired, count);
+                            }
+                        });
+                    },
+                )
+            });
         });
-    });
+    }
 
     group.bench_function("signal_send_consume_postgres", |b| {
         let database_url = database_url.clone();
@@ -3534,43 +3538,33 @@ fn setup_postgres_claimed_heartbeat_activity(
 }
 
 #[cfg(feature = "postgres")]
-fn setup_postgres_due_timer(fixture: &PostgresBenchFixture, iteration: u64) {
+fn setup_postgres_due_timers(fixture: &PostgresBenchFixture, iteration: u64, count: usize) {
     start_postgres_workflow(fixture, "timer", iteration);
     let claimed = claim_postgres_workflow_task(fixture, "bench-postgres-timer-worker");
-    let command_id = durust::provider::command_id(&claimed.run_id, 1);
+    let mut commit = WorkflowTaskCommit::default();
+    for seq in 1..=count as u64 {
+        let command_id = durust::provider::command_id(&claimed.run_id, seq);
+        commit
+            .append_events
+            .push(NewHistoryEvent::new(HistoryEventData::TimerStarted(
+                durust::provider::TimerStarted {
+                    command_id: command_id.clone(),
+                    fire_at: TimestampMs(10),
+                    fingerprint: durust::provider::timer_fingerprint("sleep", TimestampMs(10)),
+                },
+            )));
+        commit.upsert_waits.push(WaitRecord {
+            wait_id: durust::WaitId::new(format!("{}:{}:timer", command_id.run_id, seq)),
+            run_id: command_id.run_id.clone(),
+            command_id,
+            kind: WaitKind::Timer,
+            key: "timer".to_owned(),
+            ready_at: Some(TimestampMs(10)),
+        });
+    }
     fixture
         .runtime
-        .block_on(fixture.backend.commit_workflow_task(
-            claimed.claim,
-            WorkflowTaskCommit {
-                append_events: vec![NewHistoryEvent::new(HistoryEventData::TimerStarted(
-                    durust::provider::TimerStarted {
-                        command_id: command_id.clone(),
-                        fire_at: TimestampMs(10),
-                        fingerprint: durust::provider::timer_fingerprint("sleep", TimestampMs(10)),
-                    },
-                ))],
-                upsert_waits: vec![WaitRecord {
-                    wait_id: durust::WaitId::new(format!(
-                        "{}:{}:timer",
-                        command_id.run_id, command_id.seq.0
-                    )),
-                    run_id: command_id.run_id.clone(),
-                    command_id,
-                    kind: WaitKind::Timer,
-                    key: "timer".to_owned(),
-                    ready_at: Some(TimestampMs(10)),
-                }],
-                schedule_activities: Vec::new(),
-                schedule_activity_maps: Vec::new(),
-                schedule_child_workflow_maps: Vec::new(),
-                start_child_workflows: Vec::new(),
-                consume_signals: Vec::new(),
-                delete_waits: Vec::new(),
-                cancel_commands: Vec::new(),
-                query_projection: None,
-            },
-        ))
+        .block_on(fixture.backend.commit_workflow_task(claimed.claim, commit))
         .unwrap();
 }
 
