@@ -1579,8 +1579,16 @@ impl PostgresBackend {
         worker_id: WorkerId,
         opts: ClaimWorkflowTaskOptions,
     ) -> Result<Option<ClaimedWorkflowTask>> {
-        self.claim_workflow_task_inner_filtered(worker_id, opts, None)
-            .await
+        Ok(self
+            .claim_workflow_tasks_inner(
+                worker_id,
+                ClaimWorkflowTasksOptions {
+                    claim: opts,
+                    limit: 1,
+                },
+            )
+            .await?
+            .pop())
     }
 
     async fn claim_workflow_tasks_inner(
@@ -1601,7 +1609,10 @@ impl PostgresBackend {
         worker_id: WorkerId,
         opts: ClaimWorkflowTasksOptions,
     ) -> Result<Vec<ClaimedWorkflowTask>> {
-        if opts.limit == 0 || opts.claim.registered_workflow_types.is_empty() {
+        if opts.limit == 0
+            || opts.claim.registered_workflow_types.is_empty()
+            || opts.claim.shard_filter.as_ref().is_some_and(Vec::is_empty)
+        {
             return Ok(Vec::new());
         }
         let registered_names = opts
@@ -1620,21 +1631,12 @@ impl PostgresBackend {
         let tx = client.transaction().await.map_err(postgres_error)?;
         let schema = self.schema_sql();
         let now_ms = self.clock.now().0;
-        let shard_ids = match opts.claim.shard_filter {
-            Some(shards) => {
-                if shards.is_empty() {
-                    tx.commit().await.map_err(postgres_error)?;
-                    return Ok(Vec::new());
-                }
-                Some(
-                    shards
-                        .into_iter()
-                        .map(|shard| i32::try_from(shard.0).unwrap_or(i32::MAX))
-                        .collect::<Vec<_>>(),
-                )
-            }
-            None => None,
-        };
+        let shard_ids = opts.claim.shard_filter.map(|shards| {
+            shards
+                .into_iter()
+                .map(|shard| i32::try_from(shard.0).unwrap_or(i32::MAX))
+                .collect::<Vec<_>>()
+        });
 
         // A held claim blocks reclaiming only while its lease is unexpired; a
         // null lease keeps the row unclaimable, which fails safe.
@@ -1728,68 +1730,40 @@ impl PostgresBackend {
             .iter()
             .map(|(run_id, _, _, tail, _, _)| (run_id.clone(), *tail))
             .collect::<Vec<_>>();
-        let prefetched_histories = self
+        let mut prefetched_histories = self
             .prefetch_claim_histories_tx(&tx, &schema, &history_targets)
             .await?;
 
-        let token_rows = tx
+        let run_ids = selected
+            .iter()
+            .map(|(id, ..)| id.0.as_str())
+            .collect::<Vec<_>>();
+        // Retain the original wake and visibility for lease expiry. Only runs
+        // whose shard lease was acquired receive a new claim token.
+        let rows = tx
             .query_cached(
                 &format!(
-                    "select nextval('{schema}.claim_token_seq'::regclass)
-                     from generate_series(1::bigint, $1::bigint)"
+                    "update {schema}.workflow_instances
+                     set workflow_claim_token = nextval('{schema}.claim_token_seq'::regclass),
+                         claim_lease_until_ms = $2,
+                         claim_tail_event_id = current_event_id
+                     where run_id = any($1::text[])
+                     returning run_id, workflow_claim_token"
                 ),
-                &[&i64::try_from(selected.len()).unwrap_or(i64::MAX)],
+                &[
+                    &run_ids,
+                    &claim_lease_until_ms(TimestampMs(now_ms), opts.claim.lease_duration),
+                ],
             )
             .await
             .map_err(postgres_error)?;
-        let tokens = token_rows
-            .into_iter()
-            .map(|row| {
-                let token: i64 = row.get(0);
-                u64::try_from(token).map_err(|_| {
-                    Error::Backend(format!(
-                        "postgres claim token sequence returned invalid value {token}"
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let run_ids = selected
-            .iter()
-            .map(|(run_id, _, _, _, _, _)| run_id.0.clone())
-            .collect::<Vec<_>>();
-        let token_values = tokens
-            .iter()
-            .map(|token| i64::try_from(*token).unwrap_or(i64::MAX))
-            .collect::<Vec<_>>();
-        // The ready reason and visibility stay on the rows while claimed so a
-        // reclaim after lease expiry hands out the same task a fresh claim
-        // would; commit, conflict, and release overwrite them.
-        tx.execute_cached(
-            &format!(
-                "update {schema}.workflow_instances workflows
-                 set workflow_claim_token = claimed.claim_token,
-                     claim_lease_until_ms = $3,
-                     claim_tail_event_id = workflows.current_event_id
-                 from unnest($1::text[], $2::bigint[]) as claimed(run_id, claim_token)
-                 where workflows.run_id = claimed.run_id"
-            ),
-            &[
-                &run_ids,
-                &token_values,
-                &claim_lease_until_ms(TimestampMs(now_ms), opts.claim.lease_duration),
-            ],
-        )
-        .await
-        .map_err(postgres_error)?;
+        let tokens = ordered_claim_tokens(&run_ids, &rows)?;
 
         let mut claimed = Vec::with_capacity(selected.len());
         for ((run_id, workflow_id, workflow_type, tail, reason, _), token) in
             selected.into_iter().zip(tokens)
         {
-            let prefetched_history = prefetched_histories
-                .get(&run_id)
-                .cloned()
-                .unwrap_or_default();
+            let prefetched_history = prefetched_histories.remove(&run_id).unwrap_or_default();
             claimed.push(ClaimedWorkflowTask {
                 run_id: run_id.clone(),
                 workflow_id,
@@ -1807,170 +1781,6 @@ impl PostgresBackend {
 
         tx.commit().await.map_err(postgres_error)?;
         Ok(claimed)
-    }
-
-    async fn claim_workflow_task_inner_filtered(
-        &self,
-        worker_id: WorkerId,
-        opts: ClaimWorkflowTaskOptions,
-        shard_filter: Option<Vec<ShardId>>,
-    ) -> Result<Option<ClaimedWorkflowTask>> {
-        self.retry_transaction(|| {
-            let worker_id = worker_id.clone();
-            let opts = opts.clone();
-            let shard_filter = shard_filter.clone();
-            async move {
-                self.claim_workflow_task_once_filtered(worker_id, opts, shard_filter)
-                    .await
-            }
-        })
-        .await
-    }
-
-    async fn claim_workflow_task_once_filtered(
-        &self,
-        worker_id: WorkerId,
-        opts: ClaimWorkflowTaskOptions,
-        shard_filter: Option<Vec<ShardId>>,
-    ) -> Result<Option<ClaimedWorkflowTask>> {
-        if opts.registered_workflow_types.is_empty() {
-            return Ok(None);
-        }
-        let registered_names = opts
-            .registered_workflow_types
-            .iter()
-            .map(|workflow_type| workflow_type.name.clone())
-            .collect::<Vec<_>>();
-        let registered_versions = opts
-            .registered_workflow_types
-            .iter()
-            .map(|workflow_type| i32::try_from(workflow_type.version).unwrap_or(i32::MAX))
-            .collect::<Vec<_>>();
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.map_err(postgres_error)?;
-        let schema = self.schema_sql();
-        let now_ms = self.clock.now().0;
-        let shard_ids = match shard_filter {
-            Some(shards) => {
-                if shards.is_empty() {
-                    tx.commit().await.map_err(postgres_error)?;
-                    return Ok(None);
-                }
-                Some(
-                    shards
-                        .into_iter()
-                        .map(|shard| i32::try_from(shard.0).unwrap_or(i32::MAX))
-                        .collect::<Vec<_>>(),
-                )
-            }
-            None => None,
-        };
-        let row = tx
-            .query_opt_cached(
-                &format!(
-                    "select run_id, workflow_id, workflow_name, workflow_version, current_event_id, ready_reason, shard_id
-                     from {schema}.workflow_instances
-                     where namespace = $1
-                       and task_queue = $2
-                       and ready_reason is not null
-                       and ready_at_ms <= $3
-                       and (workflow_claim_token is null or claim_lease_until_ms <= $3)
-                       and terminal = false
-                       and ($6::integer[] is null or shard_id = any($6::integer[]))
-                       and (workflow_name, workflow_version) in (
-                         select registered.workflow_name, registered.workflow_version
-                         from unnest($4::text[], $5::integer[])
-                              as registered(workflow_name, workflow_version)
-                       )
-                     order by ready_at_ms asc, run_id asc
-                     limit 1
-                     for update skip locked"
-                ),
-                &[
-                    &opts.namespace.0,
-                    &opts.task_queue.0,
-                    &now_ms,
-                    &registered_names,
-                    &registered_versions,
-                    &shard_ids,
-                ],
-            )
-            .await
-            .map_err(postgres_error)?;
-
-        let selected = row
-            .map(|row| {
-                let workflow_type = WorkflowType::new(
-                    row.get::<_, String>(2),
-                    u32::try_from(row.get::<_, i32>(3)).unwrap_or(0),
-                );
-                Ok((
-                    RunId::new(row.get::<_, String>(0)),
-                    crate::WorkflowId::new(row.get::<_, String>(1)),
-                    workflow_type,
-                    EventId(row.get::<_, i64>(4).try_into().unwrap_or(u64::MAX)),
-                    reason_from_str(&row.get::<_, String>(5))?,
-                    row.get::<_, i32>(6),
-                ))
-            })
-            .transpose()?;
-
-        let Some((run_id, workflow_id, workflow_type, tail, reason, selected_shard_id)) = selected
-        else {
-            tx.commit().await.map_err(postgres_error)?;
-            return Ok(None);
-        };
-        if self.logical_shards > 1 {
-            let selected_shard = ShardId(u32::try_from(selected_shard_id).unwrap_or(u32::MAX));
-            let owned = self
-                .refresh_shard_leases_tx(
-                    &tx,
-                    &worker_id,
-                    &[selected_shard],
-                    opts.lease_duration,
-                    now_ms,
-                )
-                .await?;
-            if owned.is_empty() {
-                tx.commit().await.map_err(postgres_error)?;
-                return Ok(None);
-            }
-        }
-        let token = next_claim_token(&tx, &schema).await?;
-        tx.execute_cached(
-            &format!(
-                "update {schema}.workflow_instances
-                 set workflow_claim_token = $1, claim_lease_until_ms = $2,
-                     claim_tail_event_id = current_event_id
-                 where run_id = $3"
-            ),
-            &[
-                &i64::try_from(token).unwrap_or(i64::MAX),
-                &claim_lease_until_ms(TimestampMs(now_ms), opts.lease_duration),
-                &run_id.0,
-            ],
-        )
-        .await
-        .map_err(postgres_error)?;
-        let prefetched_history = self
-            .prefetch_claim_histories_tx(&tx, &schema, &[(run_id.clone(), tail)])
-            .await?
-            .remove(&run_id)
-            .unwrap_or_default();
-        tx.commit().await.map_err(postgres_error)?;
-        Ok(Some(ClaimedWorkflowTask {
-            run_id: run_id.clone(),
-            workflow_id,
-            workflow_type,
-            claim: WorkflowTaskClaim {
-                run_id,
-                worker_id,
-                token,
-            },
-            replay_target_event_id: tail,
-            reason,
-            prefetched_history,
-        }))
     }
 
     async fn stream_history_inner(
@@ -3667,104 +3477,16 @@ impl PostgresBackend {
         worker_id: WorkerId,
         opts: ClaimActivityOptions,
     ) -> Result<Option<ClaimedActivityTask>> {
-        self.retry_transaction(|| {
-            let worker_id = worker_id.clone();
-            let opts = opts.clone();
-            async move { self.claim_activity_task_once(worker_id, opts).await }
-        })
-        .await
-    }
-
-    async fn claim_activity_task_once(
-        &self,
-        worker_id: WorkerId,
-        opts: ClaimActivityOptions,
-    ) -> Result<Option<ClaimedActivityTask>> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.map_err(postgres_error)?;
-        let schema = self.schema_sql();
-        let now = self.clock.now().0;
-        let registered_activity_names = opts
-            .registered_activity_names
-            .iter()
-            .map(|name| name.0.clone())
-            .collect::<Vec<_>>();
-        let row = tx
-            .query_opt_cached(
-                &format!(
-                    "select activity_id, task
-                     from {schema}.activity_tasks
-                     where namespace = $1
-                       and task_queue = $2
-                       and activity_name = any($3::text[])
-                       and completed = false
-                       and claim_token is null
-                       and (visible_at_ms is null or visible_at_ms <= $4)
-                     order by activity_id asc
-                     limit 1
-                     for update skip locked"
-                ),
-                &[
-                    &opts.namespace.0,
-                    &opts.task_queue.0,
-                    &registered_activity_names,
-                    &now,
-                ],
-            )
-            .await
-            .map_err(postgres_error)?;
-        let Some(row) = row else {
-            tx.commit().await.map_err(postgres_error)?;
-            return Ok(None);
-        };
-        let activity_id = ActivityId(row.get::<_, String>(0));
-        let task_blob: Vec<u8> = row.get(1);
-        let task: ActivityTask = rmp_serde::from_slice(&task_blob)
-            .map_err(|err| Error::PayloadDecode(err.to_string()))?;
-        let task = self
-            .hydrate_activity_task_from_storage_tx(&tx, task)
-            .await?;
-        let token = next_claim_token(&tx, &schema).await?;
-        // Start-to-close is measured from the claim, so the deadline is
-        // stamped here; tasks without explicit timeouts get the lease as an
-        // implicit heartbeat interval instead.
-        let implicit_heartbeat_ms = activity_claim_implicit_heartbeat_ms(
-            task.start_to_close_timeout,
-            task.heartbeat_timeout,
-            opts.lease_duration,
-        );
-        tx.execute_cached(
-            &format!(
-                "update {schema}.activity_tasks
-                 set claim_token = $1,
-                     timeout_at_ms = $2,
-                     heartbeat_deadline_at_ms = $3,
-                     implicit_heartbeat_ms = $4
-                 where activity_id = $5"
-            ),
-            &[
-                &i64::try_from(token).unwrap_or(i64::MAX),
-                &activity_timeout_at_ms_from(TimestampMs(now), task.start_to_close_timeout),
-                &activity_heartbeat_deadline_at_ms(
-                    TimestampMs(now),
-                    task.heartbeat_timeout,
-                    implicit_heartbeat_ms,
-                ),
-                &implicit_heartbeat_ms,
-                &activity_id.0,
-            ],
-        )
-        .await
-        .map_err(postgres_error)?;
-        tx.commit().await.map_err(postgres_error)?;
-        Ok(Some(ClaimedActivityTask {
-            task,
-            claim: ActivityTaskClaim {
-                activity_id,
+        Ok(self
+            .claim_activity_tasks_inner(
                 worker_id,
-                token,
-            },
-        }))
+                ClaimActivityTasksOptions {
+                    claim: opts,
+                    limit: 1,
+                },
+            )
+            .await?
+            .pop())
     }
 
     async fn claim_activity_tasks_inner(
@@ -3842,91 +3564,48 @@ impl PostgresBackend {
             tasks.push((activity_id, task));
         }
 
-        let token_rows = tx
-            .query_cached(
-                &format!(
-                    "select nextval('{schema}.claim_token_seq'::regclass)
-                     from generate_series(1::bigint, $1::bigint)"
-                ),
-                &[&i64::try_from(tasks.len()).unwrap_or(i64::MAX)],
-            )
-            .await
-            .map_err(postgres_error)?;
-        let tokens = token_rows
-            .into_iter()
-            .map(|row| {
-                let token: i64 = row.get(0);
-                u64::try_from(token).map_err(|_| {
-                    Error::Backend(format!(
-                        "postgres claim token sequence returned invalid value {token}"
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
         let activity_ids = tasks
             .iter()
-            .map(|(activity_id, _)| activity_id.0.clone())
+            .map(|(id, _)| id.0.as_str())
             .collect::<Vec<_>>();
-        let token_values = tokens
-            .iter()
-            .map(|token| i64::try_from(*token).unwrap_or(i64::MAX))
-            .collect::<Vec<_>>();
-        // Start-to-close is measured from the claim, so each deadline is
-        // stamped here; tasks without explicit timeouts get the lease as an
-        // implicit heartbeat interval instead (-1 marks "none" in the unnest
-        // arrays).
-        let timeout_deadlines = tasks
-            .iter()
-            .map(|(_, task)| {
-                activity_timeout_at_ms_from(TimestampMs(now), task.start_to_close_timeout)
-                    .unwrap_or(-1)
-            })
-            .collect::<Vec<_>>();
-        let implicit_heartbeats = tasks
-            .iter()
-            .map(|(_, task)| {
-                activity_claim_implicit_heartbeat_ms(
-                    task.start_to_close_timeout,
-                    task.heartbeat_timeout,
-                    opts.claim.lease_duration,
-                )
-                .unwrap_or(-1)
-            })
-            .collect::<Vec<_>>();
-        let heartbeat_deadlines = tasks
-            .iter()
-            .zip(implicit_heartbeats.iter())
-            .map(|((_, task), implicit)| {
-                activity_heartbeat_deadline_at_ms(
-                    TimestampMs(now),
-                    task.heartbeat_timeout,
-                    (*implicit >= 0).then_some(*implicit),
-                )
-                .unwrap_or(-1)
-            })
-            .collect::<Vec<_>>();
-        tx.execute_cached(
+        // Keep absent deadlines as SQL NULL, including in a single-item batch.
+        let mut timeouts = Vec::with_capacity(tasks.len());
+        let mut heartbeats = Vec::with_capacity(tasks.len());
+        let mut intervals = Vec::with_capacity(tasks.len());
+        for (_, task) in &tasks {
+            let implicit = activity_claim_implicit_heartbeat_ms(
+                task.start_to_close_timeout,
+                task.heartbeat_timeout,
+                opts.claim.lease_duration,
+            );
+            timeouts.push(activity_timeout_at_ms_from(
+                TimestampMs(now),
+                task.start_to_close_timeout,
+            ));
+            heartbeats.push(activity_heartbeat_deadline_at_ms(
+                TimestampMs(now),
+                task.heartbeat_timeout,
+                implicit,
+            ));
+            intervals.push(implicit);
+        }
+        let rows = tx.query_cached(
             &format!(
                 "update {schema}.activity_tasks tasks
-                 set claim_token = claimed.claim_token,
-                     timeout_at_ms = nullif(claimed.timeout_at_ms, -1),
-                     heartbeat_deadline_at_ms = nullif(claimed.heartbeat_deadline_at_ms, -1),
-                     implicit_heartbeat_ms = nullif(claimed.implicit_heartbeat_ms, -1)
-                 from unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[])
-                      as claimed(activity_id, claim_token, timeout_at_ms, heartbeat_deadline_at_ms, implicit_heartbeat_ms)
-                 where tasks.activity_id = claimed.activity_id"
+                 set claim_token = nextval('{schema}.claim_token_seq'::regclass),
+                     timeout_at_ms = claimed.timeout_at_ms,
+                     heartbeat_deadline_at_ms = claimed.heartbeat_deadline_at_ms,
+                     implicit_heartbeat_ms = claimed.implicit_heartbeat_ms
+                 from unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[])
+                      as claimed(activity_id, timeout_at_ms, heartbeat_deadline_at_ms, implicit_heartbeat_ms)
+                 where tasks.activity_id = claimed.activity_id
+                 returning tasks.activity_id, tasks.claim_token"
             ),
-            &[
-                &activity_ids,
-                &token_values,
-                &timeout_deadlines,
-                &heartbeat_deadlines,
-                &implicit_heartbeats,
-            ],
+            &[&activity_ids, &timeouts, &heartbeats, &intervals],
         )
         .await
         .map_err(postgres_error)?;
+        let tokens = ordered_claim_tokens(&activity_ids, &rows)?;
         tx.commit().await.map_err(postgres_error)?;
 
         Ok(tasks
@@ -6829,8 +6508,34 @@ async fn next_signal_sequence(tx: &Transaction<'_>, schema: &str) -> Result<u64>
     next_sequence_value(tx, schema, "signal_seq").await
 }
 
-async fn next_claim_token(tx: &Transaction<'_>, schema: &str) -> Result<u64> {
-    next_sequence_value(tx, schema, "claim_token_seq").await
+// UPDATE RETURNING has no ordering guarantee. Pair by identity before
+// committing so a missing row rolls back every lease in the transaction.
+fn ordered_claim_tokens(ids: &[&str], rows: &[Row]) -> Result<Vec<u64>> {
+    if ids.len() != rows.len() {
+        return Err(Error::Backend(format!(
+            "postgres returned {} claim tokens for {} locked tasks",
+            rows.len(),
+            ids.len()
+        )));
+    }
+    let mut tokens = BTreeMap::new();
+    for row in rows {
+        let id: &str = row.get(0);
+        let value: i64 = row.try_get(1).map_err(postgres_error)?;
+        let token = u64::try_from(value).map_err(|_| {
+            Error::Backend(format!(
+                "postgres claim token sequence returned invalid value {value}"
+            ))
+        })?;
+        tokens.insert(id, token);
+    }
+    ids.iter()
+        .map(|id| {
+            tokens.remove(id).ok_or_else(|| {
+                Error::Backend(format!("postgres did not return a claim token for {id}"))
+            })
+        })
+        .collect()
 }
 
 async fn insert_history_event(

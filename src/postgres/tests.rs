@@ -969,7 +969,37 @@ fn postgres_hot_path_ids_use_sequences_without_meta_counters() {
 }
 
 #[test]
-fn postgres_batch_claim_honors_shard_filter_when_configured() {
+fn postgres_claim_tokens_follow_selected_ids_and_fail_closed_on_bad_rows() {
+    block_on_tokio(async {
+        let Some(url) = postgres_url_or_skip("Postgres claim token ordering") else {
+            return;
+        };
+        let backend = PostgresBackend::connect_with_config(
+            PostgresBackendConfig::new(url).schema(test_schema("token_order")),
+        )
+        .await
+        .unwrap();
+        let client = backend.client().await.unwrap();
+        let rows = client
+            .query(
+                "values ('b', 9::bigint), ('a', 2), ('c', -1), ('d', null)",
+                &[],
+            )
+            .await
+            .unwrap();
+        let ids = ["a", "b"];
+        assert_eq!(ordered_claim_tokens(&ids, &rows[..2]).unwrap(), [2, 9]);
+        assert!(ordered_claim_tokens(&ids, &rows[..1]).is_err());
+        assert!(ordered_claim_tokens(&["a", "x"], &rows[..2]).is_err());
+        assert!(ordered_claim_tokens(&["a", "c"], &rows[1..3]).is_err());
+        assert!(ordered_claim_tokens(&["d"], &rows[3..]).is_err());
+        drop(client);
+        backend.drop_schema().await.unwrap();
+    });
+}
+
+#[test]
+fn postgres_scalar_and_batch_claim_honor_shard_filter_when_configured() {
     block_on_tokio(async {
         let Some(url) = postgres_url_or_skip("Postgres shard-filter claim test") else {
             return;
@@ -1004,7 +1034,7 @@ fn postgres_batch_claim_honors_shard_filter_when_configured() {
         backend
             .start_workflow(crate::StartWorkflowRequest {
                 namespace: namespace.clone(),
-                workflow_id: other_workflow_id,
+                workflow_id: other_workflow_id.clone(),
                 workflow_type: workflow_type.clone(),
                 task_queue: queue.clone(),
                 input: crate::encode_payload(&"other").unwrap(),
@@ -1012,20 +1042,39 @@ fn postgres_batch_claim_honors_shard_filter_when_configured() {
             .await
             .unwrap();
 
+        let worker = WorkerId::new("postgres-shard-filter-worker");
+        let mut claim = ClaimWorkflowTaskOptions {
+            namespace,
+            task_queue: queue,
+            registered_workflow_types: vec![workflow_type],
+            lease_duration: Duration::from_secs(30),
+            shard_filter: None,
+        };
+        for shards in [vec![], vec![ShardId(1)]] {
+            claim.shard_filter = Some(shards);
+            assert!(
+                backend
+                    .claim_workflow_task(worker.clone(), claim.clone())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        claim.shard_filter = Some(vec![other_shard]);
+        let other = backend
+            .claim_workflow_task(worker.clone(), claim.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.workflow_id, other_workflow_id);
+        backend
+            .release_workflow_task(other.claim, crate::WorkflowTaskRelease::immediate())
+            .await
+            .unwrap();
+
+        claim.shard_filter = Some(vec![target_shard]);
         let claimed = backend
-            .claim_workflow_tasks(
-                WorkerId::new("postgres-shard-filter-worker"),
-                crate::ClaimWorkflowTasksOptions {
-                    claim: crate::ClaimWorkflowTaskOptions {
-                        namespace,
-                        task_queue: queue,
-                        registered_workflow_types: vec![workflow_type],
-                        lease_duration: Duration::from_secs(30),
-                        shard_filter: Some(vec![target_shard]),
-                    },
-                    limit: 8,
-                },
-            )
+            .claim_workflow_tasks(worker, ClaimWorkflowTasksOptions { claim, limit: 8 })
             .await
             .unwrap();
         assert_eq!(claimed.len(), 1);
