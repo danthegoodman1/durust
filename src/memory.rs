@@ -233,6 +233,24 @@ impl<K: Ord + Clone, V: Clone> Table<K, V> {
     fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {
         self.range(..)
     }
+    fn first(&self) -> Option<(&K, &V)> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, v) => Some((k, v)),
+            Self::Many(rows) => rows.get_min().map(|(k, v)| (k.as_ref(), v.as_ref())),
+        }
+    }
+    // A queue normally yields its first record. Only build a range cursor
+    // if the head is held, delayed, or not registered here.
+    fn first_key_where(&self, eligible: impl Fn(&V) -> bool) -> Option<&K> {
+        let (key, value) = self.first()?;
+        if eligible(value) {
+            return Some(key);
+        }
+        self.iter()
+            .skip(1)
+            .find_map(|(k, v)| eligible(v).then_some(k))
+    }
     fn range(
         &self,
         range: impl std::ops::RangeBounds<K>,
@@ -389,14 +407,36 @@ impl DerefMut for MemoryTransaction<'_> {
 struct Waits {
     timers: Table<WaitId, WaitRecord>,
     signals: Table<WaitId, WaitRecord>,
-    by_run: Table<(RunId, WaitId), WaitRecord>,
+    by_run: Table<RunId, Table<WaitId, WaitRecord>>,
 }
 
 impl Waits {
-    fn upsert(&mut self, owner: &RunId, wait: WaitRecord) {
-        if wait.run_id != *owner || wait.command_id.run_id != *owner {
+    fn upsert(&mut self, owner: &RunId, waits: Vec<WaitRecord>) {
+        let Some(first) = waits.first() else {
+            return;
+        };
+        let owned = |wait: &WaitRecord| wait.run_id == *owner && wait.command_id.run_id == *owner;
+        // The first batch of a single kind defines identical global and
+        // local indexes. Share the tree until a later write separates them.
+        if self.by_run.is_empty() && waits.iter().all(|wait| wait.kind == first.kind) {
+            let index = match first.kind {
+                WaitKind::Timer => &mut self.timers,
+                WaitKind::Signal => &mut self.signals,
+            };
+            for wait in waits.into_iter().filter(owned) {
+                index.insert(wait.wait_id.clone(), wait);
+            }
+            if !index.is_empty() {
+                self.by_run.insert(owner.clone(), index.clone());
+            }
             return;
         }
+        for wait in waits.into_iter().filter(owned) {
+            self.upsert_one(owner, wait);
+        }
+    }
+
+    fn upsert_one(&mut self, owner: &RunId, wait: WaitRecord) {
         let (current, other) = match wait.kind {
             WaitKind::Timer => (&mut self.timers, &mut self.signals),
             WaitKind::Signal => (&mut self.signals, &mut self.timers),
@@ -412,39 +452,47 @@ impl Waits {
                 other.remove(&wait.wait_id);
             }
         }
+        let id = Arc::new(wait.wait_id.clone());
         let wait = Arc::new(wait);
-        self.by_run.insert_shared(
-            Arc::new((owner.clone(), wait.wait_id.clone())),
-            wait.clone(),
-        );
-        current.insert_shared(Arc::new(wait.wait_id.clone()), wait);
+        if let Some(local) = self.by_run.get_mut(owner) {
+            local.insert_shared(id.clone(), wait.clone());
+        } else {
+            self.by_run
+                .insert(owner.clone(), Table::One(id.clone(), wait.clone()));
+        }
+        current.insert_shared(id, wait);
     }
 
     fn remove(&mut self, owner: &RunId, id: &WaitId) {
-        if let Some((_, wait)) = self.by_run.remove(&(owner.clone(), id.clone())) {
-            match wait.kind {
-                WaitKind::Timer => self.timers.remove(id),
-                WaitKind::Signal => self.signals.remove(id),
-            };
+        if let Some(local) = self.by_run.get_mut(owner)
+            && let Some((_, wait)) = local.remove(id)
+        {
+            if local.is_empty() {
+                self.by_run.remove(owner);
+            }
+            self.remove_global(&wait);
         }
     }
 
-    fn for_run<'a>(&'a self, owner: &'a RunId) -> impl Iterator<Item = &'a WaitRecord> {
-        self.by_run
-            .range((owner.clone(), WaitId::new(""))..)
-            .take_while(move |((id, _), _)| id == owner)
-            .map(|(_, wait)| wait)
+    fn remove_global(&mut self, wait: &WaitRecord) {
+        match wait.kind {
+            WaitKind::Timer => self.timers.remove(&wait.wait_id),
+            WaitKind::Signal => self.signals.remove(&wait.wait_id),
+        };
+    }
+
+    fn for_run(&self, owner: &RunId) -> impl Iterator<Item = &WaitRecord> {
+        self.by_run.get(owner).into_iter().flat_map(Table::values)
     }
 
     fn clear_run(&mut self, owner: &RunId) {
-        if self.by_run.is_empty() {
-            return;
-        }
-        if self.by_run.spans_only(|(id, _), _| id == owner) {
-            *self = Self::default();
-        } else {
-            for wait in self.clone().for_run(owner) {
-                self.remove(owner, &wait.wait_id);
+        if let Some((_, local)) = self.by_run.remove(owner) {
+            if self.by_run.is_empty() {
+                *self = Self::default();
+            } else {
+                for wait in local.values() {
+                    self.remove_global(wait);
+                }
             }
         }
     }
@@ -460,7 +508,7 @@ struct MemoryState {
     runs: Table<RunId, RunRecord>,
     // Exactly one entry per outstanding workflow task, including held and
     // delayed tasks. Empty routes are removed with their last task.
-    ready_runs: im::OrdMap<Arc<WorkflowRoute>, Table<RunId, ReadyTask>>,
+    ready_runs: im::OrdMap<Arc<WorkflowQueue>, Table<RunId, ReadyTask>>,
     // Reverse of the parent links of open children, in cancellation order.
     live_children: Table<(RunId, RunId), ChildParentLink>,
     // Partition at completion. Both sets retain payload roots until the
@@ -497,14 +545,14 @@ struct StoredPayloadBlob {
 // A claim can reject other queues, unregistered types and held leases
 // directly in the ordered task list, without loading any run histories.
 #[derive(Clone, PartialOrd, Ord, PartialEq, Eq)]
-struct WorkflowRoute {
+struct WorkflowQueue {
     namespace: Namespace,
-    workflow_type: crate::WorkflowType,
     task_queue: crate::TaskQueue,
 }
 
 #[derive(Clone)]
 struct ReadyTask {
+    workflow_type: Arc<crate::WorkflowType>,
     reason: WorkflowTaskReason,
     ready_at: Option<TimestampMs>,
     claim: Option<WorkflowClaim>,
@@ -512,7 +560,8 @@ struct ReadyTask {
 
 #[derive(Clone)]
 struct RunRecord {
-    route: Arc<WorkflowRoute>,
+    workflow_type: Arc<crate::WorkflowType>,
+    route: Arc<WorkflowQueue>,
     workflow_id: WorkflowId,
     history: im::Vector<Arc<HistoryEvent>>,
     // Child lifecycle events by command sequence. A true value means a
@@ -527,25 +576,32 @@ impl MemoryState {
     // Share those and the queue's immutable routing information.
     fn insert_started_run(
         &mut self,
-        route: WorkflowRoute,
+        route: WorkflowQueue,
+        workflow_type: crate::WorkflowType,
         workflow_id: WorkflowId,
         input: PayloadRef,
         parent: Option<Arc<ChildParentLink>>,
     ) -> RunId {
         self.next_run_id += 1;
         let id = Arc::new(RunId::new(format!("run-{}", self.next_run_id)));
-        let route = self
-            .ready_runs
-            .get_key_value(&route)
-            .map(|(route, _)| route.clone())
-            .unwrap_or_else(|| Arc::new(route));
         let start = HistoryEvent {
             event_id: EventId(1),
             data: HistoryEventData::WorkflowStarted {
-                workflow_type: route.workflow_type.clone(),
+                workflow_type: workflow_type.clone(),
                 input,
             },
         };
+        // Fanout usually creates many tasks of one type on one queue.
+        // Share the head's type on a match, without a separate registry.
+        let existing = self.ready_runs.get_key_value(&route);
+        let route = existing
+            .map(|(key, _)| key.clone())
+            .unwrap_or_else(|| Arc::new(route));
+        let workflow_type = existing
+            .and_then(|(_, queue)| queue.first())
+            .filter(|(_, task)| *task.workflow_type == workflow_type)
+            .map(|(_, task)| task.workflow_type.clone())
+            .unwrap_or_else(|| Arc::new(workflow_type));
         if let Some(link) = &parent {
             self.live_children.insert_shared(
                 Arc::new((link.command_id.run_id.clone(), (*id).clone())),
@@ -562,6 +618,7 @@ impl MemoryState {
             .insert_shared(
                 id.clone(),
                 Arc::new(ReadyTask {
+                    workflow_type: workflow_type.clone(),
                     reason: WorkflowTaskReason::WorkflowStarted,
                     ready_at: None,
                     claim: None,
@@ -571,6 +628,7 @@ impl MemoryState {
             id.clone(),
             Arc::new(RunRecord {
                 route,
+                workflow_type,
                 workflow_id,
                 history: im::vector![Arc::new(start)],
                 child_events: Table::default(),
@@ -593,6 +651,7 @@ impl MemoryState {
             queue.insert(
                 id.clone(),
                 ReadyTask {
+                    workflow_type: run.workflow_type.clone(),
                     reason,
                     ready_at: None,
                     claim: None,
@@ -815,11 +874,11 @@ impl DurableBackend for MemoryBackend {
             Err(err) => return Box::pin(ready(Err(err))),
         };
         let run_id = state.insert_started_run(
-            WorkflowRoute {
+            WorkflowQueue {
                 namespace: req.namespace,
-                workflow_type: req.workflow_type,
                 task_queue: req.task_queue,
             },
+            req.workflow_type,
             req.workflow_id,
             input,
             None,
@@ -892,32 +951,26 @@ impl DurableBackend for MemoryBackend {
         // Validation precedes the first write; no fallible operation follows it.
         let mut state = self.state.lock().expect("memory backend mutex poisoned");
         let now = state.now;
-        // Take the lowest eligible RunId across all matching types, as a
-        // single ordered scan would, regardless of registration order.
-        let Some(run_id) = state
-            .ready_runs
-            .iter()
-            .filter(|(route, _)| {
-                route.namespace == opts.namespace
-                    && route.task_queue == opts.task_queue
-                    && opts
-                        .registered_workflow_types
-                        .contains(&route.workflow_type)
+        // All types in a queue share one RunId order. Stop at the first
+        // eligible task, independent of the worker's registration order.
+        let route = WorkflowQueue {
+            namespace: opts.namespace,
+            task_queue: opts.task_queue,
+        };
+        let inner = &mut *state;
+        let Some(queue) = inner.ready_runs.get_mut(&route) else {
+            return Box::pin(ready(Ok(None)));
+        };
+        let Some(run_id) = queue
+            .first_key_where(|task| {
+                WorkflowClaim::reclaimable(&task.claim, now)
+                    && task.ready_at.is_none_or(|at| at <= now)
+                    && opts.registered_workflow_types.contains(&task.workflow_type)
             })
-            .filter_map(|(_, queue)| {
-                queue.iter().find_map(|(id, task)| {
-                    (WorkflowClaim::reclaimable(&task.claim, now)
-                        && task.ready_at.is_none_or(|at| at <= now))
-                    .then_some(id)
-                })
-            })
-            .min()
             .cloned()
         else {
             return Box::pin(ready(Ok(None)));
         };
-
-        let inner = &mut *state;
         let run = inner.runs.get(&run_id).expect("queued run");
         let replay_target_event_id = run
             .history
@@ -925,32 +978,26 @@ impl DurableBackend for MemoryBackend {
             .map_or(EventId::ZERO, |event| event.event_id);
         inner.next_claim_token += 1;
         let token = inner.next_claim_token;
-        let task = inner
-            .ready_runs
-            .get_mut(&run.route)
-            .and_then(|queue| queue.get_mut(&run_id))
-            .expect("selected task");
+        let task = queue.get_mut(&run_id).expect("selected task");
         let reason = task.reason.clone();
         task.claim = Some(WorkflowClaim {
             token,
             lease_until: TimestampMs(claim_lease_until_ms(now, opts.lease_duration)),
             tail_at_claim: replay_target_event_id,
         });
-        let prefetched_history = run
+        let mut prefetched_history = run
             .history
             .iter()
             .rev()
             .take(16)
             .map(|event| (**event).clone())
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+            .collect::<Vec<_>>();
+        prefetched_history.reverse();
 
         let task = ClaimedWorkflowTask {
             run_id: run_id.clone(),
             workflow_id: run.workflow_id.clone(),
-            workflow_type: run.route.workflow_type.clone(),
+            workflow_type: (*run.workflow_type).clone(),
             claim: WorkflowTaskClaim {
                 run_id,
                 worker_id,
@@ -1304,9 +1351,7 @@ impl DurableBackend for MemoryBackend {
         // A closing run clears every wait below. No intermediate change
         // to its waits can be observed within the transaction.
         if !closing {
-            for wait in upsert_waits {
-                state.waits.upsert(&claim.run_id, wait);
-            }
+            state.waits.upsert(&claim.run_id, upsert_waits);
             for wait_id in delete_waits {
                 state.waits.remove(&claim.run_id, &wait_id);
             }
@@ -1423,14 +1468,14 @@ impl DurableBackend for MemoryBackend {
         // Validation precedes the first write; no fallible operation follows it.
         let mut state = self.state.lock().expect("memory backend mutex poisoned");
         let now = state.now;
-        let Some(run) = state.runs.get(&claim.run_id) else {
+        let inner = &mut *state;
+        let Some(run) = inner.runs.get(&claim.run_id) else {
             return Box::pin(ready(Err(Error::RunNotFound(claim.run_id))));
         };
         let became_ready = !run.terminal;
-        let route = run.route.clone();
-        let Some(task) = state
+        let Some(task) = inner
             .ready_runs
-            .get_mut(&route)
+            .get_mut(&run.route)
             .and_then(|queue| queue.get_mut(&claim.run_id))
         else {
             return Box::pin(ready(Err(Error::StaleLease)));
@@ -2448,7 +2493,7 @@ fn change_version_record_for_run(
     Some(WorkflowChangeVersionRecord {
         namespace: run.route.namespace.clone(),
         workflow_id: run.workflow_id.clone(),
-        workflow_type: run.route.workflow_type.clone(),
+        workflow_type: (*run.workflow_type).clone(),
         run_id: run_id.clone(),
         change_id,
         version,
@@ -2655,11 +2700,11 @@ fn start_child_run(state: &mut MemoryState, message: &ChildStartOutboxMessage) -
         .get(&message.command_id.run_id)
         .ok_or_else(|| Error::RunNotFound(message.command_id.run_id.clone()))?;
     Ok(state.insert_started_run(
-        WorkflowRoute {
+        WorkflowQueue {
             namespace: parent_run.route.namespace.clone(),
-            workflow_type: message.workflow_type.clone(),
             task_queue: message.task_queue.clone(),
         },
+        message.workflow_type.clone(),
         message.workflow_id.clone(),
         message.input.clone(),
         Some(Arc::new(ChildParentLink {
@@ -2766,6 +2811,7 @@ fn continue_run_as_new(state: &mut MemoryState, old_run_id: &RunId, event: Histo
     };
     state.insert_started_run(
         (*old_run.route).clone(),
+        (*old_run.workflow_type).clone(),
         old_run.workflow_id.clone(),
         input,
         old_run.parent.clone(),
@@ -4066,6 +4112,10 @@ mod tests {
             assert_eq!(table.is_empty(), model.is_empty());
             assert!(table.iter().eq(model.iter()));
             for first in [0, 1, 32, 64, 128, 256, 512, 513] {
+                assert_eq!(
+                    table.first_key_where(|v| *v >= first),
+                    model.iter().find_map(|(k, v)| (*v >= first).then_some(k))
+                );
                 let range = first..=first + 64;
                 assert!(table.range(range.clone()).eq(model.range(range.clone())));
                 assert!(
@@ -4619,6 +4669,42 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_first_batch_separates_on_replacement_and_another_owners_insert() {
+        let owner = RunId::new("run-1");
+        let other = RunId::new("run-10");
+        for kind in [WaitKind::Timer, WaitKind::Signal] {
+            let mut waits = Waits::default();
+            let wait = |run: &RunId, n| WaitRecord {
+                wait_id: WaitId::new(format!("external/{n}")),
+                run_id: run.clone(),
+                command_id: crate::command_id(run, n),
+                kind: kind.clone(),
+                key: n.to_string(),
+                ready_at: (kind == WaitKind::Timer).then_some(TimestampMs(10)),
+            };
+            let mut batch: Vec<_> = (0..129).map(|i| wait(&owner, i)).collect();
+            batch.push(wait(&other, 0));
+            batch.push(wait(&other, 200));
+            let mut last = wait(&owner, 0);
+            last.key = "updated".into();
+            batch.push(last);
+            waits.upsert(&owner, batch);
+            let snapshot = waits.clone();
+            waits.upsert(&other, vec![wait(&other, 0), wait(&other, 200)]);
+            waits.remove(&owner, &wait(&owner, 0).wait_id);
+            assert_eq!(waits.for_run(&owner).count(), 128);
+            assert_eq!(snapshot.for_run(&owner).count(), 129);
+            assert_eq!(snapshot.for_run(&owner).next().unwrap().key, "updated");
+            assert_eq!(snapshot.for_run(&other).count(), 0);
+            waits.clear_run(&owner);
+            assert_eq!(waits.for_run(&other).next().unwrap().key, "200");
+            assert_eq!(waits.timers.len() + waits.signals.len(), 1);
+            waits.clear_run(&other);
+            assert!(waits.timers.is_empty() && waits.signals.is_empty());
+        }
+    }
+
+    #[test]
     fn wait_indexes_agree_after_replacement_foreign_mutations_and_cleanup() {
         let mut waits = Waits::default();
         let owners = [
@@ -4643,16 +4729,16 @@ mod tests {
                 key: "ready".into(),
                 ready_at: None,
             };
-            waits.upsert(owner, wait.clone());
+            waits.upsert(owner, vec![wait.clone()]);
             if i % 2 == 0 {
                 wait.kind = WaitKind::Timer;
                 wait.ready_at = Some(TimestampMs(10));
-                waits.upsert(owner, wait.clone());
+                waits.upsert(owner, vec![wait.clone()]);
             }
             if i % 4 == 0 {
                 wait.kind = WaitKind::Signal;
                 wait.ready_at = None;
-                waits.upsert(owner, wait.clone());
+                waits.upsert(owner, vec![wait.clone()]);
             }
             expected.insert(id.clone(), (owner, wait.kind.clone()));
             wait.kind = if wait.kind == WaitKind::Timer {
@@ -4662,7 +4748,7 @@ mod tests {
             };
             wait.run_id = other.clone();
             wait.command_id.run_id = other.clone();
-            waits.upsert(other, wait);
+            waits.upsert(other, vec![wait]);
             waits.remove(other, &id);
             if i % 5 == 1 {
                 waits.remove(owner, &id);
@@ -4682,7 +4768,10 @@ mod tests {
             assert_eq!(local, model);
             waits.clear_run(owner);
             expected.retain(|_, (run, _)| *run != owner);
-            assert_eq!(waits.by_run.len(), expected.len());
+            assert_eq!(
+                waits.by_run.values().map(Table::len).sum::<usize>(),
+                expected.len()
+            );
             for (kind, index) in [
                 (WaitKind::Timer, &waits.timers),
                 (WaitKind::Signal, &waits.signals),
