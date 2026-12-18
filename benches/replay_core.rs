@@ -1106,29 +1106,36 @@ fn postgres_provider_hot_paths(c: &mut Criterion) {
         });
     });
 
-    group.bench_function("workflow_task_append_commit_postgres", |b| {
-        let database_url = database_url.clone();
-        b.iter_custom(|iters| {
-            measure_postgres_bench(
-                database_url.clone(),
-                "commit",
-                iters,
-                setup_postgres_claimed_workflow_for_commit,
-                |fixture, values| {
-                    fixture.runtime.block_on(async {
-                        for (claimed, batch) in values {
-                            let outcome = fixture
-                                .backend
-                                .commit_workflow_task(claimed.claim, batch)
-                                .await
-                                .unwrap();
-                            assert!(outcome.0 > 0);
-                        }
-                    });
-                },
-            )
+    for (name, count) in [
+        ("workflow_task_append_commit_postgres", 1),
+        ("workflow_task_append_commit_256_postgres", 256),
+    ] {
+        group.bench_function(name, |b| {
+            let database_url = database_url.clone();
+            b.iter_custom(|iters| {
+                measure_postgres_bench(
+                    database_url.clone(),
+                    "commit",
+                    iters,
+                    |fixture, iteration| {
+                        setup_postgres_claimed_workflow_for_commit(fixture, iteration, count)
+                    },
+                    |fixture, values| {
+                        fixture.runtime.block_on(async {
+                            for (claimed, batch) in values {
+                                let outcome = fixture
+                                    .backend
+                                    .commit_workflow_task(claimed.claim, batch)
+                                    .await
+                                    .unwrap();
+                                assert_eq!(outcome.0, 1 + count);
+                            }
+                        });
+                    },
+                )
+            });
         });
-    });
+    }
 
     group.bench_function("history_stream_postgres", |b| {
         let database_url = database_url.clone();
@@ -3437,47 +3444,42 @@ fn claim_postgres_workflow_task(
 fn setup_postgres_claimed_workflow_for_commit(
     fixture: &PostgresBenchFixture,
     iteration: u64,
+    count: u64,
 ) -> (ClaimedWorkflowTask, WorkflowTaskCommit) {
     start_postgres_workflow(fixture, "commit", iteration);
     let claimed = claim_postgres_workflow_task(fixture, "bench-postgres-commit-worker");
     let input = durust::encode_payload(&BenchInput { value: 10 }).unwrap();
-    let scheduled = ActivityScheduled {
-        command_id: durust::provider::command_id(&claimed.run_id, 1),
-        activity_name: ActivityName::new("bench.double"),
-        task_queue: TaskQueue::new("activities"),
-        retry_policy: durust::RetryPolicy::none(),
-        start_to_close_timeout: None,
-        heartbeat_timeout: None,
-        fingerprint: durust::provider::activity_fingerprint(
-            ActivityName::new("bench.double"),
-            durust::payload_digest(&input),
-            "sha256:bench-options".to_owned(),
-        ),
-        input,
-    };
-    let activity_task = ActivityTask::from_scheduled(&scheduled);
-    (
-        claimed,
-        WorkflowTaskCommit {
-            append_events: vec![NewHistoryEvent::new(HistoryEventData::ActivityScheduled(
+    let mut commit = WorkflowTaskCommit::default();
+    for seq in 1..=count {
+        let scheduled = ActivityScheduled {
+            command_id: durust::provider::command_id(&claimed.run_id, seq),
+            activity_name: ActivityName::new("bench.double"),
+            task_queue: TaskQueue::new("activities"),
+            retry_policy: durust::RetryPolicy::none(),
+            start_to_close_timeout: None,
+            heartbeat_timeout: None,
+            fingerprint: durust::provider::activity_fingerprint(
+                ActivityName::new("bench.double"),
+                durust::payload_digest(&input),
+                "sha256:bench-options".to_owned(),
+            ),
+            input: input.clone(),
+        };
+        commit
+            .schedule_activities
+            .push(ActivityTask::from_scheduled(&scheduled));
+        commit
+            .append_events
+            .push(NewHistoryEvent::new(HistoryEventData::ActivityScheduled(
                 scheduled,
-            ))],
-            upsert_waits: Vec::new(),
-            schedule_activities: vec![activity_task],
-            schedule_activity_maps: Vec::new(),
-            schedule_child_workflow_maps: Vec::new(),
-            start_child_workflows: Vec::new(),
-            consume_signals: Vec::new(),
-            delete_waits: Vec::new(),
-            cancel_commands: Vec::new(),
-            query_projection: None,
-        },
-    )
+            )));
+    }
+    (claimed, commit)
 }
 
 #[cfg(feature = "postgres")]
 fn setup_postgres_scheduled_activity(fixture: &PostgresBenchFixture, iteration: u64) {
-    let (claimed, batch) = setup_postgres_claimed_workflow_for_commit(fixture, iteration);
+    let (claimed, batch) = setup_postgres_claimed_workflow_for_commit(fixture, iteration, 1);
     fixture
         .runtime
         .block_on(fixture.backend.commit_workflow_task(claimed.claim, batch))

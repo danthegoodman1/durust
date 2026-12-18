@@ -2775,10 +2775,42 @@ impl PostgresBackend {
             .collect::<Vec<_>>();
         insert_history_event_rows(tx, schema, &history_rows).await?;
 
-        insert_activity_task_rows_for_simple_commits_tx(tx, schema, &prepared).await?;
-        upsert_wait_rows_for_simple_commits_tx(tx, schema, &prepared).await?;
-        mark_signal_rows_consumed_for_simple_commits_tx(tx, schema, &prepared).await?;
-        delete_wait_rows_for_simple_commits_tx(tx, schema, &prepared).await?;
+        insert_activity_task_rows_tx(
+            tx,
+            schema,
+            prepared
+                .iter()
+                .map(|c| (c.namespace.as_str(), c.schedule_activities.as_slice())),
+        )
+        .await?;
+        upsert_wait_rows_tx(
+            tx,
+            schema,
+            prepared.iter().map(|c| {
+                (
+                    c.namespace.as_str(),
+                    &c.claim.run_id,
+                    c.upsert_waits.as_slice(),
+                )
+            }),
+        )
+        .await?;
+        mark_signal_rows_consumed_tx(
+            tx,
+            schema,
+            prepared
+                .iter()
+                .map(|c| (&c.claim.run_id, c.consume_signals.as_slice())),
+        )
+        .await?;
+        delete_wait_rows_tx(
+            tx,
+            schema,
+            prepared
+                .iter()
+                .map(|c| (&c.claim.run_id, c.delete_waits.as_slice())),
+        )
+        .await?;
         upsert_query_projection_rows_for_simple_commits_tx(tx, schema, &prepared).await?;
 
         let terminal_runs = prepared
@@ -3054,28 +3086,12 @@ impl PostgresBackend {
             ready_after_commit = Some(reason);
         }
 
-        for task in schedule_activities {
-            let task_blob = rmp_serde::to_vec_named(&task)
-                .map_err(|err| Error::PayloadEncode(err.to_string()))?;
-            tx.execute_cached(
-                &format!(
-                    "insert into {schema}.activity_tasks
-                     (activity_id, namespace, run_id, activity_name, task_queue, task,
-                      claim_token, completed, timeout_at_ms, heartbeat_deadline_at_ms)
-                     values ($1, $2, $3, $4, $5, $6, null, false, null, null)"
-                ),
-                &[
-                    &task.activity_id.0,
-                    &namespace,
-                    &task.run_id.0,
-                    &task.activity_name.0,
-                    &task.task_queue.0,
-                    &task_blob,
-                ],
-            )
-            .await
-            .map_err(postgres_error)?;
-        }
+        insert_activity_task_rows_tx(
+            tx,
+            schema,
+            [(namespace.as_str(), schedule_activities.as_slice())],
+        )
+        .await?;
 
         // The query projection records the history point the workflow task
         // itself observed, so it keeps the tail reached before the map loops
@@ -3181,58 +3197,23 @@ impl PostgresBackend {
             }
         }
 
-        // Fenced to the claimed run, as in the memory provider.
-        for wait in batch.upsert_waits {
-            if wait.run_id != claim.run_id || wait.command_id.run_id != claim.run_id {
-                continue;
-            }
-            tx.execute_cached(
-                &format!(
-                    "insert into {schema}.active_waits
-                     (wait_id, namespace, run_id, command_seq, kind, wait_key, ready_at_ms)
-                     values ($1, $2, $3, $4, $5, $6, $7)
-                     on conflict(wait_id) do update set
-                        namespace = excluded.namespace,
-                        run_id = excluded.run_id,
-                        command_seq = excluded.command_seq,
-                        kind = excluded.kind,
-                        wait_key = excluded.wait_key,
-                        ready_at_ms = excluded.ready_at_ms
-                        where active_waits.run_id = excluded.run_id"
-                ),
-                &[
-                    &wait.wait_id.0,
-                    &namespace,
-                    &wait.run_id.0,
-                    &i64::try_from(wait.command_id.seq.0).unwrap_or(i64::MAX),
-                    &wait_kind_to_str(&wait.kind),
-                    &wait.key,
-                    &wait.ready_at.map(|ready_at| ready_at.0),
-                ],
-            )
-            .await
-            .map_err(postgres_error)?;
-        }
-
-        for signal_id in batch.consume_signals {
-            tx.execute_cached(
-                &format!(
-                    "update {schema}.signals set consumed = true where signal_id = $1 and (namespace,workflow_id) = (select namespace,workflow_id from {schema}.workflow_instances where run_id=$2)"
-                ),
-                &[&signal_id.0, &claim.run_id.0],
-            )
-            .await
-            .map_err(postgres_error)?;
-        }
-
-        for wait_id in batch.delete_waits {
-            tx.execute_cached(
-                &format!("delete from {schema}.active_waits where wait_id = $1 and run_id = $2"),
-                &[&wait_id.0, &claim.run_id.0],
-            )
-            .await
-            .map_err(postgres_error)?;
-        }
+        upsert_wait_rows_tx(
+            tx,
+            schema,
+            [(
+                namespace.as_str(),
+                &claim.run_id,
+                batch.upsert_waits.as_slice(),
+            )],
+        )
+        .await?;
+        mark_signal_rows_consumed_tx(
+            tx,
+            schema,
+            [(&claim.run_id, batch.consume_signals.as_slice())],
+        )
+        .await?;
+        delete_wait_rows_tx(tx, schema, [(&claim.run_id, batch.delete_waits.as_slice())]).await?;
 
         for command_id in batch.cancel_commands {
             cancel_command_operational_state_tx(self, tx, schema, &command_id).await?;
@@ -7014,10 +6995,10 @@ fn postgres_simple_batch_terminal_event_eligible(data: &HistoryEventData) -> boo
     )
 }
 
-async fn insert_activity_task_rows_for_simple_commits_tx(
+async fn insert_activity_task_rows_tx<'a>(
     tx: &Transaction<'_>,
     schema: &str,
-    commits: &[PreparedSimpleWorkflowCommit],
+    commits: impl IntoIterator<Item = (&'a str, &'a [ActivityTask])>,
 ) -> Result<()> {
     let mut activity_ids = Vec::new();
     let mut namespaces = Vec::new();
@@ -7025,13 +7006,13 @@ async fn insert_activity_task_rows_for_simple_commits_tx(
     let mut activity_names = Vec::new();
     let mut task_queues = Vec::new();
     let mut task_blobs = Vec::new();
-    for commit in commits {
-        for task in &commit.schedule_activities {
-            activity_ids.push(task.activity_id.0.clone());
-            namespaces.push(commit.namespace.clone());
-            run_ids.push(task.run_id.0.clone());
-            activity_names.push(task.activity_name.0.clone());
-            task_queues.push(task.task_queue.0.clone());
+    for (namespace, tasks) in commits {
+        for task in tasks {
+            activity_ids.push(&task.activity_id.0);
+            namespaces.push(namespace);
+            run_ids.push(&task.run_id.0);
+            activity_names.push(&task.activity_name.0);
+            task_queues.push(&task.task_queue.0);
             task_blobs.push(
                 rmp_serde::to_vec_named(task)
                     .map_err(|err| Error::PayloadEncode(err.to_string()))?,
@@ -7066,10 +7047,10 @@ async fn insert_activity_task_rows_for_simple_commits_tx(
     Ok(())
 }
 
-async fn upsert_wait_rows_for_simple_commits_tx(
+async fn upsert_wait_rows_tx<'a>(
     tx: &Transaction<'_>,
     schema: &str,
-    commits: &[PreparedSimpleWorkflowCommit],
+    commits: impl IntoIterator<Item = (&'a str, &'a RunId, &'a [crate::WaitRecord])>,
 ) -> Result<()> {
     let mut wait_ids = Vec::new();
     let mut namespaces = Vec::new();
@@ -7078,33 +7059,37 @@ async fn upsert_wait_rows_for_simple_commits_tx(
     let mut kinds = Vec::new();
     let mut keys = Vec::new();
     let mut ready_at_ms = Vec::new();
-    for commit in commits {
-        for wait in &commit.upsert_waits {
-            // Fenced to the claimed run, as in the scalar path.
-            if wait.run_id != commit.claim.run_id || wait.command_id.run_id != commit.claim.run_id {
+    for (namespace, run_id, waits) in commits {
+        for wait in waits {
+            // Apply the ownership fence before resolving duplicate wait IDs.
+            if wait.run_id != *run_id || wait.command_id.run_id != *run_id {
                 continue;
             }
-            wait_ids.push(wait.wait_id.0.clone());
-            namespaces.push(commit.namespace.clone());
-            run_ids.push(wait.run_id.0.clone());
+            wait_ids.push(&wait.wait_id.0);
+            namespaces.push(namespace);
+            run_ids.push(&wait.run_id.0);
             command_seqs.push(i64::try_from(wait.command_id.seq.0).unwrap_or(i64::MAX));
-            kinds.push(wait_kind_to_str(&wait.kind).to_owned());
-            keys.push(wait.key.clone());
+            kinds.push(wait_kind_to_str(&wait.kind));
+            keys.push(&wait.key);
             ready_at_ms.push(wait.ready_at.map(|ready_at| ready_at.0));
         }
     }
     if wait_ids.is_empty() {
         return Ok(());
     }
+    // A single task can replace its own wait repeatedly. Postgres rejects
+    // upserting a key twice, so keep the last valid value. Conflicts between
+    // tasks still use ordered savepoints in commit_workflow_tasks_once.
     tx.execute_cached(
         &format!(
             "insert into {schema}.active_waits
              (wait_id, namespace, run_id, command_seq, kind, wait_key, ready_at_ms)
-             select wait_id, namespace, run_id, command_seq, kind, wait_key, ready_at_ms
+             select distinct on (wait_id) wait_id, namespace, run_id, command_seq, kind, wait_key, ready_at_ms
              from unnest($1::text[], $2::text[], $3::text[], $4::bigint[],
                          $5::text[], $6::text[], $7::bigint[])
-                  as wait_rows(wait_id, namespace, run_id, command_seq, kind, wait_key,
-                               ready_at_ms)
+                  with ordinality as wait_rows(wait_id, namespace, run_id, command_seq,
+                                                kind, wait_key, ready_at_ms, ordinal)
+             order by wait_id, ordinal desc
              on conflict(wait_id) do update set
                 namespace = excluded.namespace,
                 run_id = excluded.run_id,
@@ -7112,7 +7097,7 @@ async fn upsert_wait_rows_for_simple_commits_tx(
                 kind = excluded.kind,
                 wait_key = excluded.wait_key,
                 ready_at_ms = excluded.ready_at_ms
-                        where active_waits.run_id = excluded.run_id"
+                where active_waits.run_id = excluded.run_id"
         ),
         &[
             &wait_ids,
@@ -7129,23 +7114,23 @@ async fn upsert_wait_rows_for_simple_commits_tx(
     Ok(())
 }
 
-async fn mark_signal_rows_consumed_for_simple_commits_tx(
+async fn mark_signal_rows_consumed_tx<'a>(
     tx: &Transaction<'_>,
     schema: &str,
-    commits: &[PreparedSimpleWorkflowCommit],
+    commits: impl IntoIterator<Item = (&'a RunId, &'a [crate::SignalId])>,
 ) -> Result<()> {
     let mut signal_ids = Vec::new();
     let mut run_ids = Vec::new();
-    for commit in commits {
-        for signal_id in &commit.consume_signals {
-            signal_ids.push(signal_id.0.clone());
-            run_ids.push(commit.claim.run_id.0.clone());
+    for (run_id, signals) in commits {
+        for signal_id in signals {
+            signal_ids.push(&signal_id.0);
+            run_ids.push(&run_id.0);
         }
     }
     if signal_ids.is_empty() {
         return Ok(());
     }
-    // Fenced to each item's claimed run, as in the scalar path.
+    // Resolve the logical inbox through the current owner of each claim.
     tx.execute_cached(
         &format!(
             "update {schema}.signals as signals set consumed = true
@@ -7160,17 +7145,17 @@ async fn mark_signal_rows_consumed_for_simple_commits_tx(
     Ok(())
 }
 
-async fn delete_wait_rows_for_simple_commits_tx(
+async fn delete_wait_rows_tx<'a>(
     tx: &Transaction<'_>,
     schema: &str,
-    commits: &[PreparedSimpleWorkflowCommit],
+    commits: impl IntoIterator<Item = (&'a RunId, &'a [crate::WaitId])>,
 ) -> Result<()> {
     let mut wait_ids = Vec::new();
     let mut run_ids = Vec::new();
-    for commit in commits {
-        for wait_id in &commit.delete_waits {
-            wait_ids.push(wait_id.0.clone());
-            run_ids.push(commit.claim.run_id.0.clone());
+    for (run_id, waits) in commits {
+        for wait_id in waits {
+            wait_ids.push(&wait_id.0);
+            run_ids.push(&run_id.0);
         }
     }
     if wait_ids.is_empty() {

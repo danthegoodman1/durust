@@ -6279,15 +6279,26 @@ where
                         fingerprint: durust::provider::timer_fingerprint("sleep_until", now),
                     },
                 )));
-            commit.upsert_waits.push(durust::provider::WaitRecord {
+            let wait = durust::provider::WaitRecord {
                 wait_id: durust::WaitId::new(format!("interleaved-{id}")),
                 run_id: run_id.clone(),
                 command_id,
                 kind: durust::provider::WaitKind::Timer,
                 key: "timer".to_owned(),
                 ready_at: Some(now),
-            });
+            };
+            // Only the last owned value takes effect. A later invalid
+            // command owner may neither replace it nor mask it.
+            let mut superseded = wait.clone();
+            superseded.ready_at = Some(durust::TimestampMs(now.0 + 1));
+            let mut foreign = superseded.clone();
+            foreign.command_id.run_id = durust::RunId::new("unrelated");
+            commit.upsert_waits.extend([superseded, wait, foreign]);
         }
+        let mut removed = commit.upsert_waits[1].clone();
+        removed.wait_id = durust::WaitId::new(format!("deleted-{name}"));
+        commit.delete_waits = vec![removed.wait_id.clone(); 2];
+        commit.upsert_waits.push(removed);
         backend
             .commit_workflow_task(task.claim, commit)
             .await
