@@ -7239,7 +7239,7 @@ async fn insert_activity_map_tx(
     let task_blob =
         rmp_serde::to_vec_named(map_task).map_err(|err| Error::PayloadEncode(err.to_string()))?;
     let inserted = tx
-        .execute(
+        .execute_cached(
             &format!(
                 "insert into {schema}.activity_maps
              (map_command_id, namespace, run_id, command_seq, task, item_count,
@@ -7290,7 +7290,7 @@ async fn activity_map_state_tx(
 ) -> Result<Option<(MapState, String, ActivityMapTask)>> {
     let key = map_command_key(map_command_id);
     let Some(row) = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "select m.namespace, m.task, m.item_count, m.next_ordinal, m.in_flight,
                         m.completed,
@@ -7337,7 +7337,7 @@ async fn child_workflow_map_state_tx(
 ) -> Result<Option<(MapState, String, ChildWorkflowMapTask)>> {
     let key = map_command_key(map_command_id);
     let Some(row) = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "select m.namespace, m.task, m.item_count, m.next_ordinal, m.in_flight,
                         m.completed,
@@ -7472,7 +7472,7 @@ async fn apply_map_effects_tx(
                     .await?;
                 let blob = rmp_serde::to_vec_named(&outcome)
                     .map_err(|err| Error::PayloadEncode(err.to_string()))?;
-                tx.execute(
+                tx.execute_cached(
                     &format!(
                         "insert into {schema}.child_workflow_map_results
                            (map_command_id, item_ordinal, outcome)
@@ -7507,7 +7507,7 @@ async fn apply_map_effects_tx(
                 in_flight,
             } => {
                 let table = task.table();
-                tx.execute(
+                tx.execute_cached(
                     &format!(
                         "update {schema}.{table}
                          set next_ordinal = $1, in_flight = $2
@@ -7556,14 +7556,14 @@ async fn apply_map_effects_tx(
                 cancel_child_workflow_map_children_tx(tx, schema, map_command_id, &reason).await?;
             }
             MapEffect::MarkDescriptorTerminal => {
-                tx.execute(
+                tx.execute_cached(
                     &format!("delete from {schema}.map_input_pages where map_command_id=$1"),
                     &[&key],
                 )
                 .await
                 .map_err(postgres_error)?;
                 let table = task.table();
-                tx.execute(
+                tx.execute_cached(
                     &format!(
                         "update {schema}.{table}
                          set completed = true, in_flight = 0
@@ -7620,7 +7620,7 @@ async fn insert_map_item_batch_tx(
     let mut pages = Vec::new();
     if first_ordinal != 0 {
         let rows = tx
-            .query(
+            .query_cached(
                 &format!(
                     "select first_ordinal, end_ordinal, page_ref from {schema}.map_input_pages
              where map_command_id=$1 and first_ordinal >= (
@@ -7646,7 +7646,7 @@ async fn insert_map_item_batch_tx(
         let starts: Vec<_> = index.iter().map(|p| p.first).collect();
         let ends: Vec<_> = index.iter().map(|p| p.end).collect();
         let refs: Vec<_> = index.iter().map(|p| p.encoded.as_slice()).collect();
-        tx.execute(
+        tx.execute_cached(
             &format!(
                 "insert into {schema}.map_input_pages
             (map_command_id,first_ordinal,end_ordinal,page_ref)
@@ -7707,7 +7707,7 @@ async fn insert_map_item_batch_tx(
             }
             // Every column but `activity_id` and `task` is identical across a
             // map's items, so the batch needs exactly two arrays.
-            tx.execute(
+            tx.execute_cached(
                 &format!(
                     "insert into {schema}.activity_tasks
                      (activity_id, namespace, run_id, activity_name, task_queue, task,
@@ -7803,7 +7803,7 @@ async fn schedule_map_item_retry_tx(
 ) -> Result<()> {
     let activity_id = ActivityId::map_item(map_command_id, ordinal);
     let Some(row) = tx
-        .query_opt(
+        .query_opt_cached(
             &format!("select task from {schema}.activity_tasks where activity_id = $1"),
             &[&activity_id.0],
         )
@@ -7818,7 +7818,7 @@ async fn schedule_map_item_retry_tx(
     task.attempt = next_attempt;
     let task_blob =
         rmp_serde::to_vec_named(&task).map_err(|err| Error::PayloadEncode(err.to_string()))?;
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "update {schema}.activity_tasks
              set task = $1,
@@ -7853,7 +7853,7 @@ async fn abandon_pending_map_items_tx(
         return Ok(());
     }
     let map_prefix = format!("{}:map:%", ActivityId::new(map_command_id).0);
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "update {schema}.activity_tasks
              set completed = true,
@@ -7884,7 +7884,7 @@ async fn insert_child_workflow_map_tx(
     let task_blob =
         rmp_serde::to_vec_named(map_task).map_err(|err| Error::PayloadEncode(err.to_string()))?;
     let inserted = tx
-        .execute(
+        .execute_cached(
             &format!(
                 "insert into {schema}.child_workflow_maps
              (map_command_id, namespace, run_id, command_seq, task, item_count,
@@ -7942,7 +7942,7 @@ async fn complete_child_workflow_map_item_tx(
         return Ok(());
     };
     let already_recorded = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "select 1 from {schema}.child_workflow_map_results
                  where map_command_id = $1 and item_ordinal = $2"
@@ -7995,7 +7995,7 @@ async fn parent_tail_and_terminal_tx(
     run_id: &RunId,
 ) -> Result<Option<(EventId, bool)>> {
     let Some(row) = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "select current_event_id, terminal
                  from {schema}.workflow_instances
@@ -8044,7 +8044,7 @@ async fn complete_map_tx(
         "select {field} from {schema}.{table}
         where map_command_id=$1 and item_ordinal >= $2 and item_ordinal < $3 order by item_ordinal"
     );
-    let query = tx.prepare(&query).await.map_err(postgres_error)?;
+    let query = tx.prepare_cached(&query).await.map_err(postgres_error)?;
     let mut output = Output::new(task.kind(), backend.payload_config.codec);
     let mut first = 0i64;
     for &len in &page_lengths {
@@ -8160,7 +8160,7 @@ async fn cancel_child_workflow_map_children_tx(
 ) -> Result<()> {
     loop {
         let rows = tx
-            .query(
+            .query_cached(
                 &format!(
                     "select run_id, current_event_id
                  from {schema}.workflow_instances
@@ -8215,7 +8215,7 @@ async fn cancel_child_workflow_map_children_tx(
             .await?;
             cleanup_run_operational_state_tx(tx, schema, &child_run_id, TerminalCleanup::Closed)
                 .await?;
-            tx.execute(
+            tx.execute_cached(
                 &format!(
                     "update {schema}.workflow_instances
                  set current_event_id = $1,
@@ -8251,7 +8251,7 @@ async fn complete_map_item_tx(
     result: PayloadRef,
     activity_id: &ActivityId,
 ) -> Result<CompleteActivityOutcome> {
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "update {schema}.activity_tasks
              set completed = true,
@@ -8296,7 +8296,7 @@ async fn complete_map_item_tx(
     let result_blob =
         rmp_serde::to_vec_named(&result).map_err(|err| Error::PayloadEncode(err.to_string()))?;
     let already_recorded = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "insert into {schema}.activity_map_results(map_command_id, item_ordinal, result)
                  values ($1, $2, $3)
@@ -8334,7 +8334,7 @@ async fn complete_map_item_tx(
     let event_id = match appended {
         Some(event_id) => event_id,
         None => tx
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select current_event_id
                      from {schema}.workflow_instances
@@ -8374,7 +8374,7 @@ async fn fail_map_item_tx(
         return Ok(FailActivityOutcome::AlreadyCompleted);
     }
     let already_recorded = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "select 1 from {schema}.activity_map_results
                  where map_command_id = $1 and item_ordinal = $2"
