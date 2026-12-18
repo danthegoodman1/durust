@@ -137,6 +137,11 @@ Implemented:
   transaction improved maintenance p95 but regressed 4-worker throughput beyond
   the gate, and SQLite batch claim overrides improved activity-claim p95 but
   regressed both 4-worker and 1-worker throughput, so both were dropped.
+- [Queue depth and worker batching measurements](evidence/0012-worker-throughput.md)
+  cover SQLite claim and cleanup indexes at 1,000 and 10,000 workflows, the
+  first claim on a new connection, and Postgres prefetch at fixed concurrency.
+  The SQLite gate counts work through the first eligible row before and after
+  `ANALYZE` and checks index replacement across reopen.
 - `benches/baselines/durust-mixed-postgres.json`, the first checked-in
   env-gated Postgres baseline artifact. The accepted dimension is Postgres,
   mixed mode, 1,000 workflows, 4 workers, shard/concurrency/prefetch dimensions
@@ -222,6 +227,12 @@ Implemented:
 
 Remaining:
 
+- Reproduce the Postgres stall at workflow prefetch 32 and pool size 8
+  with a deterministic provider. Have a pending preparation hold the last
+  permit and a ready sibling request it for commit. Verify both can finish,
+  including on commit failure and shutdown, without waiting for all cold
+  recoveries before issuing a ready commit. Then repeat the small-pool
+  workload before increasing defaults.
 - Add comparable benchmark support for additional modes: bare, activity,
   broader signal-heavy profiles, timer, child, activity map, payload refs,
   recovery, and cached wake under recovery load. Child workflow map fanout and

@@ -452,11 +452,15 @@ jobs:
 
   miri:
     runs-on: ubuntu-latest
+    # The 2026-12-18 nightly rejects four Send futures in payload_backend
+    # before Miri runs any tests. Advance this pin with the full gate below.
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-12-12
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust nightly with Miri
-        run: rustup toolchain install nightly --profile minimal --component miri
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component miri
 
       # Gates one invariant: `with_context` / `with_activity_context` never
       # produce two live borrows of a runtime context, and always restore the
@@ -491,4 +495,4 @@ jobs:
       - name: Run Miri over the runtime context-borrow tests
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
-        run: cargo +nightly miri test --locked --lib --no-default-features -- runtime::tests
+        run: cargo miri test --locked --lib --no-default-features -- runtime::tests

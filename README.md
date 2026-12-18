@@ -186,7 +186,9 @@ let mut worker = durust::Worker::builder(backend.clone())
     .register_activity(charge_card)
     .max_local_activities_per_workflow_task(64)
     .max_cached_workflows(10_000)
-    .max_concurrent_workflow_tasks(256)
+    .max_concurrent_workflow_tasks(8)
+    .workflow_task_prefetch_limit(8)
+    .workflow_task_commit_batch_size(8)
     .max_concurrent_activities(512)
     .activity_completion_batch_size(32)
     .build();
@@ -201,14 +203,23 @@ throughput knobs:
 
 - `max_cached_workflows` bounds the in-memory workflow future cache (LRU);
   evicted runs cold-replay from history on their next task.
-- `max_concurrent_workflow_tasks` bounds how many workflow tasks one pass
-  claims and pipelines through commit.
+- A pass claims up to the smaller of `max_concurrent_workflow_tasks` and
+  `workflow_task_prefetch_limit`. Both default to one. Raising concurrency
+  alone still gives the worker one workflow task at a time.
+- `workflow_task_commit_batch_size` limits how many prepared tasks the worker
+  submits together. It defaults to one. Ready tasks can commit while other
+  runs are still replaying.
 - `max_concurrent_activities` bounds how many claimed activities execute
   concurrently within one activity pass.
 - `activity_task_batch_size` sets how many tasks one claim RPC requests (the
   per-RPC size is the min of both activity knobs); raise it under high
   concurrency to issue fewer, larger claim RPCs instead of single-task ones.
 - `activity_completion_batch_size` batches activity completion RPCs.
+
+Size Postgres batches against the connections available to all workers sharing
+the pool. In a [mixed workload](impl-plan/evidence/0012-worker-throughput.md),
+one worker with prefetch 32 stalled with eight connections and completed with
+40. Check progress and commit latency as well as throughput when tuning.
 
 Activity-only workers are just workers that register activities and poll an
 activity queue (`WorkerBuilder::run` builds and runs in one step):

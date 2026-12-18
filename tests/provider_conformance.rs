@@ -503,6 +503,72 @@ fn memory_delayed_released_workflow_task_visibility_follows_virtual_clock() {
 }
 
 #[test]
+fn sqlite_claims_merge_due_releases_and_expired_leases_in_queue_order_after_reopen() {
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = durust::provider::ProviderClock::manual(durust::TimestampMs(1_000));
+        let open = || {
+            SqliteBackend::open_with_clock(
+                dir.path().join("mixed-queue.sqlite3"),
+                Default::default(),
+                clock.clone(),
+            )
+            .unwrap()
+        };
+        let backend = open();
+        let client = Client::new(backend.clone());
+        let queue = "mixed-queue";
+        for id in ["expires", "released", "held", "ready"] {
+            client
+                .start_workflow::<workflow>(id, queue, input(1))
+                .await
+                .unwrap();
+        }
+        drop(client);
+        let mut short = workflow_claim_opts(queue);
+        short.lease_duration = Duration::from_millis(25);
+        let expired = backend
+            .claim_workflow_task(WorkerId::new("first"), short)
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = |backend: &SqliteBackend| {
+            backend.claim_workflow_task(WorkerId::new("next"), workflow_claim_opts(queue))
+        };
+        let released = claim(&backend).await.unwrap().unwrap();
+        assert_eq!(released.workflow_id.0, "released");
+        backend
+            .release_workflow_task(
+                released.claim,
+                durust::provider::WorkflowTaskRelease::delayed(Duration::from_millis(25)),
+            )
+            .await
+            .unwrap();
+        clock.advance_to(durust::TimestampMs(1_024));
+        assert_eq!(
+            claim(&backend).await.unwrap().unwrap().workflow_id.0,
+            "held"
+        );
+        drop(backend);
+
+        clock.advance_to(durust::TimestampMs(1_025));
+        let reopened = open();
+        for expected in ["expires", "released", "ready"] {
+            let task = claim(&reopened).await.unwrap().unwrap();
+            assert_eq!(task.workflow_id.0, expected);
+            assert_eq!(task.replay_target_event_id, EventId(1));
+        }
+        assert!(claim(&reopened).await.unwrap().is_none());
+        assert!(matches!(
+            reopened
+                .commit_workflow_task(expired.claim, WorkflowTaskCommit::default())
+                .await,
+            Err(Error::StaleLease)
+        ));
+    });
+}
+
+#[test]
 fn sqlite_delayed_released_workflow_task_is_not_claimable_until_visible() {
     block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -4065,7 +4131,13 @@ where
     B: DurableBackend,
 {
     let client = Client::new(backend.clone());
-    client
+    // A provider that takes the first row before checking registration would
+    // strand the later, runnable workflow on the same queue.
+    let other = client
+        .start_workflow::<signal_race_workflow>("wf/other-type", "claim-filter-workflows", input(8))
+        .await
+        .unwrap();
+    let eligible = client
         .start_workflow::<workflow>("wf/claim-filter", "claim-filter-workflows", input(9))
         .await
         .unwrap();
@@ -4101,7 +4173,14 @@ where
         )
         .await
         .unwrap();
-    assert!(matched.is_some());
+    assert_eq!(matched.unwrap().run_id, eligible);
+    let mut opts = workflow_claim_opts("claim-filter-workflows");
+    opts.registered_workflow_types = vec![WorkflowType::new("conformance.signal-race", 1)];
+    let skipped = backend
+        .claim_workflow_task(WorkerId::new("other-worker"), opts)
+        .await
+        .unwrap();
+    assert_eq!(skipped.unwrap().run_id, other);
 }
 
 async fn start_workflow_is_idempotent<B>(backend: B)

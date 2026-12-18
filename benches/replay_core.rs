@@ -453,6 +453,63 @@ fn workflow_task_claim(c: &mut Criterion) {
     });
 }
 
+// Measure time to the first claim. The one-task benches cannot expose a
+// per-claim sort of the remaining queue. Keep setup and database drop untimed.
+fn sqlite_claim_backlog(c: &mut Criterion) {
+    let mut group = c.benchmark_group("sqlite_claim_backlog");
+    group.sample_size(10);
+    group.sampling_mode(criterion::SamplingMode::Flat);
+    for depth in [1, 1024] {
+        for activities in [false, true] {
+            let kind = if activities { "activity" } else { "workflow" };
+            group.bench_function(format!("{kind}/{depth}"), |b| {
+                b.iter_batched_ref(
+                    || {
+                        let (dir, backend) = sqlite_backend();
+                        let client = Client::new(backend.clone());
+                        let mut worker = sqlite_worker(backend.clone());
+                        block_on(async {
+                            for i in 0..depth {
+                                client
+                                    .start_workflow::<double_plus_one>(
+                                        format!("bench/claim/{i}"),
+                                        "workflows",
+                                        bench_input(i),
+                                    )
+                                    .await
+                                    .unwrap();
+                                if activities {
+                                    assert!(worker.run_workflow_once().await.unwrap());
+                                }
+                            }
+                        });
+                        (dir, backend)
+                    },
+                    |(_, backend)| {
+                        let worker = WorkerId::new("bench-claim-worker");
+                        if activities {
+                            block_on(
+                                backend.claim_activity_task(
+                                    worker,
+                                    claim_activity_options("activities"),
+                                ),
+                            )
+                            .unwrap()
+                            .expect("queued activity");
+                        } else {
+                            block_on(backend.claim_workflow_task(worker, claim_workflow_options()))
+                                .unwrap()
+                                .expect("queued workflow");
+                        }
+                    },
+                    BatchSize::PerIteration,
+                );
+            });
+        }
+    }
+    group.finish();
+}
+
 fn workflow_task_append_commit(c: &mut Criterion) {
     c.bench_function("workflow_task_append_commit_memory", |b| {
         b.iter_batched(
@@ -4059,6 +4116,7 @@ criterion_group!(
     worker_run_activity_chain,
     workflow_task_schedule,
     workflow_task_claim,
+    sqlite_claim_backlog,
     workflow_task_append_commit,
     memory_backlog,
     cached_wake_poll,
