@@ -2700,7 +2700,7 @@ fn default_durable_names_include_package_module_and_function() {
 ///
 /// [`run_conformance_scenarios`] counts what it expands and this number is the
 /// floor. Removing a scenario is meant to move it in the same commit.
-const CONFORMANCE_SCENARIOS: usize = 59;
+const CONFORMANCE_SCENARIOS: usize = 60;
 
 /// Runs each named scenario against a clone of `backend`, in order, and
 /// returns how many it ran.
@@ -2747,6 +2747,7 @@ where
         signal_and_cancel_of_an_unknown_workflow_are_not_found,
         consumed_signal_dedup_survives_continue_as_new,
         timer_waits_fire_only_when_due_and_make_workflow_claimable,
+        due_timers_preserve_each_runs_order_across_batches,
         activity_retry_reschedules_until_max_attempts,
         non_retryable_activity_failure_skips_retry_and_wakes_workflow,
         activity_timeout_retries_until_max_attempts_then_wakes_workflow,
@@ -3604,6 +3605,25 @@ where
     complete_child_run_string(&backend, third, &large_payload("child-map-result-2")).await;
     complete_child_run_string(&backend, second, &large_payload("child-map-result-1")).await;
 
+    // Replay reads the stored manifest. Its pages and the results inside
+    // those pages can be offloaded independently of the root.
+    let raw = backend
+        .stream_history_for_replay(durust::provider::StreamHistoryRequest {
+            run_id: run_id.clone(),
+            after_event_id: EventId(2),
+            up_to_event_id: EventId(3),
+            max_events: 1,
+            max_bytes: usize::MAX,
+        })
+        .await
+        .unwrap();
+    let HistoryEventData::ChildWorkflowMapCompleted(stored) = &raw.events[0].data else {
+        panic!("expected stored child workflow map completion");
+    };
+    let replayed = backend
+        .hydrate_child_workflow_map_result_manifest(stored.result_manifest.clone())
+        .await
+        .unwrap();
     let history = stream_history(&backend, run_id.clone()).await;
     let HistoryEventData::ChildWorkflowMapScheduled(scheduled) = &history[1].data else {
         panic!("expected child workflow map scheduled event");
@@ -3623,6 +3643,11 @@ where
     let HistoryEventData::ChildWorkflowMapCompleted(completed) = &history[2].data else {
         panic!("expected child workflow map completed event");
     };
+    assert_eq!(
+        durust::provider::decode_child_workflow_map_success_refs(&replayed).unwrap(),
+        durust::provider::decode_child_workflow_map_success_refs(&completed.result_manifest)
+            .unwrap(),
+    );
     let results =
         durust::provider::decode_child_workflow_map_success_refs(&completed.result_manifest)
             .unwrap();
@@ -4981,6 +5006,34 @@ where
         .unwrap();
     assert_eq!(other, durust::provider::SignalWorkflowOutcome::Accepted);
 
+    // Exercise interior as well as leaf keys in the pending index. A
+    // missed head can strand a waiter indefinitely if no new signal arrives.
+    let mut requests = Vec::new();
+    for n in 0..96 {
+        let name = format!("buffered-{n:03}");
+        client
+            .signal_workflow("wf/signal-inbox", name.clone(), format!("first-{n}"), n)
+            .await
+            .unwrap();
+        requests.push(durust::provider::ReadSignalInboxRequest {
+            run_id: run_id.clone(),
+            signal_name: durust::SignalName::new(name),
+        });
+    }
+    requests.reverse();
+    let heads = backend
+        .read_signal_inboxes(durust::provider::ReadSignalInboxesRequest { requests })
+        .await
+        .unwrap();
+    assert_eq!(heads.len(), 96);
+    for (n, head) in (0..96).rev().zip(heads) {
+        assert_eq!(
+            head.map(|record| record.signal_id),
+            Some(durust::SignalId::new(format!("first-{n}"))),
+            "missing or reordered buffered signal {n}"
+        );
+    }
+
     let batch = backend
         .read_signal_inboxes(durust::provider::ReadSignalInboxesRequest {
             requests: vec![
@@ -6273,6 +6326,89 @@ where
         ready.reason,
         durust::provider::WorkflowTaskReason::TimerFired
     );
+}
+
+async fn due_timers_preserve_each_runs_order_across_batches<B>(backend: B)
+where
+    B: DurableBackend,
+{
+    let queue = "interleaved-timers";
+    let now = durust::TimestampMs(123);
+    let mut runs = Vec::new();
+    // Wait IDs interleave the runs and put the second command first on each.
+    for (name, ids) in [("left", ["c", "a"]), ("right", ["d", "b"])] {
+        let run_id = Client::new(backend.clone())
+            .start_workflow::<workflow>(format!("wf/timers/{name}"), queue, input(1))
+            .await
+            .unwrap();
+        let task = backend
+            .claim_workflow_task(WorkerId::new(name), workflow_claim_opts(queue))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut commit = WorkflowTaskCommit::default();
+        for (seq, id) in [1, 2].into_iter().zip(ids) {
+            let command_id = durust::provider::command_id(&run_id, seq);
+            commit
+                .append_events
+                .push(NewHistoryEvent::new(HistoryEventData::TimerStarted(
+                    durust::provider::TimerStarted {
+                        command_id: command_id.clone(),
+                        fire_at: now,
+                        fingerprint: durust::provider::timer_fingerprint("sleep_until", now),
+                    },
+                )));
+            let wait = durust::provider::WaitRecord {
+                wait_id: durust::WaitId::new(format!("interleaved-{id}")),
+                run_id: run_id.clone(),
+                command_id,
+                kind: durust::provider::WaitKind::Timer,
+                key: "timer".to_owned(),
+                ready_at: Some(now),
+            };
+            // Only the last owned value takes effect. A later invalid
+            // command owner may neither replace it nor mask it.
+            let mut superseded = wait.clone();
+            superseded.ready_at = Some(durust::TimestampMs(now.0 + 1));
+            let mut foreign = superseded.clone();
+            foreign.command_id.run_id = durust::RunId::new("unrelated");
+            commit.upsert_waits.extend([superseded, wait, foreign]);
+        }
+        let mut removed = commit.upsert_waits[1].clone();
+        removed.wait_id = durust::WaitId::new(format!("deleted-{name}"));
+        commit.delete_waits = vec![removed.wait_id.clone(); 2];
+        commit.upsert_waits.push(removed);
+        backend
+            .commit_workflow_task(task.claim, commit)
+            .await
+            .unwrap();
+        runs.push(run_id);
+    }
+    for (expected, lengths) in [(3, [5, 4]), (1, [5, 5]), (0, [5, 5])] {
+        let fired = backend
+            .fire_due_timers(durust::provider::FireDueTimersRequest {
+                namespace: Namespace::default(),
+                now,
+                limit: 3,
+            })
+            .await
+            .unwrap();
+        assert_eq!(fired.fired, expected);
+        for (run_id, len) in runs.iter().zip(lengths) {
+            let history = stream_history(&backend, run_id.clone()).await;
+            assert_eq!(history.len(), len);
+            for (index, event) in history[3..].iter().enumerate() {
+                assert_eq!(event.event_id, EventId(4 + index as u64));
+                assert_eq!(
+                    event.data,
+                    HistoryEventData::TimerFired(durust::provider::TimerFired {
+                        command_id: durust::provider::command_id(run_id, 2 - index as u64),
+                        fired_at: now,
+                    })
+                );
+            }
+        }
+    }
 }
 
 async fn activity_retry_reschedules_until_max_attempts<B>(backend: B)
@@ -7818,6 +7954,8 @@ where
             "sha256:cancel-command-options".to_owned(),
         ),
     };
+    let mut other = scheduled.clone();
+    other.command_id = durust::provider::command_id(&run_id, 3);
     let claimed = backend
         .claim_workflow_task(
             WorkerId::new("cancel-command-scheduler"),
@@ -7844,6 +7982,7 @@ where
                             ),
                         },
                     )),
+                    NewHistoryEvent::new(HistoryEventData::ActivityScheduled(other.clone())),
                 ],
                 upsert_waits: vec![durust::provider::WaitRecord {
                     wait_id: durust::WaitId::new(format!(
@@ -7856,9 +7995,10 @@ where
                     key: "timer".to_owned(),
                     ready_at: Some(durust::TimestampMs(10)),
                 }],
-                schedule_activities: vec![durust::provider::ActivityTask::from_scheduled(
-                    &scheduled,
-                )],
+                schedule_activities: vec![
+                    durust::provider::ActivityTask::from_scheduled(&scheduled),
+                    durust::provider::ActivityTask::from_scheduled(&other),
+                ],
                 ..WorkflowTaskCommit::default()
             },
         )
@@ -7894,12 +8034,12 @@ where
         .await
         .unwrap()
         .expect("timer-ready workflow task");
-    assert_eq!(claimed.replay_target_event_id, EventId(4));
+    assert_eq!(claimed.replay_target_event_id, EventId(5));
     let outcome = backend
         .commit_workflow_task(
             claimed.claim,
             WorkflowTaskCommit {
-                cancel_commands: vec![activity_command],
+                cancel_commands: vec![other.command_id, activity_command.clone(), activity_command],
                 ..WorkflowTaskCommit::default()
             },
         )
@@ -7907,6 +8047,21 @@ where
         .unwrap();
     assert!(outcome.0 > 0);
 
+    assert!(
+        backend
+            .claim_activity_task(
+                WorkerId::new("check-pending-cancel"),
+                ClaimActivityOptions {
+                    namespace: Namespace::default(),
+                    task_queue: TaskQueue::new("activities"),
+                    registered_activity_names: vec![ActivityName::new("conformance.echo")],
+                    lease_duration: Duration::from_secs(30),
+                },
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     let late_completion = backend
         .complete_activity(CompleteActivityRequest {
             claim: claimed_activity.claim,
@@ -10306,7 +10461,11 @@ where
         .commit_workflow_task(
             ready.claim,
             WorkflowTaskCommit {
-                cancel_commands: vec![map_command_id.clone()],
+                cancel_commands: vec![
+                    durust::provider::command_id(&parent_run_id, 99),
+                    map_command_id.clone(),
+                    map_command_id.clone(),
+                ],
                 ..WorkflowTaskCommit::default()
             },
         )

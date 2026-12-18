@@ -1444,6 +1444,15 @@ async fn same_signal_twice_workflow(_: UnitInput) -> durust::Result<String> {
     Ok(format!("{first}:{second}"))
 }
 
+#[durust::workflow(name = "tests.wide-signal-race", version = 1)]
+async fn wide_signal_race(_: UnitInput) -> durust::Result<(usize, u64, u64, u64)> {
+    let branches = (0..97).map(|i| durust::signal::<u64>(format!("gate-{i}")));
+    let winner = durust::select_all(branches).await?;
+    let released = durust::signal::<u64>("gate-95").await?;
+    let next = durust::signal::<u64>("gate-4").await?;
+    Ok((winner.branch_index, winner.value, released, next))
+}
+
 #[durust::workflow(name = "tests.same-signal-join", version = 1)]
 async fn same_signal_join_workflow(_: UnitInput) -> durust::Result<String> {
     let (first, second) = durust::join!(
@@ -3440,6 +3449,74 @@ fn consumed_signal_ids(history: &[durust::provider::HistoryEvent]) -> Vec<durust
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn wide_signal_race_withdraws_losers_and_replays_the_same_deliveries() {
+    block_on(async {
+        for cold in [false, true] {
+            let backend = RecordingBackend::new(MemoryBackend::new()).without_claim_prefetch();
+            let client = Client::new(backend.clone());
+            let id = client
+                .start_workflow::<wide_signal_race>("wf/race", "workflows", unit())
+                .await
+                .unwrap();
+            let build = || {
+                Worker::builder(backend.clone())
+                    .workflow_task_queue("workflows")
+                    .register_workflow(wide_signal_race)
+                    .history_chunk_events(1)
+                    .build()
+            };
+            let mut worker = build();
+            // Both offers arrive in one poll. Branch order breaks the tie.
+            for (name, signal_id, value) in [("gate-95", "late", 95_u64), ("gate-4", "early", 4)] {
+                client
+                    .signal_workflow("wf/race", name, signal_id, value)
+                    .await
+                    .unwrap();
+            }
+            assert!(worker.run_workflow_once().await.unwrap());
+            let requests = backend.signal_batch_requests();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[0].requests.len(), 97);
+            for (batch, name) in requests[1..].iter().zip(["gate-95", "gate-4"]) {
+                assert_eq!(batch.requests.len(), 1, "withdrawn waiter reached provider");
+                assert_eq!(batch.requests[0].signal_name.0, name);
+            }
+            // Neither an abandoned waiter nor a duplicate can wake this run.
+            client
+                .signal_workflow("wf/race", "gate-94", "unused", 94_u64)
+                .await
+                .unwrap();
+            client
+                .signal_workflow("wf/race", "gate-4", "early", 999_u64)
+                .await
+                .unwrap();
+            assert!(!worker.run_workflow_once().await.unwrap());
+            if cold {
+                worker = build();
+            }
+            client
+                .signal_workflow("wf/race", "gate-4", "fresh", 44_u64)
+                .await
+                .unwrap();
+            assert!(worker.run_workflow_once().await.unwrap());
+            let history = stream_all(&backend.inner, &id).await;
+            assert_eq!(
+                consumed_signal_ids(&history),
+                ["early", "late", "fresh"].map(durust::SignalId::new)
+            );
+            let HistoryEventData::WorkflowCompleted { result } = &history.last().unwrap().data
+            else {
+                panic!("signal race failed to resume, cold={cold}");
+            };
+            assert_eq!(
+                durust::decode_payload::<(usize, u64, u64, u64)>(result).unwrap(),
+                (4, 4, 95, 44)
+            );
+        }
+    });
 }
 
 // One live delivery must satisfy at most one waiter: signal consumption only
@@ -7368,6 +7445,91 @@ fn batch_prepare_error_releases_failed_claim_and_still_commits_neighbors() {
 }
 
 #[test]
+fn pending_read_cannot_block_its_own_batch_commit_or_claim_release() {
+    #[derive(Clone, Copy, Debug)]
+    enum Outcome {
+        Commit,
+        RejectItem,
+        RejectBatch,
+    }
+
+    for outcome in [Outcome::Commit, Outcome::RejectItem, Outcome::RejectBatch] {
+        for delayed in 0..2 {
+            block_on(async {
+                let mut backend =
+                    RecordingBackend::new(MemoryBackend::new()).without_claim_prefetch();
+                let client = Client::new(backend.clone());
+                let mut ids = vec![];
+                for i in 0..2 {
+                    ids.push(
+                        client
+                            .start_workflow::<double_plus_one>(
+                                format!("wf/pool-{i}"),
+                                "workflows",
+                                number(i),
+                            )
+                            .await
+                            .unwrap(),
+                    );
+                }
+                let pool = Arc::new(tokio::sync::Semaphore::new(1));
+                backend.delayed_read = Some((ids[delayed].clone(), pool.clone()));
+                match outcome {
+                    Outcome::Commit => {}
+                    Outcome::RejectItem => {
+                        backend.fail_batch_commit_for_run(ids[1 - delayed].clone())
+                    }
+                    Outcome::RejectBatch => backend.fail_next_commit_batch(),
+                }
+                let mut worker = batch_error_worker(backend.clone());
+                // The slow read holds the only permit when the fast neighbor
+                // submits its commit. A commit or release that waits without
+                // polling the slow read can never acquire that permit.
+                let result = {
+                    let mut batch = std::pin::pin!(worker.run_workflow_batch_once());
+                    assert!(futures::poll!(&mut batch).is_pending());
+                    assert_eq!(pool.available_permits(), 0);
+                    let mut result = None;
+                    for _ in 0..4 {
+                        if let std::task::Poll::Ready(value) = futures::poll!(&mut batch) {
+                            result = Some(value);
+                            break;
+                        }
+                    }
+                    result.unwrap_or_else(|| {
+                        panic!("pool stalled for {outcome:?}, delayed={delayed}")
+                    })
+                };
+                match outcome {
+                    Outcome::Commit => assert_eq!(result.unwrap(), 2),
+                    _ => assert!(matches!(result, Err(durust::Error::Backend(_)))),
+                }
+                assert_eq!(pool.available_permits(), 1);
+                for (i, id) in ids.iter().enumerate() {
+                    let committed = match outcome {
+                        Outcome::Commit => true,
+                        Outcome::RejectItem => i == delayed,
+                        Outcome::RejectBatch => false,
+                    };
+                    assert_eq!(
+                        stream_all(&backend, id).await.len(),
+                        1 + usize::from(committed)
+                    );
+                }
+                // No lease expiry or clock advance can rescue a leaked claim.
+                worker.run_until_idle().await.unwrap();
+                for id in ids {
+                    assert!(matches!(
+                        stream_all(&backend, &id).await.last().unwrap().data,
+                        HistoryEventData::WorkflowCompleted { .. }
+                    ));
+                }
+            });
+        }
+    }
+}
+
+#[test]
 fn batch_commit_rpc_error_releases_every_claim_in_the_batch() {
     block_on(async {
         let backend = RecordingBackend::new(MemoryBackend::new());
@@ -8398,6 +8560,7 @@ fn double_plus_one_claim_options() -> ClaimWorkflowTaskOptions {
 #[derive(Clone)]
 struct RecordingBackend {
     inner: MemoryBackend,
+    delayed_read: Option<(durust::RunId, Arc<tokio::sync::Semaphore>)>,
     stream_requests: Arc<Mutex<Vec<durust::provider::StreamHistoryRequest>>>,
     signal_batch_requests: Arc<Mutex<Vec<durust::provider::ReadSignalInboxesRequest>>>,
     backpressure_next_replay_stream: Arc<Mutex<Option<Duration>>>,
@@ -8414,6 +8577,7 @@ impl RecordingBackend {
     fn new(inner: MemoryBackend) -> Self {
         Self {
             inner,
+            delayed_read: None,
             stream_requests: Arc::new(Mutex::new(Vec::new())),
             signal_batch_requests: Arc::new(Mutex::new(Vec::new())),
             backpressure_next_replay_stream: Arc::new(Mutex::new(None)),
@@ -8574,6 +8738,17 @@ impl DurableBackend for RecordingBackend {
                 ))
             });
         }
+        if let Some((run, pool)) = &self.delayed_read
+            && *run == req.run_id
+        {
+            let pool = pool.clone();
+            let inner = self.inner.clone();
+            return Box::pin(async move {
+                let _permit = pool.acquire().await.unwrap();
+                tokio::task::yield_now().await;
+                inner.stream_history_for_replay(req).await
+            });
+        }
         self.inner.stream_history_for_replay(req)
     }
 
@@ -8593,16 +8768,20 @@ impl DurableBackend for RecordingBackend {
         batch: durust::provider::WorkflowTaskCommitBatch,
     ) -> BoxFuture<'static, durust::Result<Vec<durust::provider::WorkflowTaskCommitBatchResult>>>
     {
-        if Self::take_flag(&self.fail_next_commit_batch) {
-            return Box::pin(async {
-                Err(durust::Error::Backend(
-                    "injected batch commit failure".to_owned(),
-                ))
-            });
-        }
+        let fail_batch = Self::take_flag(&self.fail_next_commit_batch);
         let failed_run = self.fail_batch_commit_run.lock().unwrap().take();
         let backend = self.clone();
         Box::pin(async move {
+            // A preflight rejection needs no connection. Its release does.
+            let _permit = match &backend.delayed_read {
+                Some((_, pool)) if failed_run.is_none() => Some(pool.acquire().await.unwrap()),
+                _ => None,
+            };
+            if fail_batch {
+                return Err(durust::Error::Backend(
+                    "injected batch commit failure".to_owned(),
+                ));
+            }
             let mut results = Vec::with_capacity(batch.commits.len());
             for input in batch.commits {
                 let claim = input.claim;
@@ -8629,6 +8808,14 @@ impl DurableBackend for RecordingBackend {
         claim: durust::provider::WorkflowTaskClaim,
         release: durust::provider::WorkflowTaskRelease,
     ) -> BoxFuture<'static, durust::Result<()>> {
+        if let Some((_, pool)) = &self.delayed_read {
+            let pool = pool.clone();
+            let inner = self.inner.clone();
+            return Box::pin(async move {
+                let _permit = pool.acquire().await.unwrap();
+                inner.release_workflow_task(claim, release).await
+            });
+        }
         self.inner.release_workflow_task(claim, release)
     }
 

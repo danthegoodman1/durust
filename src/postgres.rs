@@ -41,13 +41,53 @@ use crate::{
 };
 use deadpool_postgres::{
     Manager, ManagerConfig, Object as PooledPostgresClient, Pool, RecyclingMethod, Runtime,
+    Transaction,
 };
 use futures::future::{BoxFuture, ready};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::time::Duration;
-use tokio_postgres::{NoTls, Transaction};
+use tokio_postgres::{NoTls, Row, types::ToSql};
+
+// A pool serves one schema. Use only fixed SQL shapes here, binding all
+// request data (including variable-size batches) as parameters. The cached
+// statements live on the physical connection, never across connections.
+trait CachedSql: deadpool_postgres::GenericClient {
+    async fn query_cached(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> std::result::Result<Vec<Row>, tokio_postgres::Error> {
+        self.query(&self.prepare_cached(sql).await?, params).await
+    }
+    async fn query_one_cached(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> std::result::Result<Row, tokio_postgres::Error> {
+        self.query_one(&self.prepare_cached(sql).await?, params)
+            .await
+    }
+    async fn query_opt_cached(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> std::result::Result<Option<Row>, tokio_postgres::Error> {
+        self.query_opt(&self.prepare_cached(sql).await?, params)
+            .await
+    }
+    async fn execute_cached(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> std::result::Result<u64, tokio_postgres::Error> {
+        self.execute(&self.prepare_cached(sql).await?, params).await
+    }
+}
+
+impl CachedSql for Transaction<'_> {}
+impl CachedSql for PooledPostgresClient {}
 
 /// One descriptor's worth of `PostgresBackend::repair_stalled_empty_maps`. Every
 /// failure it can produce is the caller's to swallow, which is why it is a
@@ -792,6 +832,14 @@ impl PostgresBackend {
                     where completed = false
                       and claim_token is null;
 
+                -- Terminal cleanup targets the owning run, across all queues.
+                create index if not exists idx_activity_tasks_run
+                    on {schema}.activity_tasks(run_id);
+                create index if not exists idx_activity_maps_run
+                    on {schema}.activity_maps(run_id);
+                create index if not exists idx_child_workflow_maps_run
+                    on {schema}.child_workflow_maps(run_id);
+
                 insert into {schema}.meta(key, value)
                 values ('schema_version', {POSTGRES_SCHEMA_VERSION})
                 on conflict(key) do update set value = excluded.value;
@@ -943,7 +991,7 @@ impl PostgresBackend {
             .map(|shard| i32::try_from(shard.0).unwrap_or(i32::MAX))
             .collect::<Vec<_>>();
         let rows = tx
-            .query(
+            .query_cached(
                 &format!(
                     "with requested(shard_id, ordinal) as (
                          select shard_id, ordinal
@@ -997,7 +1045,7 @@ impl PostgresBackend {
         let schema = self.schema_sql();
         let now_ms = self.clock.now().0;
         let Some(row) = tx
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select owner_id, lease_until_ms, lease_epoch
                      from {schema}.shard_leases
@@ -1045,7 +1093,7 @@ impl PostgresBackend {
             .into_iter()
             .collect::<Vec<_>>();
         let rows = tx
-            .query(
+            .query_cached(
                 &format!(
                     "select shard_id, owner_id, lease_until_ms, lease_epoch
                      from {schema}.shard_leases
@@ -1399,7 +1447,7 @@ impl PostgresBackend {
         let tx = client.transaction().await.map_err(postgres_error)?;
         let schema = self.schema_sql();
         if let Some(row) = tx
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select run_id from {schema}.workflow_instances where namespace = $1 and workflow_id = $2"
                 ),
@@ -1425,7 +1473,7 @@ impl PostgresBackend {
             workflow_type: req.workflow_type.clone(),
             input,
         };
-        let inserted = tx.execute(
+        let inserted = tx.execute_cached(
             &format!(
                 "insert into {schema}.workflow_instances
                  (namespace, workflow_id, run_id, shard_id, workflow_name, workflow_version, task_queue,
@@ -1452,7 +1500,7 @@ impl PostgresBackend {
             // the lookup above and this insert; it owns the run.
             tx.rollback().await.map_err(postgres_error)?;
             let row = client
-                .query_one(
+                .query_one_cached(
                     &format!(
                         "select run_id from {schema}.workflow_instances where namespace = $1 and workflow_id = $2"
                     ),
@@ -1488,7 +1536,7 @@ impl PostgresBackend {
         let tx = client.transaction().await.map_err(postgres_error)?;
         let schema = self.schema_sql();
         let Some(row) = tx
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select run_id, current_event_id, terminal
                      from {schema}.workflow_instances
@@ -1514,7 +1562,7 @@ impl PostgresBackend {
         let terminal_event = HistoryEventData::WorkflowCancelled { reason: req.reason };
         insert_history_event(&tx, &schema, &run_id, event_id, terminal_event.clone()).await?;
         cleanup_run_operational_state_tx(&tx, &schema, &run_id, TerminalCleanup::Closed).await?;
-        tx.execute(
+        tx.execute_cached(
             &format!(
                 "update {schema}.workflow_instances
                  set current_event_id = $1,
@@ -1539,8 +1587,16 @@ impl PostgresBackend {
         worker_id: WorkerId,
         opts: ClaimWorkflowTaskOptions,
     ) -> Result<Option<ClaimedWorkflowTask>> {
-        self.claim_workflow_task_inner_filtered(worker_id, opts, None)
-            .await
+        Ok(self
+            .claim_workflow_tasks_inner(
+                worker_id,
+                ClaimWorkflowTasksOptions {
+                    claim: opts,
+                    limit: 1,
+                },
+            )
+            .await?
+            .pop())
     }
 
     async fn claim_workflow_tasks_inner(
@@ -1561,7 +1617,10 @@ impl PostgresBackend {
         worker_id: WorkerId,
         opts: ClaimWorkflowTasksOptions,
     ) -> Result<Vec<ClaimedWorkflowTask>> {
-        if opts.limit == 0 || opts.claim.registered_workflow_types.is_empty() {
+        if opts.limit == 0
+            || opts.claim.registered_workflow_types.is_empty()
+            || opts.claim.shard_filter.as_ref().is_some_and(Vec::is_empty)
+        {
             return Ok(Vec::new());
         }
         let registered_names = opts
@@ -1580,26 +1639,17 @@ impl PostgresBackend {
         let tx = client.transaction().await.map_err(postgres_error)?;
         let schema = self.schema_sql();
         let now_ms = self.clock.now().0;
-        let shard_ids = match opts.claim.shard_filter {
-            Some(shards) => {
-                if shards.is_empty() {
-                    tx.commit().await.map_err(postgres_error)?;
-                    return Ok(Vec::new());
-                }
-                Some(
-                    shards
-                        .into_iter()
-                        .map(|shard| i32::try_from(shard.0).unwrap_or(i32::MAX))
-                        .collect::<Vec<_>>(),
-                )
-            }
-            None => None,
-        };
+        let shard_ids = opts.claim.shard_filter.map(|shards| {
+            shards
+                .into_iter()
+                .map(|shard| i32::try_from(shard.0).unwrap_or(i32::MAX))
+                .collect::<Vec<_>>()
+        });
 
         // A held claim blocks reclaiming only while its lease is unexpired; a
         // null lease keeps the row unclaimable, which fails safe.
         let rows = tx
-            .query(
+            .query_cached(
                 &format!(
                     "select run_id, workflow_id, workflow_name, workflow_version, current_event_id, ready_reason, shard_id
                      from {schema}.workflow_instances
@@ -1688,68 +1738,40 @@ impl PostgresBackend {
             .iter()
             .map(|(run_id, _, _, tail, _, _)| (run_id.clone(), *tail))
             .collect::<Vec<_>>();
-        let prefetched_histories = self
+        let mut prefetched_histories = self
             .prefetch_claim_histories_tx(&tx, &schema, &history_targets)
             .await?;
 
-        let token_rows = tx
-            .query(
+        let run_ids = selected
+            .iter()
+            .map(|(id, ..)| id.0.as_str())
+            .collect::<Vec<_>>();
+        // Retain the original wake and visibility for lease expiry. Only runs
+        // whose shard lease was acquired receive a new claim token.
+        let rows = tx
+            .query_cached(
                 &format!(
-                    "select nextval('{schema}.claim_token_seq'::regclass)
-                     from generate_series(1::bigint, $1::bigint)"
+                    "update {schema}.workflow_instances
+                     set workflow_claim_token = nextval('{schema}.claim_token_seq'::regclass),
+                         claim_lease_until_ms = $2,
+                         claim_tail_event_id = current_event_id
+                     where run_id = any($1::text[])
+                     returning run_id, workflow_claim_token"
                 ),
-                &[&i64::try_from(selected.len()).unwrap_or(i64::MAX)],
+                &[
+                    &run_ids,
+                    &claim_lease_until_ms(TimestampMs(now_ms), opts.claim.lease_duration),
+                ],
             )
             .await
             .map_err(postgres_error)?;
-        let tokens = token_rows
-            .into_iter()
-            .map(|row| {
-                let token: i64 = row.get(0);
-                u64::try_from(token).map_err(|_| {
-                    Error::Backend(format!(
-                        "postgres claim token sequence returned invalid value {token}"
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let run_ids = selected
-            .iter()
-            .map(|(run_id, _, _, _, _, _)| run_id.0.clone())
-            .collect::<Vec<_>>();
-        let token_values = tokens
-            .iter()
-            .map(|token| i64::try_from(*token).unwrap_or(i64::MAX))
-            .collect::<Vec<_>>();
-        // The ready reason and visibility stay on the rows while claimed so a
-        // reclaim after lease expiry hands out the same task a fresh claim
-        // would; commit, conflict, and release overwrite them.
-        tx.execute(
-            &format!(
-                "update {schema}.workflow_instances workflows
-                 set workflow_claim_token = claimed.claim_token,
-                     claim_lease_until_ms = $3,
-                     claim_tail_event_id = workflows.current_event_id
-                 from unnest($1::text[], $2::bigint[]) as claimed(run_id, claim_token)
-                 where workflows.run_id = claimed.run_id"
-            ),
-            &[
-                &run_ids,
-                &token_values,
-                &claim_lease_until_ms(TimestampMs(now_ms), opts.claim.lease_duration),
-            ],
-        )
-        .await
-        .map_err(postgres_error)?;
+        let tokens = ordered_claim_tokens(&run_ids, &rows)?;
 
         let mut claimed = Vec::with_capacity(selected.len());
         for ((run_id, workflow_id, workflow_type, tail, reason, _), token) in
             selected.into_iter().zip(tokens)
         {
-            let prefetched_history = prefetched_histories
-                .get(&run_id)
-                .cloned()
-                .unwrap_or_default();
+            let prefetched_history = prefetched_histories.remove(&run_id).unwrap_or_default();
             claimed.push(ClaimedWorkflowTask {
                 run_id: run_id.clone(),
                 workflow_id,
@@ -1769,170 +1791,6 @@ impl PostgresBackend {
         Ok(claimed)
     }
 
-    async fn claim_workflow_task_inner_filtered(
-        &self,
-        worker_id: WorkerId,
-        opts: ClaimWorkflowTaskOptions,
-        shard_filter: Option<Vec<ShardId>>,
-    ) -> Result<Option<ClaimedWorkflowTask>> {
-        self.retry_transaction(|| {
-            let worker_id = worker_id.clone();
-            let opts = opts.clone();
-            let shard_filter = shard_filter.clone();
-            async move {
-                self.claim_workflow_task_once_filtered(worker_id, opts, shard_filter)
-                    .await
-            }
-        })
-        .await
-    }
-
-    async fn claim_workflow_task_once_filtered(
-        &self,
-        worker_id: WorkerId,
-        opts: ClaimWorkflowTaskOptions,
-        shard_filter: Option<Vec<ShardId>>,
-    ) -> Result<Option<ClaimedWorkflowTask>> {
-        if opts.registered_workflow_types.is_empty() {
-            return Ok(None);
-        }
-        let registered_names = opts
-            .registered_workflow_types
-            .iter()
-            .map(|workflow_type| workflow_type.name.clone())
-            .collect::<Vec<_>>();
-        let registered_versions = opts
-            .registered_workflow_types
-            .iter()
-            .map(|workflow_type| i32::try_from(workflow_type.version).unwrap_or(i32::MAX))
-            .collect::<Vec<_>>();
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.map_err(postgres_error)?;
-        let schema = self.schema_sql();
-        let now_ms = self.clock.now().0;
-        let shard_ids = match shard_filter {
-            Some(shards) => {
-                if shards.is_empty() {
-                    tx.commit().await.map_err(postgres_error)?;
-                    return Ok(None);
-                }
-                Some(
-                    shards
-                        .into_iter()
-                        .map(|shard| i32::try_from(shard.0).unwrap_or(i32::MAX))
-                        .collect::<Vec<_>>(),
-                )
-            }
-            None => None,
-        };
-        let row = tx
-            .query_opt(
-                &format!(
-                    "select run_id, workflow_id, workflow_name, workflow_version, current_event_id, ready_reason, shard_id
-                     from {schema}.workflow_instances
-                     where namespace = $1
-                       and task_queue = $2
-                       and ready_reason is not null
-                       and ready_at_ms <= $3
-                       and (workflow_claim_token is null or claim_lease_until_ms <= $3)
-                       and terminal = false
-                       and ($6::integer[] is null or shard_id = any($6::integer[]))
-                       and (workflow_name, workflow_version) in (
-                         select registered.workflow_name, registered.workflow_version
-                         from unnest($4::text[], $5::integer[])
-                              as registered(workflow_name, workflow_version)
-                       )
-                     order by ready_at_ms asc, run_id asc
-                     limit 1
-                     for update skip locked"
-                ),
-                &[
-                    &opts.namespace.0,
-                    &opts.task_queue.0,
-                    &now_ms,
-                    &registered_names,
-                    &registered_versions,
-                    &shard_ids,
-                ],
-            )
-            .await
-            .map_err(postgres_error)?;
-
-        let selected = row
-            .map(|row| {
-                let workflow_type = WorkflowType::new(
-                    row.get::<_, String>(2),
-                    u32::try_from(row.get::<_, i32>(3)).unwrap_or(0),
-                );
-                Ok((
-                    RunId::new(row.get::<_, String>(0)),
-                    crate::WorkflowId::new(row.get::<_, String>(1)),
-                    workflow_type,
-                    EventId(row.get::<_, i64>(4).try_into().unwrap_or(u64::MAX)),
-                    reason_from_str(&row.get::<_, String>(5))?,
-                    row.get::<_, i32>(6),
-                ))
-            })
-            .transpose()?;
-
-        let Some((run_id, workflow_id, workflow_type, tail, reason, selected_shard_id)) = selected
-        else {
-            tx.commit().await.map_err(postgres_error)?;
-            return Ok(None);
-        };
-        if self.logical_shards > 1 {
-            let selected_shard = ShardId(u32::try_from(selected_shard_id).unwrap_or(u32::MAX));
-            let owned = self
-                .refresh_shard_leases_tx(
-                    &tx,
-                    &worker_id,
-                    &[selected_shard],
-                    opts.lease_duration,
-                    now_ms,
-                )
-                .await?;
-            if owned.is_empty() {
-                tx.commit().await.map_err(postgres_error)?;
-                return Ok(None);
-            }
-        }
-        let token = next_claim_token(&tx, &schema).await?;
-        tx.execute(
-            &format!(
-                "update {schema}.workflow_instances
-                 set workflow_claim_token = $1, claim_lease_until_ms = $2,
-                     claim_tail_event_id = current_event_id
-                 where run_id = $3"
-            ),
-            &[
-                &i64::try_from(token).unwrap_or(i64::MAX),
-                &claim_lease_until_ms(TimestampMs(now_ms), opts.lease_duration),
-                &run_id.0,
-            ],
-        )
-        .await
-        .map_err(postgres_error)?;
-        let prefetched_history = self
-            .prefetch_claim_histories_tx(&tx, &schema, &[(run_id.clone(), tail)])
-            .await?
-            .remove(&run_id)
-            .unwrap_or_default();
-        tx.commit().await.map_err(postgres_error)?;
-        Ok(Some(ClaimedWorkflowTask {
-            run_id: run_id.clone(),
-            workflow_id,
-            workflow_type,
-            claim: WorkflowTaskClaim {
-                run_id,
-                worker_id,
-                token,
-            },
-            replay_target_event_id: tail,
-            reason,
-            prefetched_history,
-        }))
-    }
-
     async fn stream_history_inner(
         &self,
         req: crate::StreamHistoryRequest,
@@ -1947,7 +1805,7 @@ impl PostgresBackend {
         // truncation stays Rust-side because row sizes are not known in SQL.
         let row_limit = i64::try_from(max_events.saturating_add(1)).unwrap_or(i64::MAX);
         let rows = client
-            .query(
+            .query_cached(
                 &format!(
                     "select event_id, event_type, data
                      from {schema}.history_events
@@ -2019,7 +1877,7 @@ impl PostgresBackend {
             .map(|(_, tail)| i64::try_from(tail.0).unwrap_or(i64::MAX))
             .collect::<Vec<_>>();
         let rows = tx
-            .query(
+            .query_cached(
                 &format!(
                     "with targets(run_id, tail_event_id) as (
                          select run_id, tail_event_id
@@ -2095,7 +1953,7 @@ impl PostgresBackend {
         let tx = client.transaction().await.map_err(postgres_error)?;
         let schema = self.schema_sql();
         let Some(row) = tx
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select workflow_claim_token, terminal
                      from {schema}.workflow_instances
@@ -2119,7 +1977,7 @@ impl PostgresBackend {
         } else {
             ready_at_ms_for_delay(self.clock.now(), release.delay)
         };
-        tx.execute(
+        tx.execute_cached(
             &format!(
                 "update {schema}.workflow_instances
                  set workflow_claim_token = null,
@@ -2315,7 +2173,7 @@ impl PostgresBackend {
             .map(|run_id| run_id.0.clone())
             .collect::<Vec<_>>();
         let rows = tx
-            .query(
+            .query_cached(
                 &format!(
                     "select run_id, parent_run_id
                      from {schema}.workflow_instances
@@ -2452,7 +2310,7 @@ impl PostgresBackend {
                 })
                 .collect::<Vec<_>>();
             let rows = tx
-                .query(
+                .query_cached(
                     &format!(
                         "insert into {schema}.workflow_instances
                          (namespace, workflow_id, run_id, shard_id, workflow_name, workflow_version,
@@ -2587,13 +2445,14 @@ impl PostgresBackend {
             .map(|index| commits[*index].claim.run_id.0.clone())
             .collect::<Vec<_>>();
         let rows = tx
-            .query(
+            .query_cached(
                 &format!(
                     "select run_id, current_event_id, workflow_claim_token, terminal,
                             namespace, workflow_id, shard_id, ready_reason,
                             claim_tail_event_id
                      from {schema}.workflow_instances
                      where run_id = any($1::text[])
+                     order by run_id
                      for update"
                 ),
                 &[&run_id_values],
@@ -2735,10 +2594,42 @@ impl PostgresBackend {
             .collect::<Vec<_>>();
         insert_history_event_rows(tx, schema, &history_rows).await?;
 
-        insert_activity_task_rows_for_simple_commits_tx(tx, schema, &prepared).await?;
-        upsert_wait_rows_for_simple_commits_tx(tx, schema, &prepared).await?;
-        mark_signal_rows_consumed_for_simple_commits_tx(tx, schema, &prepared).await?;
-        delete_wait_rows_for_simple_commits_tx(tx, schema, &prepared).await?;
+        insert_activity_task_rows_tx(
+            tx,
+            schema,
+            prepared
+                .iter()
+                .map(|c| (c.namespace.as_str(), c.schedule_activities.as_slice())),
+        )
+        .await?;
+        upsert_wait_rows_tx(
+            tx,
+            schema,
+            prepared.iter().map(|c| {
+                (
+                    c.namespace.as_str(),
+                    &c.claim.run_id,
+                    c.upsert_waits.as_slice(),
+                )
+            }),
+        )
+        .await?;
+        mark_signal_rows_consumed_tx(
+            tx,
+            schema,
+            prepared
+                .iter()
+                .map(|c| (&c.claim.run_id, c.consume_signals.as_slice())),
+        )
+        .await?;
+        delete_wait_rows_tx(
+            tx,
+            schema,
+            prepared
+                .iter()
+                .map(|c| (&c.claim.run_id, c.delete_waits.as_slice())),
+        )
+        .await?;
         upsert_query_projection_rows_for_simple_commits_tx(tx, schema, &prepared).await?;
 
         let terminal_runs = prepared
@@ -2812,7 +2703,7 @@ impl PostgresBackend {
                         .map(|reason| reason_to_str(reason).to_owned())
                 })
                 .collect::<Vec<_>>();
-            tx.execute(
+            tx.execute_cached(
                 &format!(
                     "update {schema}.workflow_instances workflows
                      set current_event_id = updates.current_event_id,
@@ -2845,7 +2736,7 @@ impl PostgresBackend {
         lease_epoch_cache: Option<&mut BTreeMap<(WorkerId, i32), i64>>,
     ) -> Result<EventId> {
         let Some(row) = tx
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select current_event_id, workflow_claim_token, terminal, namespace, workflow_id,
                             shard_id, workflow_name, workflow_version, ready_reason,
@@ -3014,28 +2905,12 @@ impl PostgresBackend {
             ready_after_commit = Some(reason);
         }
 
-        for task in schedule_activities {
-            let task_blob = rmp_serde::to_vec_named(&task)
-                .map_err(|err| Error::PayloadEncode(err.to_string()))?;
-            tx.execute(
-                &format!(
-                    "insert into {schema}.activity_tasks
-                     (activity_id, namespace, run_id, activity_name, task_queue, task,
-                      claim_token, completed, timeout_at_ms, heartbeat_deadline_at_ms)
-                     values ($1, $2, $3, $4, $5, $6, null, false, null, null)"
-                ),
-                &[
-                    &task.activity_id.0,
-                    &namespace,
-                    &task.run_id.0,
-                    &task.activity_name.0,
-                    &task.task_queue.0,
-                    &task_blob,
-                ],
-            )
-            .await
-            .map_err(postgres_error)?;
-        }
+        insert_activity_task_rows_tx(
+            tx,
+            schema,
+            [(namespace.as_str(), schedule_activities.as_slice())],
+        )
+        .await?;
 
         // The query projection records the history point the workflow task
         // itself observed, so it keeps the tail reached before the map loops
@@ -3121,7 +2996,7 @@ impl PostgresBackend {
         // the closing update below keeps the nested event and its reason.
         if commit_tail_published {
             let row = tx
-                .query_one(
+                .query_one_cached(
                     &format!(
                         "select current_event_id, ready_reason
                          from {schema}.workflow_instances
@@ -3141,67 +3016,30 @@ impl PostgresBackend {
             }
         }
 
-        // Fenced to the claimed run, as in the memory provider.
-        for wait in batch.upsert_waits {
-            if wait.run_id != claim.run_id || wait.command_id.run_id != claim.run_id {
-                continue;
-            }
-            tx.execute(
-                &format!(
-                    "insert into {schema}.active_waits
-                     (wait_id, namespace, run_id, command_seq, kind, wait_key, ready_at_ms)
-                     values ($1, $2, $3, $4, $5, $6, $7)
-                     on conflict(wait_id) do update set
-                        namespace = excluded.namespace,
-                        run_id = excluded.run_id,
-                        command_seq = excluded.command_seq,
-                        kind = excluded.kind,
-                        wait_key = excluded.wait_key,
-                        ready_at_ms = excluded.ready_at_ms
-                        where active_waits.run_id = excluded.run_id"
-                ),
-                &[
-                    &wait.wait_id.0,
-                    &namespace,
-                    &wait.run_id.0,
-                    &i64::try_from(wait.command_id.seq.0).unwrap_or(i64::MAX),
-                    &wait_kind_to_str(&wait.kind),
-                    &wait.key,
-                    &wait.ready_at.map(|ready_at| ready_at.0),
-                ],
-            )
-            .await
-            .map_err(postgres_error)?;
-        }
+        upsert_wait_rows_tx(
+            tx,
+            schema,
+            [(
+                namespace.as_str(),
+                &claim.run_id,
+                batch.upsert_waits.as_slice(),
+            )],
+        )
+        .await?;
+        mark_signal_rows_consumed_tx(
+            tx,
+            schema,
+            [(&claim.run_id, batch.consume_signals.as_slice())],
+        )
+        .await?;
+        delete_wait_rows_tx(tx, schema, [(&claim.run_id, batch.delete_waits.as_slice())]).await?;
 
-        for signal_id in batch.consume_signals {
-            tx.execute(
-                &format!(
-                    "update {schema}.signals set consumed = true where signal_id = $1 and (namespace,workflow_id) = (select namespace,workflow_id from {schema}.workflow_instances where run_id=$2)"
-                ),
-                &[&signal_id.0, &claim.run_id.0],
-            )
-            .await
-            .map_err(postgres_error)?;
-        }
-
-        for wait_id in batch.delete_waits {
-            tx.execute(
-                &format!("delete from {schema}.active_waits where wait_id = $1 and run_id = $2"),
-                &[&wait_id.0, &claim.run_id.0],
-            )
-            .await
-            .map_err(postgres_error)?;
-        }
-
-        for command_id in batch.cancel_commands {
-            cancel_command_operational_state_tx(self, tx, schema, &command_id).await?;
-        }
+        cancel_commands_tx(self, tx, schema, &batch.cancel_commands).await?;
 
         if let Some(payload) = query_projection {
             let payload_blob = rmp_serde::to_vec_named(&payload)
                 .map_err(|err| Error::PayloadEncode(err.to_string()))?;
-            tx.execute(
+            tx.execute_cached(
                 &format!(
                     "insert into {schema}.query_projections
                      (namespace, workflow_id, run_id, event_id, payload)
@@ -3255,7 +3093,7 @@ impl PostgresBackend {
             unobserved_fact_reason,
         );
         let ready_reason = ready_reason.as_ref().map(reason_to_str);
-        tx.execute(
+        tx.execute_cached(
             &format!(
                 "update {schema}.workflow_instances
                  set current_event_id = $1,
@@ -3296,7 +3134,7 @@ impl PostgresBackend {
         let tx = client.transaction().await.map_err(postgres_error)?;
         let schema = self.schema_sql();
         if tx
-            .query_opt(
+            .query_opt_cached(
                 &format!("select 1 from {schema}.signals where namespace=$1 and workflow_id=$2 and signal_id=$3"),
                 &[&req.namespace.0, &req.workflow_id.0, &req.signal_id.0],
             )
@@ -3309,7 +3147,7 @@ impl PostgresBackend {
         }
 
         let Some(row) = tx
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select run_id, terminal
                      from {schema}.workflow_instances
@@ -3336,7 +3174,7 @@ impl PostgresBackend {
         let payload = rmp_serde::to_vec_named(&payload_ref)
             .map_err(|err| Error::PayloadEncode(err.to_string()))?;
         let inserted = tx
-            .execute(
+            .execute_cached(
                 &format!(
                     "insert into {schema}.signals
                      (signal_id, namespace, run_id, signal_name, payload, received_sequence, consumed, workflow_id)
@@ -3363,7 +3201,7 @@ impl PostgresBackend {
         }
 
         if signal_wait_ready(&tx, &schema, &run_id).await? {
-            tx.execute(
+            tx.execute_cached(
                 &format!(
                     "update {schema}.workflow_instances
                      set ready_reason = $1, ready_at_ms = 0
@@ -3390,7 +3228,7 @@ impl PostgresBackend {
         let rows = {
             let client = self.client().await?;
             client
-                .query(
+                .query_cached(
                     &format!(
                         "select signal_id, signal_name, payload
                          from {schema}.current_signals
@@ -3429,7 +3267,7 @@ impl PostgresBackend {
         let row = {
             let client = self.client().await?;
             client
-                .query_opt(
+                .query_opt_cached(
                     &format!(
                         "select signal_id, signal_name, payload
                          from {schema}.current_signals
@@ -3483,7 +3321,7 @@ impl PostgresBackend {
         let rows = {
             let client = self.client().await?;
             client
-                .query(
+                .query_cached(
                     &format!(
                         "with requests as (
                              select request_index, run_id, signal_name
@@ -3648,104 +3486,16 @@ impl PostgresBackend {
         worker_id: WorkerId,
         opts: ClaimActivityOptions,
     ) -> Result<Option<ClaimedActivityTask>> {
-        self.retry_transaction(|| {
-            let worker_id = worker_id.clone();
-            let opts = opts.clone();
-            async move { self.claim_activity_task_once(worker_id, opts).await }
-        })
-        .await
-    }
-
-    async fn claim_activity_task_once(
-        &self,
-        worker_id: WorkerId,
-        opts: ClaimActivityOptions,
-    ) -> Result<Option<ClaimedActivityTask>> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.map_err(postgres_error)?;
-        let schema = self.schema_sql();
-        let now = self.clock.now().0;
-        let registered_activity_names = opts
-            .registered_activity_names
-            .iter()
-            .map(|name| name.0.clone())
-            .collect::<Vec<_>>();
-        let row = tx
-            .query_opt(
-                &format!(
-                    "select activity_id, task
-                     from {schema}.activity_tasks
-                     where namespace = $1
-                       and task_queue = $2
-                       and activity_name = any($3::text[])
-                       and completed = false
-                       and claim_token is null
-                       and (visible_at_ms is null or visible_at_ms <= $4)
-                     order by activity_id asc
-                     limit 1
-                     for update skip locked"
-                ),
-                &[
-                    &opts.namespace.0,
-                    &opts.task_queue.0,
-                    &registered_activity_names,
-                    &now,
-                ],
-            )
-            .await
-            .map_err(postgres_error)?;
-        let Some(row) = row else {
-            tx.commit().await.map_err(postgres_error)?;
-            return Ok(None);
-        };
-        let activity_id = ActivityId(row.get::<_, String>(0));
-        let task_blob: Vec<u8> = row.get(1);
-        let task: ActivityTask = rmp_serde::from_slice(&task_blob)
-            .map_err(|err| Error::PayloadDecode(err.to_string()))?;
-        let task = self
-            .hydrate_activity_task_from_storage_tx(&tx, task)
-            .await?;
-        let token = next_claim_token(&tx, &schema).await?;
-        // Start-to-close is measured from the claim, so the deadline is
-        // stamped here; tasks without explicit timeouts get the lease as an
-        // implicit heartbeat interval instead.
-        let implicit_heartbeat_ms = activity_claim_implicit_heartbeat_ms(
-            task.start_to_close_timeout,
-            task.heartbeat_timeout,
-            opts.lease_duration,
-        );
-        tx.execute(
-            &format!(
-                "update {schema}.activity_tasks
-                 set claim_token = $1,
-                     timeout_at_ms = $2,
-                     heartbeat_deadline_at_ms = $3,
-                     implicit_heartbeat_ms = $4
-                 where activity_id = $5"
-            ),
-            &[
-                &i64::try_from(token).unwrap_or(i64::MAX),
-                &activity_timeout_at_ms_from(TimestampMs(now), task.start_to_close_timeout),
-                &activity_heartbeat_deadline_at_ms(
-                    TimestampMs(now),
-                    task.heartbeat_timeout,
-                    implicit_heartbeat_ms,
-                ),
-                &implicit_heartbeat_ms,
-                &activity_id.0,
-            ],
-        )
-        .await
-        .map_err(postgres_error)?;
-        tx.commit().await.map_err(postgres_error)?;
-        Ok(Some(ClaimedActivityTask {
-            task,
-            claim: ActivityTaskClaim {
-                activity_id,
+        Ok(self
+            .claim_activity_tasks_inner(
                 worker_id,
-                token,
-            },
-        }))
+                ClaimActivityTasksOptions {
+                    claim: opts,
+                    limit: 1,
+                },
+            )
+            .await?
+            .pop())
     }
 
     async fn claim_activity_tasks_inner(
@@ -3781,7 +3531,7 @@ impl PostgresBackend {
             .map(|name| name.0.clone())
             .collect::<Vec<_>>();
         let rows = tx
-            .query(
+            .query_cached(
                 &format!(
                     "select activity_id, task
                      from {schema}.activity_tasks
@@ -3823,91 +3573,48 @@ impl PostgresBackend {
             tasks.push((activity_id, task));
         }
 
-        let token_rows = tx
-            .query(
-                &format!(
-                    "select nextval('{schema}.claim_token_seq'::regclass)
-                     from generate_series(1::bigint, $1::bigint)"
-                ),
-                &[&i64::try_from(tasks.len()).unwrap_or(i64::MAX)],
-            )
-            .await
-            .map_err(postgres_error)?;
-        let tokens = token_rows
-            .into_iter()
-            .map(|row| {
-                let token: i64 = row.get(0);
-                u64::try_from(token).map_err(|_| {
-                    Error::Backend(format!(
-                        "postgres claim token sequence returned invalid value {token}"
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
         let activity_ids = tasks
             .iter()
-            .map(|(activity_id, _)| activity_id.0.clone())
+            .map(|(id, _)| id.0.as_str())
             .collect::<Vec<_>>();
-        let token_values = tokens
-            .iter()
-            .map(|token| i64::try_from(*token).unwrap_or(i64::MAX))
-            .collect::<Vec<_>>();
-        // Start-to-close is measured from the claim, so each deadline is
-        // stamped here; tasks without explicit timeouts get the lease as an
-        // implicit heartbeat interval instead (-1 marks "none" in the unnest
-        // arrays).
-        let timeout_deadlines = tasks
-            .iter()
-            .map(|(_, task)| {
-                activity_timeout_at_ms_from(TimestampMs(now), task.start_to_close_timeout)
-                    .unwrap_or(-1)
-            })
-            .collect::<Vec<_>>();
-        let implicit_heartbeats = tasks
-            .iter()
-            .map(|(_, task)| {
-                activity_claim_implicit_heartbeat_ms(
-                    task.start_to_close_timeout,
-                    task.heartbeat_timeout,
-                    opts.claim.lease_duration,
-                )
-                .unwrap_or(-1)
-            })
-            .collect::<Vec<_>>();
-        let heartbeat_deadlines = tasks
-            .iter()
-            .zip(implicit_heartbeats.iter())
-            .map(|((_, task), implicit)| {
-                activity_heartbeat_deadline_at_ms(
-                    TimestampMs(now),
-                    task.heartbeat_timeout,
-                    (*implicit >= 0).then_some(*implicit),
-                )
-                .unwrap_or(-1)
-            })
-            .collect::<Vec<_>>();
-        tx.execute(
+        // Keep absent deadlines as SQL NULL, including in a single-item batch.
+        let mut timeouts = Vec::with_capacity(tasks.len());
+        let mut heartbeats = Vec::with_capacity(tasks.len());
+        let mut intervals = Vec::with_capacity(tasks.len());
+        for (_, task) in &tasks {
+            let implicit = activity_claim_implicit_heartbeat_ms(
+                task.start_to_close_timeout,
+                task.heartbeat_timeout,
+                opts.claim.lease_duration,
+            );
+            timeouts.push(activity_timeout_at_ms_from(
+                TimestampMs(now),
+                task.start_to_close_timeout,
+            ));
+            heartbeats.push(activity_heartbeat_deadline_at_ms(
+                TimestampMs(now),
+                task.heartbeat_timeout,
+                implicit,
+            ));
+            intervals.push(implicit);
+        }
+        let rows = tx.query_cached(
             &format!(
                 "update {schema}.activity_tasks tasks
-                 set claim_token = claimed.claim_token,
-                     timeout_at_ms = nullif(claimed.timeout_at_ms, -1),
-                     heartbeat_deadline_at_ms = nullif(claimed.heartbeat_deadline_at_ms, -1),
-                     implicit_heartbeat_ms = nullif(claimed.implicit_heartbeat_ms, -1)
-                 from unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[])
-                      as claimed(activity_id, claim_token, timeout_at_ms, heartbeat_deadline_at_ms, implicit_heartbeat_ms)
-                 where tasks.activity_id = claimed.activity_id"
+                 set claim_token = nextval('{schema}.claim_token_seq'::regclass),
+                     timeout_at_ms = claimed.timeout_at_ms,
+                     heartbeat_deadline_at_ms = claimed.heartbeat_deadline_at_ms,
+                     implicit_heartbeat_ms = claimed.implicit_heartbeat_ms
+                 from unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[])
+                      as claimed(activity_id, timeout_at_ms, heartbeat_deadline_at_ms, implicit_heartbeat_ms)
+                 where tasks.activity_id = claimed.activity_id
+                 returning tasks.activity_id, tasks.claim_token"
             ),
-            &[
-                &activity_ids,
-                &token_values,
-                &timeout_deadlines,
-                &heartbeat_deadlines,
-                &implicit_heartbeats,
-            ],
+            &[&activity_ids, &timeouts, &heartbeats, &intervals],
         )
         .await
         .map_err(postgres_error)?;
+        let tokens = ordered_claim_tokens(&activity_ids, &rows)?;
         tx.commit().await.map_err(postgres_error)?;
 
         Ok(tasks
@@ -3945,7 +3652,7 @@ impl PostgresBackend {
     ) -> Result<()> {
         let run_id = crate::provider_util::activity_run_id(activity_id);
         let known = tx
-            .query_opt(
+            .query_opt_cached(
                 &format!("select 1 from {schema}.workflow_instances where run_id = $1"),
                 &[&run_id.0],
             )
@@ -3966,7 +3673,7 @@ impl PostgresBackend {
         let tx = client.transaction().await.map_err(postgres_error)?;
         let schema = self.schema_sql();
         let Some(row) = tx
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select task, claim_token, completed, implicit_heartbeat_ms
                      from {schema}.activity_tasks
@@ -3996,7 +3703,7 @@ impl PostgresBackend {
 
         let task: ActivityTask = rmp_serde::from_slice(&task_blob)
             .map_err(|err| Error::PayloadDecode(err.to_string()))?;
-        tx.execute(
+        tx.execute_cached(
             &format!(
                 "update {schema}.activity_tasks
                  set heartbeat_deadline_at_ms = $1
@@ -4077,7 +3784,7 @@ impl PostgresBackend {
             .map(|completion| completion.claim.activity_id.0.clone())
             .collect::<Vec<_>>();
         let rows = tx
-            .query(
+            .query_cached(
                 &format!(
                     "select activity_id, task, claim_token, completed
                      from {schema}.activity_tasks
@@ -4154,31 +3861,7 @@ impl PostgresBackend {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>();
-            let rows = tx
-                .query(
-                    &format!(
-                        "select run_id, current_event_id, terminal
-                         from {schema}.workflow_instances
-                         where run_id = any($1::text[])
-                         order by run_id asc
-                         for update"
-                    ),
-                    &[&run_ids],
-                )
-                .await
-                .map_err(postgres_error)?;
-            let mut workflows = BTreeMap::<String, WorkflowCompletionState>::new();
-            for row in rows {
-                workflows.insert(
-                    row.get(0),
-                    WorkflowCompletionState {
-                        current_event_id: EventId(
-                            u64::try_from(row.get::<_, i64>(1)).unwrap_or(u64::MAX),
-                        ),
-                        terminal: row.get(2),
-                    },
-                );
-            }
+            let mut workflows = lock_workflow_tails_tx(&tx, &schema, &run_ids).await?;
 
             let mut candidates = Vec::new();
             for index in pending_indices {
@@ -4204,21 +3887,15 @@ impl PostgresBackend {
             }
 
             if !candidates.is_empty() {
-                let mut next_event_ids = workflows
-                    .iter()
-                    .map(|(run_id, state)| (run_id.clone(), state.current_event_id))
-                    .collect::<BTreeMap<_, _>>();
-                let mut updated_tails = BTreeMap::<String, EventId>::new();
                 let mut history_events = Vec::with_capacity(candidates.len());
                 let mut completed_activity_ids = Vec::with_capacity(candidates.len());
 
                 for candidate in candidates {
-                    let tail = next_event_ids
+                    let workflow = workflows
                         .get_mut(&candidate.run_id.0)
                         .expect("candidate run should have workflow state");
-                    let event_id = tail.next();
-                    *tail = event_id;
-                    updated_tails.insert(candidate.run_id.0.clone(), event_id);
+                    let event_id = workflow.current_event_id.next();
+                    workflow.current_event_id = event_id;
 
                     let result = self
                         .normalize_payload_for_storage_tx(&tx, candidate.result)
@@ -4236,44 +3913,15 @@ impl PostgresBackend {
                         Some(Ok(CompleteActivityOutcome::Completed { event_id }));
                 }
 
-                let history_inserts = history_events
-                    .iter()
-                    .map(|(run_id, event_id, data)| HistoryEventInsert {
-                        run_id,
-                        event_id: *event_id,
-                        data,
-                    })
-                    .collect::<Vec<_>>();
-                insert_history_event_rows(&tx, &schema, &history_inserts).await?;
-
-                let update_run_ids = updated_tails.keys().cloned().collect::<Vec<_>>();
-                let update_event_ids = updated_tails
-                    .values()
-                    .map(|event_id| i64::try_from(event_id.0).unwrap_or(i64::MAX))
-                    .collect::<Vec<_>>();
-                tx.execute(
-                    &format!(
-                        "with updates(run_id, event_id) as (
-                             select run_id, event_id
-                             from unnest($1::text[], $2::bigint[]) as updates(run_id, event_id)
-                         )
-                         update {schema}.workflow_instances as workflows
-                         set current_event_id = updates.event_id,
-                             ready_reason = $3,
-                             ready_at_ms = 0
-                         from updates
-                         where workflows.run_id = updates.run_id"
-                    ),
-                    &[
-                        &update_run_ids,
-                        &update_event_ids,
-                        &reason_to_str(&WorkflowTaskReason::ActivityCompleted),
-                    ],
+                append_wake_events_tx(
+                    &tx,
+                    &schema,
+                    &history_events,
+                    WorkflowTaskReason::ActivityCompleted,
                 )
-                .await
-                .map_err(postgres_error)?;
+                .await?;
 
-                tx.execute(
+                tx.execute_cached(
                     &format!(
                         "update {schema}.activity_tasks
                          set completed = true,
@@ -4358,7 +4006,7 @@ impl PostgresBackend {
         req: CompleteActivityRequest,
     ) -> Result<CompleteActivityOutcome> {
         let Some(row) = tx
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select task, claim_token, completed
                      from {schema}.activity_tasks
@@ -4404,7 +4052,7 @@ impl PostgresBackend {
             .normalize_payload_for_storage_tx(tx, req.result)
             .await?;
         let Some(run_row) = tx
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select current_event_id, terminal
                      from {schema}.workflow_instances
@@ -4443,7 +4091,7 @@ impl PostgresBackend {
             WorkflowTaskReason::ActivityCompleted,
         )
         .await?;
-        tx.execute(
+        tx.execute_cached(
             &format!(
                 "update {schema}.activity_tasks
                  set completed = true,
@@ -4471,7 +4119,7 @@ impl PostgresBackend {
         let tx = client.transaction().await.map_err(postgres_error)?;
         let schema = self.schema_sql();
         let Some(row) = tx
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select task, claim_token, completed
                      from {schema}.activity_tasks
@@ -4528,7 +4176,7 @@ impl PostgresBackend {
             )
             .await?;
             if !matches!(outcome, FailActivityOutcome::RetryScheduled { .. }) {
-                tx.execute(
+                tx.execute_cached(
                     &format!(
                         "update {schema}.activity_tasks
                          set completed = true,
@@ -4554,7 +4202,7 @@ impl PostgresBackend {
             // starts at the retry's next claim.
             let now = TimestampMs(self.clock.now().0);
             let visible_at_ms = retry_visible_at_ms(&task.retry_policy, task.attempt, now);
-            tx.execute(
+            tx.execute_cached(
                 &format!(
                     "update {schema}.activity_tasks
                      set task = $1,
@@ -4580,7 +4228,7 @@ impl PostgresBackend {
             .normalize_failure_for_storage_tx(&tx, req.failure)
             .await?;
         let Some(run_row) = tx
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select current_event_id, terminal
                      from {schema}.workflow_instances
@@ -4619,7 +4267,7 @@ impl PostgresBackend {
             WorkflowTaskReason::ActivityFailed,
         )
         .await?;
-        tx.execute(
+        tx.execute_cached(
             &format!(
                 "update {schema}.activity_tasks
                  set completed = true,
@@ -4643,7 +4291,7 @@ impl PostgresBackend {
         let row = {
             let client = self.client().await?;
             client
-                .query_opt(
+                .query_opt_cached(
                     &format!(
                         "select run_id, event_id, payload
                          from {schema}.query_projections
@@ -5269,7 +4917,7 @@ impl PostgresBackend {
                 // concurrent GC delete serializes against this commit and
                 // re-evaluates its timestamp predicate under the refreshed
                 // value instead of deleting a row this commit references.
-                tx.execute(
+                tx.execute_cached(
                     &format!(
                         "insert into {schema}.payload_blobs
                          (digest, codec, schema_fingerprint, compression, encryption, size, bytes,
@@ -5816,7 +5464,7 @@ impl PostgresBackend {
         };
         let schema = self.schema_sql();
         let row = tx
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select codec, schema_fingerprint, compression, encryption, size, bytes
                      from {schema}.payload_blobs
@@ -5867,7 +5515,7 @@ impl PostgresBackend {
         let schema = self.schema_sql();
         let client = self.client().await?;
         let row = client
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select codec, schema_fingerprint, compression, encryption, size, bytes
                      from {schema}.payload_blobs
@@ -5976,7 +5624,7 @@ fn is_retryable_postgres_transaction_abort(err: &Error) -> bool {
 
 async fn signal_wait_ready(tx: &Transaction<'_>, schema: &str, run_id: &RunId) -> Result<bool> {
     Ok(tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "select 1
                  from {schema}.active_waits w
@@ -6004,7 +5652,7 @@ async fn signal_wait_ready_run_ids(
         return Ok(BTreeSet::new());
     }
     let rows = tx
-        .query(
+        .query_cached(
             &format!(
                 "select distinct w.run_id
                  from {schema}.active_waits w
@@ -6044,77 +5692,42 @@ async fn cleanup_runs_operational_state_tx(
     if run_ids.is_empty() {
         return Ok(());
     }
-    let run_id_values = run_ids
-        .iter()
-        .map(|run_id| run_id.0.clone())
-        .collect::<Vec<_>>();
-    tx.execute(
-        &format!("delete from {schema}.active_waits where run_id = any($1::text[])"),
-        &[&run_id_values],
-    )
-    .await
-    .map_err(postgres_error)?;
-    tx.execute(
-        &format!("delete from {schema}.activity_tasks where run_id = any($1::text[])"),
-        &[&run_id_values],
-    )
-    .await
-    .map_err(postgres_error)?;
-    tx.execute(
-        &format!("delete from {schema}.map_input_pages where map_command_id in (
-            select map_command_id from {schema}.activity_maps where run_id = any($1::text[])
-            union all select map_command_id from {schema}.child_workflow_maps where run_id = any($1::text[]))"),
-        &[&run_id_values],
-    ).await.map_err(postgres_error)?;
-    tx.execute(
+    let run_id_values = run_ids.iter().map(|id| id.0.as_str()).collect::<Vec<_>>();
+    // The caller holds the run locks. Each table is modified once. The
+    // RETURNING rows carry descriptor identity to the page and result
+    // deletes without relying on the execution order of sibling statements.
+    tx.execute_cached(
         &format!(
-            "delete from {schema}.activity_map_results
-             where map_command_id in (
-                 select map_command_id from {schema}.activity_maps
-                 where run_id = any($1::text[])
-             )"
+            "with removed_waits as (
+                 delete from {schema}.active_waits where run_id = any($1::text[])
+             ), removed_tasks as (
+                 delete from {schema}.activity_tasks where run_id = any($1::text[])
+             ), activity_maps as (
+                 delete from {schema}.activity_maps where run_id = any($1::text[])
+                 returning map_command_id
+             ), child_maps as (
+                 delete from {schema}.child_workflow_maps where run_id = any($1::text[])
+                 returning map_command_id
+             ), removed_pages as (
+                 delete from {schema}.map_input_pages where map_command_id in (
+                     select map_command_id from activity_maps
+                     union all select map_command_id from child_maps
+                 )
+             ), removed_activity_results as (
+                 delete from {schema}.activity_map_results
+                 where map_command_id in (select map_command_id from activity_maps)
+             ), removed_child_results as (
+                 delete from {schema}.child_workflow_map_results
+                 where map_command_id in (select map_command_id from child_maps)
+             )
+             delete from {schema}.signals s using {schema}.workflow_instances i
+             where $2 and i.run_id = any($1::text[]) and s.namespace = i.namespace
+               and s.workflow_id = i.workflow_id and s.consumed = true"
         ),
-        &[&run_id_values],
+        &[&run_id_values, &cleanup.deletes_consumed_signals()],
     )
     .await
     .map_err(postgres_error)?;
-    tx.execute(
-        &format!("delete from {schema}.activity_maps where run_id = any($1::text[])"),
-        &[&run_id_values],
-    )
-    .await
-    .map_err(postgres_error)?;
-    tx.execute(
-        &format!(
-            "delete from {schema}.child_workflow_map_results
-             where map_command_id in (
-                 select map_command_id from {schema}.child_workflow_maps
-                 where run_id = any($1::text[])
-             )"
-        ),
-        &[&run_id_values],
-    )
-    .await
-    .map_err(postgres_error)?;
-    tx.execute(
-        &format!("delete from {schema}.child_workflow_maps where run_id = any($1::text[])"),
-        &[&run_id_values],
-    )
-    .await
-    .map_err(postgres_error)?;
-    if cleanup.deletes_consumed_signals() {
-        // Unconsumed deliveries stay readable through the inbox after the run
-        // closes; only the consumed dedup rows go.
-        tx.execute(
-            &format!(
-                "delete from {schema}.signals s using {schema}.workflow_instances i
-                 where i.run_id = any($1::text[]) and s.namespace=i.namespace and s.workflow_id=i.workflow_id and s.consumed = true"
-            ),
-            &[&run_id_values],
-        )
-        .await
-        .map_err(postgres_error)?;
-    }
     Ok(())
 }
 
@@ -6158,7 +5771,7 @@ async fn continue_run_as_new_tx(
         return Ok(());
     };
     let Some(row) = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "select workflow_name, workflow_version
                  from {schema}.workflow_instances
@@ -6187,7 +5800,7 @@ async fn continue_run_as_new_tx(
         },
     )
     .await?;
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "update {schema}.workflow_instances
              set run_id = $1,
@@ -6216,6 +5829,25 @@ struct DirectChildTerminalNotification {
     terminal_event: HistoryEventData,
 }
 
+// Two workers can finish disjoint children of the same maps in opposite
+// orders. Acquire all descriptor locks first, then the parent rows, each in
+// database key order. Keep the existing order of engine steps and re-read
+// each descriptor after preceding siblings have changed its counters.
+async fn lock_child_maps_tx(tx: &Transaction<'_>, schema: &str, keys: &[String]) -> Result<()> {
+    tx.query_cached(
+        &format!(
+            "select map_command_id from {schema}.child_workflow_maps
+             where map_command_id = any($1::text[])
+             order by map_command_id
+             for update"
+        ),
+        &[&keys],
+    )
+    .await
+    .map_err(postgres_error)?;
+    Ok(())
+}
+
 async fn notify_parents_of_child_terminals_tx(
     backend: &PostgresBackend,
     tx: &Transaction<'_>,
@@ -6225,16 +5857,12 @@ async fn notify_parents_of_child_terminals_tx(
     if terminal_runs.is_empty() {
         return Ok(());
     }
-    let terminal_events = terminal_runs
-        .iter()
-        .map(|(run_id, event)| (run_id.clone(), event.clone()))
-        .collect::<BTreeMap<_, _>>();
     let run_ids = terminal_runs
         .iter()
         .map(|(run_id, _)| run_id.0.clone())
         .collect::<Vec<_>>();
     let rows = tx
-        .query(
+        .query_cached(
             &format!(
                 "select run_id, parent_run_id, parent_command_seq, parent_child_map_ordinal
                  from {schema}.workflow_instances
@@ -6245,10 +5873,16 @@ async fn notify_parents_of_child_terminals_tx(
         )
         .await
         .map_err(postgres_error)?;
+    // Lock order and SQL scan order must not decide the order of the
+    // notifications. Apply sibling outcomes in the submitted commit order.
+    let links = rows
+        .into_iter()
+        .map(|row| (row.get::<_, String>(0), row))
+        .collect::<BTreeMap<_, _>>();
+    let mut map_notifications = Vec::new();
     let mut direct_notifications = Vec::new();
-    for row in rows {
-        let child_run_id = RunId::new(row.get::<_, String>(0));
-        let Some(terminal_event) = terminal_events.get(&child_run_id).cloned() else {
+    for (child_run_id, terminal_event) in terminal_runs {
+        let Some(row) = links.get(&child_run_id.0) else {
             continue;
         };
         let parent_run_id: Option<String> = row.get(1);
@@ -6269,27 +5903,45 @@ async fn notify_parents_of_child_terminals_tx(
         if let Some(item_ordinal) =
             parent_child_map_ordinal.and_then(|ordinal| u64::try_from(ordinal).ok())
         {
-            let Some(outcome) = child_terminal_map_item_outcome(&terminal_event) else {
+            let Some(outcome) = child_terminal_map_item_outcome(terminal_event) else {
                 continue;
             };
-            complete_child_workflow_map_item_tx(
-                backend,
-                tx,
-                schema,
+            map_notifications.push((
                 ChildWorkflowMapItem {
                     map_command_id: command_id,
                     item_ordinal,
                 },
                 outcome,
-            )
-            .await?;
+            ));
             continue;
         }
         direct_notifications.push(DirectChildTerminalNotification {
             parent_run_id,
             command_id,
-            terminal_event,
+            terminal_event: terminal_event.clone(),
         });
+    }
+    if !map_notifications.is_empty() && map_notifications.len() + direct_notifications.len() > 1 {
+        let keys = map_notifications
+            .iter()
+            .map(|(item, _)| map_command_key(&item.map_command_id))
+            .collect::<BTreeSet<_>>();
+        if keys.len() > 1 || !direct_notifications.is_empty() {
+            lock_child_maps_tx(tx, schema, &keys.into_iter().collect::<Vec<_>>()).await?;
+            let parents = map_notifications
+                .iter()
+                .map(|(item, _)| &item.map_command_id.run_id)
+                .chain(direct_notifications.iter().map(|n| &n.parent_run_id))
+                .map(|id| id.0.clone())
+                .collect::<BTreeSet<_>>();
+            if parents.len() > 1 {
+                lock_workflow_tails_tx(tx, schema, &parents.into_iter().collect::<Vec<_>>())
+                    .await?;
+            }
+        }
+    }
+    for (item, outcome) in map_notifications {
+        complete_child_workflow_map_item_tx(backend, tx, schema, item, outcome).await?;
     }
     notify_direct_parents_of_child_terminals_tx(tx, schema, direct_notifications).await
 }
@@ -6313,11 +5965,12 @@ async fn notify_direct_parents_of_child_terminals_tx(
     let existing_command_ids =
         existing_child_terminal_command_ids_tx(tx, schema, &parent_run_id_values).await?;
     let rows = tx
-        .query(
+        .query_cached(
             &format!(
                 "select run_id, current_event_id, terminal
                  from {schema}.workflow_instances
                  where run_id = any($1::text[])
+                 order by run_id
                  for update"
             ),
             &[&parent_run_id_values],
@@ -6383,7 +6036,7 @@ async fn notify_direct_parents_of_child_terminals_tx(
         .values()
         .map(|(_, reason)| reason_to_str(reason).to_owned())
         .collect::<Vec<_>>();
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "update {schema}.workflow_instances workflows
              set current_event_id = updates.current_event_id,
@@ -6482,7 +6135,7 @@ async fn close_child_batch_tx(
         .map(|run_id| run_id.0.clone())
         .collect::<Vec<_>>();
     let rows = tx
-        .query(
+        .query_cached(
             &format!(
                 "select run_id, current_event_id, parent_run_id
                  from {schema}.workflow_instances
@@ -6546,7 +6199,7 @@ async fn close_child_batch_tx(
         .iter()
         .map(|(_, event_id, _)| i64::try_from(event_id.0).unwrap_or(i64::MAX))
         .collect::<Vec<_>>();
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "update {schema}.workflow_instances workflows
              set current_event_id = updates.current_event_id,
@@ -6564,26 +6217,62 @@ async fn close_child_batch_tx(
     Ok(child_run_ids)
 }
 
-async fn cancel_command_operational_state_tx(
+// The caller has locked the run, checked command ownership and inserted
+// this commit's tasks and maps. No concurrent commit can add a descriptor
+// to this run. Only actual maps need a locked state read and engine step.
+async fn cancel_commands_tx(
+    backend: &PostgresBackend,
+    tx: &Transaction<'_>,
+    schema: &str,
+    commands: &[CommandId],
+) -> Result<()> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let activity_ids = commands
+        .iter()
+        .map(|id| ActivityId::new(id).0)
+        .collect::<Vec<_>>();
+    let keys = commands.iter().map(map_command_key).collect::<Vec<_>>();
+    let rows = tx
+        .query_cached(
+            &format!(
+                "with cancelled as (
+                 update {schema}.activity_tasks
+                 set completed = true, claim_token = null,
+                     heartbeat_deadline_at_ms = null, implicit_heartbeat_ms = null
+                 where activity_id = any($1::text[])
+             )
+             select map_command_id from {schema}.activity_maps
+             where map_command_id = any($2::text[])
+             union all
+             select map_command_id from {schema}.child_workflow_maps
+             where map_command_id = any($2::text[])"
+            ),
+            &[&activity_ids, &keys],
+        )
+        .await
+        .map_err(postgres_error)?;
+    if !rows.is_empty() {
+        let maps = rows
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<BTreeSet<_>>();
+        for (id, key) in commands.iter().zip(keys) {
+            if maps.contains(&key) {
+                cancel_map_command_tx(backend, tx, schema, id).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cancel_map_command_tx(
     backend: &PostgresBackend,
     tx: &Transaction<'_>,
     schema: &str,
     command_id: &CommandId,
 ) -> Result<()> {
-    let activity_id = ActivityId::new(command_id);
-    tx.execute(
-        &format!(
-            "update {schema}.activity_tasks
-             set completed = true,
-                 claim_token = null,
-                 heartbeat_deadline_at_ms = null,
-                 implicit_heartbeat_ms = null
-             where activity_id = $1"
-        ),
-        &[&activity_id.0],
-    )
-    .await
-    .map_err(postgres_error)?;
     // A cancelled map is a terminal map: the engine's `ParentCancelled`
     // transition tombstones its pending work and closes the descriptor, so
     // this path cannot drift from the fail-fast one.
@@ -6656,7 +6345,7 @@ async fn publish_commit_tail_before_map_append_tx(
     if *published {
         return Ok(());
     }
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "update {schema}.workflow_instances
              set current_event_id = $1
@@ -6670,6 +6359,76 @@ async fn publish_commit_tail_before_map_append_tx(
     Ok(())
 }
 
+// Lock once per affected run in a common order, independent of the order
+// in which timers came due or activities completed.
+async fn lock_workflow_tails_tx(
+    tx: &Transaction<'_>,
+    schema: &str,
+    run_ids: &[String],
+) -> Result<BTreeMap<String, WorkflowCompletionState>> {
+    let rows = tx
+        .query_cached(
+            &format!(
+                "select run_id, current_event_id, terminal
+                 from {schema}.workflow_instances
+                 where run_id = any($1::text[])
+                 order by run_id asc
+                 for update"
+            ),
+            &[&run_ids],
+        )
+        .await
+        .map_err(postgres_error)?;
+    let mut workflows = BTreeMap::<String, WorkflowCompletionState>::new();
+    for row in rows {
+        workflows.insert(
+            row.get(0),
+            WorkflowCompletionState {
+                current_event_id: EventId(u64::try_from(row.get::<_, i64>(1)).unwrap_or(u64::MAX)),
+                terminal: row.get(2),
+            },
+        );
+    }
+    Ok(workflows)
+}
+
+// Input is in append order for each locked run. Publish just its last
+// event ID, including when other runs are interleaved in the batch.
+async fn append_wake_events_tx(
+    tx: &Transaction<'_>,
+    schema: &str,
+    events: &[(RunId, EventId, HistoryEventData)],
+    reason: WorkflowTaskReason,
+) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let mut tails = BTreeMap::new();
+    let mut inserts = Vec::with_capacity(events.len());
+    for (run_id, event_id, data) in events {
+        tails.insert(&run_id.0, i64::try_from(event_id.0).unwrap_or(i64::MAX));
+        inserts.push(HistoryEventInsert {
+            run_id,
+            event_id: *event_id,
+            data,
+        });
+    }
+    insert_history_event_rows(tx, schema, &inserts).await?;
+    let (run_ids, event_ids): (Vec<_>, Vec<_>) = tails.into_iter().unzip();
+    tx.execute_cached(
+        &format!(
+            "update {schema}.workflow_instances as workflows
+             set current_event_id = updates.event_id, ready_reason = $3, ready_at_ms = 0
+             from unnest($1::text[], $2::bigint[]) as updates(run_id, event_id)
+             where workflows.run_id = updates.run_id"
+        ),
+        &[&run_ids, &event_ids, &reason_to_str(&reason)],
+    )
+    .await
+    .map_err(postgres_error)?;
+    Ok(())
+}
+
 async fn set_workflow_ready_tx(
     tx: &Transaction<'_>,
     schema: &str,
@@ -6677,7 +6436,7 @@ async fn set_workflow_ready_tx(
     event_id: EventId,
     reason: WorkflowTaskReason,
 ) -> Result<()> {
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "update {schema}.workflow_instances
              set current_event_id = $1, ready_reason = $2, ready_at_ms = 0
@@ -6696,7 +6455,7 @@ async fn set_workflow_ready_tx(
 
 async fn next_sequence_value(tx: &Transaction<'_>, schema: &str, sequence: &str) -> Result<u64> {
     let row = tx
-        .query_one(
+        .query_one_cached(
             &format!("select nextval('{schema}.{sequence}'::regclass)"),
             &[],
         )
@@ -6722,7 +6481,7 @@ async fn next_run_ids(tx: &Transaction<'_>, schema: &str, count: usize) -> Resul
         return Ok(Vec::new());
     }
     let rows = tx
-        .query(
+        .query_cached(
             &format!(
                 "select nextval('{schema}.run_id_seq'::regclass)
                  from generate_series(1::bigint, $1::bigint)"
@@ -6763,8 +6522,34 @@ async fn next_signal_sequence(tx: &Transaction<'_>, schema: &str) -> Result<u64>
     next_sequence_value(tx, schema, "signal_seq").await
 }
 
-async fn next_claim_token(tx: &Transaction<'_>, schema: &str) -> Result<u64> {
-    next_sequence_value(tx, schema, "claim_token_seq").await
+// UPDATE RETURNING has no ordering guarantee. Pair by identity before
+// committing so a missing row rolls back every lease in the transaction.
+fn ordered_claim_tokens(ids: &[&str], rows: &[Row]) -> Result<Vec<u64>> {
+    if ids.len() != rows.len() {
+        return Err(Error::Backend(format!(
+            "postgres returned {} claim tokens for {} locked tasks",
+            rows.len(),
+            ids.len()
+        )));
+    }
+    let mut tokens = BTreeMap::new();
+    for row in rows {
+        let id: &str = row.get(0);
+        let value: i64 = row.try_get(1).map_err(postgres_error)?;
+        let token = u64::try_from(value).map_err(|_| {
+            Error::Backend(format!(
+                "postgres claim token sequence returned invalid value {value}"
+            ))
+        })?;
+        tokens.insert(id, token);
+    }
+    ids.iter()
+        .map(|id| {
+            tokens.remove(id).ok_or_else(|| {
+                Error::Backend(format!("postgres did not return a claim token for {id}"))
+            })
+        })
+        .collect()
 }
 
 async fn insert_history_event(
@@ -6780,7 +6565,7 @@ async fn insert_history_event(
         .map(|seq| i64::try_from(seq.0).unwrap_or(i64::MAX));
     let blob =
         rmp_serde::to_vec_named(&data).map_err(|err| Error::PayloadEncode(err.to_string()))?;
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "insert into {schema}.history_events(run_id, event_id, event_type, command_seq, data)
              values ($1, $2, $3, $4, $5)"
@@ -6858,7 +6643,7 @@ async fn insert_history_event_rows(
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|err| Error::PayloadEncode(err.to_string()))?;
 
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "insert into {schema}.history_events(run_id, event_id, event_type, command_seq, data)
              select run_id, event_id, event_type, command_seq, data
@@ -6872,56 +6657,9 @@ async fn insert_history_event_rows(
     Ok(())
 }
 
-/// Which commits the set-based batch path can take, and — for `cancel_commands`
-/// specifically — why the bail is left as it is.
-///
-/// **The decision is to leave it. The first version of this comment justified
-/// that with a claim that was false, and the correction is the useful part.**
-///
-/// The claim was that Rust has no cost that grows with database size on this
-/// path, every statement being a primary-key lookup, unlike TypeScript's
-/// `canUseSqlNativeWorkflowCommit`, whose fallback rebuilds normalized state
-/// over whole tables (9.5x at 10 runs, 42x at 200, recorded at
-/// `packages/postgres/src/index.ts:5467`). Two statements *are* primary-key
-/// lookups — `activity_map_state_tx` and `child_workflow_map_state_tx` both key
-/// on `map_command_id`, a `primary key` column. But when the cancelled command
-/// **is** a live child-workflow map, they return `Some` and
-/// `cancel_child_workflow_map_children_tx` runs, and that query finds children
-/// by `parent_run_id`/`parent_command_seq`. Until `idx_workflow_instances_parent`
-/// was added next to the other indexes above, no index covered those columns
-/// and it was a sequential scan of every workflow instance: measured 0.246 ms
-/// at 1k rows, 1.210 ms at 10k, 8.637 ms at 100k, `Rows Removed by Filter`
-/// tracking the table. Linear, on a hot path, and shared with the fail-fast map
-/// effect applier — so it was never specific to cancellation.
-///
-/// The benchmark that produced the ratios below **did not reach that branch**:
-/// its cancels named a command sequence that no map had ever used, so both
-/// descriptor lookups missed and the children query never ran. What those
-/// numbers measure is therefore the fixed cost of dropping one commit off the
-/// set-based path onto the scalar one, which is real and is the common case,
-/// but they were not evidence about scaling and the earlier version of this
-/// comment presented them as if they were. They read flat across a 3,000-row
-/// change because at that size the scan is a fraction of a millisecond against
-/// a ~1.8 ms batch — below the noise, not absent.
-///
-/// The measurement that stands, batches of 32 commits, medians of 10 timed
-/// batches after 4 warmup rounds, interleaved A/B in one process:
-///
-/// - every commit carrying a cancel: 19.0x / 20.5x / 18.7x at 0 extra runs and
-///   19.2x / 18.1x / 21.1x at 3000;
-/// - one cancel in 32, which is what a losing `select` branch produces:
-///   1.63x / 1.67x / 1.70x at 0 and 1.63x / 1.68x / 1.65x at 3000.
-///
-/// So a losing-select cancel costs about one extra scalar commit, ~1.1 ms
-/// against a ~1.8 ms batch. The bail stays for two reasons. Narrowing it to
-/// admit plain-activity cancels would not remove the children query, because
-/// that query runs whenever the cancelled command really is a map, on this path
-/// and on the fail-fast one alike — the growth was never the bail's to fix, and
-/// the index is what fixes it. And narrowing needs a lookup to tell an activity
-/// id from a map descriptor id, which the commit alone cannot do, placing it on
-/// the hottest path in the provider where a wrong answer silently skips a map
-/// cancellation. Revisit if a workload appears where most commits in a batch
-/// carry cancels; there the 19x figure applies, not the 1.65x one.
+/// Cancellations stay on the per-commit path. A command can name a map,
+/// whose engine effects and child cancellations must share its savepoint.
+/// Within that commit, cancel_commands_tx batches ordinary activity updates.
 fn postgres_simple_batch_commit_eligible(commit: &WorkflowTaskCommit) -> bool {
     let has_terminal_event = postgres_simple_batch_commit_has_terminal_event(commit);
     commit.schedule_activity_maps.is_empty()
@@ -6963,10 +6701,10 @@ fn postgres_simple_batch_terminal_event_eligible(data: &HistoryEventData) -> boo
     )
 }
 
-async fn insert_activity_task_rows_for_simple_commits_tx(
+async fn insert_activity_task_rows_tx<'a>(
     tx: &Transaction<'_>,
     schema: &str,
-    commits: &[PreparedSimpleWorkflowCommit],
+    commits: impl IntoIterator<Item = (&'a str, &'a [ActivityTask])>,
 ) -> Result<()> {
     let mut activity_ids = Vec::new();
     let mut namespaces = Vec::new();
@@ -6974,13 +6712,13 @@ async fn insert_activity_task_rows_for_simple_commits_tx(
     let mut activity_names = Vec::new();
     let mut task_queues = Vec::new();
     let mut task_blobs = Vec::new();
-    for commit in commits {
-        for task in &commit.schedule_activities {
-            activity_ids.push(task.activity_id.0.clone());
-            namespaces.push(commit.namespace.clone());
-            run_ids.push(task.run_id.0.clone());
-            activity_names.push(task.activity_name.0.clone());
-            task_queues.push(task.task_queue.0.clone());
+    for (namespace, tasks) in commits {
+        for task in tasks {
+            activity_ids.push(&task.activity_id.0);
+            namespaces.push(namespace);
+            run_ids.push(&task.run_id.0);
+            activity_names.push(&task.activity_name.0);
+            task_queues.push(&task.task_queue.0);
             task_blobs.push(
                 rmp_serde::to_vec_named(task)
                     .map_err(|err| Error::PayloadEncode(err.to_string()))?,
@@ -6990,7 +6728,7 @@ async fn insert_activity_task_rows_for_simple_commits_tx(
     if activity_ids.is_empty() {
         return Ok(());
     }
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "insert into {schema}.activity_tasks
              (activity_id, namespace, run_id, activity_name, task_queue, task,
@@ -7015,10 +6753,10 @@ async fn insert_activity_task_rows_for_simple_commits_tx(
     Ok(())
 }
 
-async fn upsert_wait_rows_for_simple_commits_tx(
+async fn upsert_wait_rows_tx<'a>(
     tx: &Transaction<'_>,
     schema: &str,
-    commits: &[PreparedSimpleWorkflowCommit],
+    commits: impl IntoIterator<Item = (&'a str, &'a RunId, &'a [crate::WaitRecord])>,
 ) -> Result<()> {
     let mut wait_ids = Vec::new();
     let mut namespaces = Vec::new();
@@ -7027,33 +6765,37 @@ async fn upsert_wait_rows_for_simple_commits_tx(
     let mut kinds = Vec::new();
     let mut keys = Vec::new();
     let mut ready_at_ms = Vec::new();
-    for commit in commits {
-        for wait in &commit.upsert_waits {
-            // Fenced to the claimed run, as in the scalar path.
-            if wait.run_id != commit.claim.run_id || wait.command_id.run_id != commit.claim.run_id {
+    for (namespace, run_id, waits) in commits {
+        for wait in waits {
+            // Apply the ownership fence before resolving duplicate wait IDs.
+            if wait.run_id != *run_id || wait.command_id.run_id != *run_id {
                 continue;
             }
-            wait_ids.push(wait.wait_id.0.clone());
-            namespaces.push(commit.namespace.clone());
-            run_ids.push(wait.run_id.0.clone());
+            wait_ids.push(&wait.wait_id.0);
+            namespaces.push(namespace);
+            run_ids.push(&wait.run_id.0);
             command_seqs.push(i64::try_from(wait.command_id.seq.0).unwrap_or(i64::MAX));
-            kinds.push(wait_kind_to_str(&wait.kind).to_owned());
-            keys.push(wait.key.clone());
+            kinds.push(wait_kind_to_str(&wait.kind));
+            keys.push(&wait.key);
             ready_at_ms.push(wait.ready_at.map(|ready_at| ready_at.0));
         }
     }
     if wait_ids.is_empty() {
         return Ok(());
     }
-    tx.execute(
+    // A single task can replace its own wait repeatedly. Postgres rejects
+    // upserting a key twice, so keep the last valid value. Conflicts between
+    // tasks still use ordered savepoints in commit_workflow_tasks_once.
+    tx.execute_cached(
         &format!(
             "insert into {schema}.active_waits
              (wait_id, namespace, run_id, command_seq, kind, wait_key, ready_at_ms)
-             select wait_id, namespace, run_id, command_seq, kind, wait_key, ready_at_ms
+             select distinct on (wait_id) wait_id, namespace, run_id, command_seq, kind, wait_key, ready_at_ms
              from unnest($1::text[], $2::text[], $3::text[], $4::bigint[],
                          $5::text[], $6::text[], $7::bigint[])
-                  as wait_rows(wait_id, namespace, run_id, command_seq, kind, wait_key,
-                               ready_at_ms)
+                  with ordinality as wait_rows(wait_id, namespace, run_id, command_seq,
+                                                kind, wait_key, ready_at_ms, ordinal)
+             order by wait_id, ordinal desc
              on conflict(wait_id) do update set
                 namespace = excluded.namespace,
                 run_id = excluded.run_id,
@@ -7061,7 +6803,7 @@ async fn upsert_wait_rows_for_simple_commits_tx(
                 kind = excluded.kind,
                 wait_key = excluded.wait_key,
                 ready_at_ms = excluded.ready_at_ms
-                        where active_waits.run_id = excluded.run_id"
+                where active_waits.run_id = excluded.run_id"
         ),
         &[
             &wait_ids,
@@ -7078,24 +6820,24 @@ async fn upsert_wait_rows_for_simple_commits_tx(
     Ok(())
 }
 
-async fn mark_signal_rows_consumed_for_simple_commits_tx(
+async fn mark_signal_rows_consumed_tx<'a>(
     tx: &Transaction<'_>,
     schema: &str,
-    commits: &[PreparedSimpleWorkflowCommit],
+    commits: impl IntoIterator<Item = (&'a RunId, &'a [crate::SignalId])>,
 ) -> Result<()> {
     let mut signal_ids = Vec::new();
     let mut run_ids = Vec::new();
-    for commit in commits {
-        for signal_id in &commit.consume_signals {
-            signal_ids.push(signal_id.0.clone());
-            run_ids.push(commit.claim.run_id.0.clone());
+    for (run_id, signals) in commits {
+        for signal_id in signals {
+            signal_ids.push(&signal_id.0);
+            run_ids.push(&run_id.0);
         }
     }
     if signal_ids.is_empty() {
         return Ok(());
     }
-    // Fenced to each item's claimed run, as in the scalar path.
-    tx.execute(
+    // Resolve the logical inbox through the current owner of each claim.
+    tx.execute_cached(
         &format!(
             "update {schema}.signals as signals set consumed = true
              from unnest($1::text[], $2::text[]) as fence(signal_id, run_id)
@@ -7109,23 +6851,23 @@ async fn mark_signal_rows_consumed_for_simple_commits_tx(
     Ok(())
 }
 
-async fn delete_wait_rows_for_simple_commits_tx(
+async fn delete_wait_rows_tx<'a>(
     tx: &Transaction<'_>,
     schema: &str,
-    commits: &[PreparedSimpleWorkflowCommit],
+    commits: impl IntoIterator<Item = (&'a RunId, &'a [crate::WaitId])>,
 ) -> Result<()> {
     let mut wait_ids = Vec::new();
     let mut run_ids = Vec::new();
-    for commit in commits {
-        for wait_id in &commit.delete_waits {
-            wait_ids.push(wait_id.0.clone());
-            run_ids.push(commit.claim.run_id.0.clone());
+    for (run_id, waits) in commits {
+        for wait_id in waits {
+            wait_ids.push(&wait_id.0);
+            run_ids.push(&run_id.0);
         }
     }
     if wait_ids.is_empty() {
         return Ok(());
     }
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "delete from {schema}.active_waits as waits
              using unnest($1::text[], $2::text[]) as fence(wait_id, run_id)
@@ -7164,7 +6906,7 @@ async fn upsert_query_projection_rows_for_simple_commits_tx(
     if namespaces.is_empty() {
         return Ok(());
     }
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "insert into {schema}.query_projections
              (namespace, workflow_id, run_id, event_id, payload)
@@ -7272,7 +7014,7 @@ async fn existing_child_workflows_for_keys_tx(
         .map(|(_, workflow_id)| workflow_id.clone())
         .collect::<Vec<_>>();
     let rows = tx
-        .query(
+        .query_cached(
             &format!(
                 "select workflows.namespace, workflows.workflow_id, workflows.run_id,
                         workflows.parent_run_id, workflows.parent_command_seq,
@@ -7331,7 +7073,7 @@ async fn existing_child_command_ids_by_types_tx(
         return Ok(BTreeSet::new());
     }
     let rows = tx
-        .query(
+        .query_cached(
             &format!(
                 "select run_id, command_seq
                  from {schema}.history_events
@@ -7368,7 +7110,7 @@ async fn start_child_workflow_inline_tx(
         .as_ref()
         .map(|item| i64::try_from(item.item_ordinal).unwrap_or(i64::MAX));
     let inserted = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "insert into {schema}.workflow_instances
                  (namespace, workflow_id, run_id, shard_id, workflow_name, workflow_version, task_queue,
@@ -7412,7 +7154,7 @@ async fn start_child_workflow_inline_tx(
     }
 
     let Some(row) = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "select run_id, parent_run_id, parent_command_seq, parent_child_map_ordinal
                  from {schema}.workflow_instances
@@ -7462,7 +7204,7 @@ async fn child_event_exists_tx(
         event_type_to_str(&HistoryEventType::ChildWorkflowCancelled),
     ];
     let row = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "select 1
                  from {schema}.history_events
@@ -7497,7 +7239,7 @@ async fn insert_activity_map_tx(
     let task_blob =
         rmp_serde::to_vec_named(map_task).map_err(|err| Error::PayloadEncode(err.to_string()))?;
     let inserted = tx
-        .execute(
+        .execute_cached(
             &format!(
                 "insert into {schema}.activity_maps
              (map_command_id, namespace, run_id, command_seq, task, item_count,
@@ -7548,7 +7290,7 @@ async fn activity_map_state_tx(
 ) -> Result<Option<(MapState, String, ActivityMapTask)>> {
     let key = map_command_key(map_command_id);
     let Some(row) = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "select m.namespace, m.task, m.item_count, m.next_ordinal, m.in_flight,
                         m.completed,
@@ -7595,7 +7337,7 @@ async fn child_workflow_map_state_tx(
 ) -> Result<Option<(MapState, String, ChildWorkflowMapTask)>> {
     let key = map_command_key(map_command_id);
     let Some(row) = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "select m.namespace, m.task, m.item_count, m.next_ordinal, m.in_flight,
                         m.completed,
@@ -7730,7 +7472,7 @@ async fn apply_map_effects_tx(
                     .await?;
                 let blob = rmp_serde::to_vec_named(&outcome)
                     .map_err(|err| Error::PayloadEncode(err.to_string()))?;
-                tx.execute(
+                tx.execute_cached(
                     &format!(
                         "insert into {schema}.child_workflow_map_results
                            (map_command_id, item_ordinal, outcome)
@@ -7765,7 +7507,7 @@ async fn apply_map_effects_tx(
                 in_flight,
             } => {
                 let table = task.table();
-                tx.execute(
+                tx.execute_cached(
                     &format!(
                         "update {schema}.{table}
                          set next_ordinal = $1, in_flight = $2
@@ -7814,14 +7556,14 @@ async fn apply_map_effects_tx(
                 cancel_child_workflow_map_children_tx(tx, schema, map_command_id, &reason).await?;
             }
             MapEffect::MarkDescriptorTerminal => {
-                tx.execute(
+                tx.execute_cached(
                     &format!("delete from {schema}.map_input_pages where map_command_id=$1"),
                     &[&key],
                 )
                 .await
                 .map_err(postgres_error)?;
                 let table = task.table();
-                tx.execute(
+                tx.execute_cached(
                     &format!(
                         "update {schema}.{table}
                          set completed = true, in_flight = 0
@@ -7878,7 +7620,7 @@ async fn insert_map_item_batch_tx(
     let mut pages = Vec::new();
     if first_ordinal != 0 {
         let rows = tx
-            .query(
+            .query_cached(
                 &format!(
                     "select first_ordinal, end_ordinal, page_ref from {schema}.map_input_pages
              where map_command_id=$1 and first_ordinal >= (
@@ -7904,7 +7646,7 @@ async fn insert_map_item_batch_tx(
         let starts: Vec<_> = index.iter().map(|p| p.first).collect();
         let ends: Vec<_> = index.iter().map(|p| p.end).collect();
         let refs: Vec<_> = index.iter().map(|p| p.encoded.as_slice()).collect();
-        tx.execute(
+        tx.execute_cached(
             &format!(
                 "insert into {schema}.map_input_pages
             (map_command_id,first_ordinal,end_ordinal,page_ref)
@@ -7965,7 +7707,7 @@ async fn insert_map_item_batch_tx(
             }
             // Every column but `activity_id` and `task` is identical across a
             // map's items, so the batch needs exactly two arrays.
-            tx.execute(
+            tx.execute_cached(
                 &format!(
                     "insert into {schema}.activity_tasks
                      (activity_id, namespace, run_id, activity_name, task_queue, task,
@@ -8061,7 +7803,7 @@ async fn schedule_map_item_retry_tx(
 ) -> Result<()> {
     let activity_id = ActivityId::map_item(map_command_id, ordinal);
     let Some(row) = tx
-        .query_opt(
+        .query_opt_cached(
             &format!("select task from {schema}.activity_tasks where activity_id = $1"),
             &[&activity_id.0],
         )
@@ -8076,7 +7818,7 @@ async fn schedule_map_item_retry_tx(
     task.attempt = next_attempt;
     let task_blob =
         rmp_serde::to_vec_named(&task).map_err(|err| Error::PayloadEncode(err.to_string()))?;
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "update {schema}.activity_tasks
              set task = $1,
@@ -8111,7 +7853,7 @@ async fn abandon_pending_map_items_tx(
         return Ok(());
     }
     let map_prefix = format!("{}:map:%", ActivityId::new(map_command_id).0);
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "update {schema}.activity_tasks
              set completed = true,
@@ -8142,7 +7884,7 @@ async fn insert_child_workflow_map_tx(
     let task_blob =
         rmp_serde::to_vec_named(map_task).map_err(|err| Error::PayloadEncode(err.to_string()))?;
     let inserted = tx
-        .execute(
+        .execute_cached(
             &format!(
                 "insert into {schema}.child_workflow_maps
              (map_command_id, namespace, run_id, command_seq, task, item_count,
@@ -8200,7 +7942,7 @@ async fn complete_child_workflow_map_item_tx(
         return Ok(());
     };
     let already_recorded = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "select 1 from {schema}.child_workflow_map_results
                  where map_command_id = $1 and item_ordinal = $2"
@@ -8253,7 +7995,7 @@ async fn parent_tail_and_terminal_tx(
     run_id: &RunId,
 ) -> Result<Option<(EventId, bool)>> {
     let Some(row) = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "select current_event_id, terminal
                  from {schema}.workflow_instances
@@ -8302,7 +8044,7 @@ async fn complete_map_tx(
         "select {field} from {schema}.{table}
         where map_command_id=$1 and item_ordinal >= $2 and item_ordinal < $3 order by item_ordinal"
     );
-    let query = tx.prepare(&query).await.map_err(postgres_error)?;
+    let query = tx.prepare_cached(&query).await.map_err(postgres_error)?;
     let mut output = Output::new(task.kind(), backend.payload_config.codec);
     let mut first = 0i64;
     for &len in &page_lengths {
@@ -8418,7 +8160,7 @@ async fn cancel_child_workflow_map_children_tx(
 ) -> Result<()> {
     loop {
         let rows = tx
-            .query(
+            .query_cached(
                 &format!(
                     "select run_id, current_event_id
                  from {schema}.workflow_instances
@@ -8473,7 +8215,7 @@ async fn cancel_child_workflow_map_children_tx(
             .await?;
             cleanup_run_operational_state_tx(tx, schema, &child_run_id, TerminalCleanup::Closed)
                 .await?;
-            tx.execute(
+            tx.execute_cached(
                 &format!(
                     "update {schema}.workflow_instances
                  set current_event_id = $1,
@@ -8509,7 +8251,7 @@ async fn complete_map_item_tx(
     result: PayloadRef,
     activity_id: &ActivityId,
 ) -> Result<CompleteActivityOutcome> {
-    tx.execute(
+    tx.execute_cached(
         &format!(
             "update {schema}.activity_tasks
              set completed = true,
@@ -8554,7 +8296,7 @@ async fn complete_map_item_tx(
     let result_blob =
         rmp_serde::to_vec_named(&result).map_err(|err| Error::PayloadEncode(err.to_string()))?;
     let already_recorded = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "insert into {schema}.activity_map_results(map_command_id, item_ordinal, result)
                  values ($1, $2, $3)
@@ -8592,7 +8334,7 @@ async fn complete_map_item_tx(
     let event_id = match appended {
         Some(event_id) => event_id,
         None => tx
-            .query_opt(
+            .query_opt_cached(
                 &format!(
                     "select current_event_id
                      from {schema}.workflow_instances
@@ -8632,7 +8374,7 @@ async fn fail_map_item_tx(
         return Ok(FailActivityOutcome::AlreadyCompleted);
     }
     let already_recorded = tx
-        .query_opt(
+        .query_opt_cached(
             &format!(
                 "select 1 from {schema}.activity_map_results
                  where map_command_id = $1 and item_ordinal = $2"
@@ -8693,7 +8435,7 @@ async fn fire_due_timers_tx(
     req: FireDueTimersRequest,
 ) -> Result<usize> {
     let rows = tx
-        .query(
+        .query_cached(
             &format!(
                 "select wait_id, run_id, command_seq
                  from {schema}.active_waits
@@ -8715,97 +8457,54 @@ async fn fire_due_timers_tx(
         .await
         .map_err(postgres_error)?;
 
-    let due = rows
-        .into_iter()
-        .map(|row| {
-            (
-                row.get::<_, String>(0),
-                RunId::new(row.get::<_, String>(1)),
-                CommandSeq(u64::try_from(row.get::<_, i64>(2)).unwrap_or(u64::MAX)),
-            )
-        })
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let run_ids = rows
+        .iter()
+        .map(|row| row.get::<_, String>(1))
         .collect::<Vec<_>>();
-
-    let mut fired = 0usize;
-    for (wait_id, run_id, command_seq) in due {
-        let Some(row) = tx
-            .query_opt(
-                &format!(
-                    "select current_event_id, terminal
-                     from {schema}.workflow_instances
-                     where run_id = $1
-                     for update"
-                ),
-                &[&run_id.0],
-            )
-            .await
-            .map_err(postgres_error)?
-        else {
-            tx.execute(
-                &format!("delete from {schema}.active_waits where wait_id = $1"),
-                &[&wait_id],
-            )
-            .await
-            .map_err(postgres_error)?;
+    let mut workflows = lock_workflow_tails_tx(tx, schema, &run_ids).await?;
+    let mut events = Vec::with_capacity(rows.len());
+    let mut delete_ids = Vec::with_capacity(rows.len());
+    for (row, run_id) in rows.into_iter().zip(run_ids) {
+        let wait_id = row.get::<_, String>(0);
+        let Some(workflow) = workflows.get_mut(&run_id) else {
+            delete_ids.push(wait_id);
             continue;
         };
-        let tail = EventId(u64::try_from(row.get::<_, i64>(0)).unwrap_or(u64::MAX));
-        let terminal: bool = row.get(1);
-        // Skipped, not deleted (`SPEC.md` §14). A wait that outlived its run's
-        // terminal event is a defect, not a state to handle: §19.1 requires the
-        // terminal commit to delete the run's waits in the same transaction, so
-        // this row can only exist because that cleanup did not run. Deleting it
-        // here would hide the defect the cleanup was supposed to have prevented
-        // — the scan would silently repair the symptom once and leave no trace,
-        // and `only_the_live_runs_timer_spends_the_due_scan_budget` would stop
-        // detecting a broken cleanup, because a leftover that disappears after
-        // one sweep stops contending for the scan's budget. The guard's job is
-        // only to refuse the append: a `TimerFired` past a terminal event is a
-        // history every replay, audit and cleanup path assumes cannot exist.
-        //
-        // Deliberately a per-row skip rather than a `terminal = false`
-        // predicate on the selecting query: the predicate (TypeScript's
-        // Postgres provider takes that route) would keep a leftover out of the
-        // scan's `limit` budget, but it would also make this provider blind to
-        // a terminal cleanup that stopped deleting waits, which is what the
-        // budget case above actually tests. The starvation the predicate would
-        // avoid is reachable only once that invariant is already broken.
-        if terminal {
+        // A stray terminal wait must spend its scan slot and remain visible
+        // for diagnosis (SPEC §14, §19.1). Never append past the terminal.
+        if workflow.terminal {
             continue;
         }
 
-        let event_id = tail.next();
-        insert_history_event(
-            tx,
-            schema,
-            &run_id,
-            event_id,
+        workflow.current_event_id = workflow.current_event_id.next();
+        let run_id = RunId::new(run_id);
+        let command_id = CommandId {
+            run_id: run_id.clone(),
+            seq: CommandSeq(u64::try_from(row.get::<_, i64>(2)).unwrap_or(u64::MAX)),
+        };
+        events.push((
+            run_id,
+            workflow.current_event_id,
             HistoryEventData::TimerFired(crate::TimerFired {
-                command_id: CommandId {
-                    run_id: run_id.clone(),
-                    seq: command_seq,
-                },
+                command_id,
                 fired_at: req.now,
             }),
-        )
-        .await?;
-        set_workflow_ready_tx(
-            tx,
-            schema,
-            &run_id,
-            event_id,
-            WorkflowTaskReason::TimerFired,
-        )
-        .await?;
-        tx.execute(
-            &format!("delete from {schema}.active_waits where wait_id = $1"),
-            &[&wait_id],
+        ));
+        delete_ids.push(wait_id);
+    }
+    append_wake_events_tx(tx, schema, &events, WorkflowTaskReason::TimerFired).await?;
+    if !delete_ids.is_empty() {
+        tx.execute_cached(
+            &format!("delete from {schema}.active_waits where wait_id = any($1::text[])"),
+            &[&delete_ids],
         )
         .await
         .map_err(postgres_error)?;
-        fired += 1;
     }
-    Ok(fired)
+    Ok(events.len())
 }
 
 async fn timeout_due_activities_tx(
@@ -8815,7 +8514,7 @@ async fn timeout_due_activities_tx(
     req: TimeoutDueActivitiesRequest,
 ) -> Result<usize> {
     let rows = tx
-        .query(
+        .query_cached(
             &format!(
                 "select activity_id
                  from {schema}.activity_tasks

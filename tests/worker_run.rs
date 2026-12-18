@@ -54,6 +54,41 @@ async fn wr_double_plus_one(input: NumberInput) -> durust::Result<u64> {
     Ok(doubled + 1)
 }
 
+#[durust::workflow(name = "worker-run.chain", version = 1)]
+async fn wr_chain(input: NumberInput) -> durust::Result<u64> {
+    let mut value = input.value;
+    for _ in 0..3 {
+        value = durust::call_activity!(wr_double(NumberInput { value }))
+            .task_queue("activities")
+            .await?;
+    }
+    Ok(value)
+}
+
+#[durust::activity(name = "worker-run.reject")]
+async fn wr_reject(_: UnitInput) -> durust::Result<u64> {
+    Err(durust::Error::Backend("rejected".into()))
+}
+
+#[durust::workflow(name = "worker-run.timer-and-failure", version = 1)]
+async fn wr_timer_and_failure(_: UnitInput) -> durust::Result<u64> {
+    durust::sleep(Duration::from_millis(1)).await?;
+    durust::call_activity!(wr_reject(UnitInput {}))
+        .task_queue("activities")
+        .retry(durust::RetryPolicy::none())
+        .await
+        .unwrap_err();
+    let map = durust::activity_map(wr_double)
+        .task_queue("activities")
+        .input_manifest(durust::activity_map_manifest([NumberInput { value: 21 }])?)
+        .max_in_flight(1)
+        .result_manifest("doubled")
+        .spawn()
+        .await?;
+    let items = durust::provider::decode_activity_map_result_refs(&map.result_manifest().await?)?;
+    durust::decode_payload(&items[0])
+}
+
 #[durust::workflow(name = "worker-run.no-activity", version = 1)]
 async fn wr_no_activity(input: NumberInput) -> durust::Result<u64> {
     Ok(input.value + 1)
@@ -364,15 +399,17 @@ where
 
 // Counts maintenance scans and can make workflow claims fail, so the loop
 // tests can observe cadence and stage isolation from outside the worker.
-// Everything else forwards to the inner backend — including `wait_for_ready`,
-// so the memory provider's push wakeups keep working and the tests stay
-// progress-driven rather than sleep-driven.
+// The handoff tests can suppress provider notifications and delay the reply
+// to an empty claim until after the other loop publishes work.
 #[derive(Clone)]
 struct ObservingBackend {
     inner: MemoryBackend,
     maintenance_calls: Arc<AtomicUsize>,
     child_dispatch_calls: Arc<AtomicUsize>,
     fail_workflow_claims: Arc<AtomicBool>,
+    no_push: bool,
+    delay_empty: bool,
+    stale_first_completion: bool,
 }
 
 impl ObservingBackend {
@@ -382,6 +419,9 @@ impl ObservingBackend {
             maintenance_calls: Arc::new(AtomicUsize::new(0)),
             child_dispatch_calls: Arc::new(AtomicUsize::new(0)),
             fail_workflow_claims: Arc::new(AtomicBool::new(false)),
+            no_push: false,
+            delay_empty: false,
+            stale_first_completion: false,
         }
     }
 
@@ -426,6 +466,9 @@ impl DurableBackend for ObservingBackend {
         &self,
         req: durust::provider::WaitForReadyRequest,
     ) -> BoxFuture<'static, durust::Result<()>> {
+        if self.no_push {
+            return Box::pin(std::future::pending());
+        }
         self.inner.wait_for_ready(req)
     }
 
@@ -437,7 +480,17 @@ impl DurableBackend for ObservingBackend {
         if let Some(err) = self.workflow_claim_failure() {
             return Box::pin(async move { Err(err) });
         }
-        self.inner.claim_workflow_task(worker_id, opts)
+        let claim = self.inner.claim_workflow_task(worker_id, opts);
+        if !self.delay_empty {
+            return claim;
+        }
+        Box::pin(async move {
+            let task = claim.await?;
+            if task.is_none() {
+                tokio::task::yield_now().await;
+            }
+            Ok(task)
+        })
     }
 
     fn claim_workflow_tasks(
@@ -449,6 +502,17 @@ impl DurableBackend for ObservingBackend {
             return Box::pin(async move { Err(err) });
         }
         self.inner.claim_workflow_tasks(worker_id, opts)
+    }
+
+    fn complete_activity_tasks(
+        &self,
+        mut batch: durust::provider::CompleteActivityTasksRequest,
+    ) -> BoxFuture<'static, durust::Result<Vec<durust::provider::CompleteActivityTaskBatchResult>>>
+    {
+        if self.stale_first_completion {
+            batch.completions[0].claim.token = u64::MAX;
+        }
+        self.inner.complete_activity_tasks(batch)
     }
 
     fn run_due_maintenance(
@@ -517,9 +581,6 @@ impl DurableBackend for ObservingBackend {
         fn complete_activity(
             req: durust::provider::CompleteActivityRequest
         ) -> durust::provider::CompleteActivityOutcome;
-        fn complete_activity_tasks(
-            req: durust::provider::CompleteActivityTasksRequest
-        ) -> Vec<durust::provider::CompleteActivityTaskBatchResult>;
         fn fail_activity(req: durust::provider::FailActivityRequest) -> durust::provider::FailActivityOutcome;
         fn query_projection(req: durust::provider::QueryProjectionRequest) -> durust::provider::QueryProjectionOutcome;
         fn workflow_change_versions(
@@ -582,6 +643,146 @@ impl EventLog {
     }
 }
 
+async fn drive_without_provider_wakes(worker: &mut Worker<ObservingBackend>) {
+    let shutdown = worker.shutdown_handle();
+    let mut run = std::pin::pin!(worker.run());
+    for _ in 0..16 {
+        assert!(futures::poll!(&mut run).is_pending());
+    }
+    shutdown.shutdown();
+    run.await.unwrap();
+}
+
+// Poll a fixed number of times with no provider wakeups. An idle loop only
+// makes progress if its peer published a hint. A hint never grants a claim.
+#[test]
+fn run_rechecks_peer_work_across_empty_claims_and_cache_eviction() {
+    block_on_tokio(async {
+        for (batch, delay_empty, cache) in
+            [(1, false, 1), (1, true, 1), (4, false, 4), (4, false, 1)]
+        {
+            let mut backend = ObservingBackend::new(MemoryBackend::new());
+            backend.no_push = true;
+            backend.delay_empty = delay_empty;
+            let client = durust::Client::new(backend.clone());
+            let mut runs = vec![];
+            for i in 1..=batch {
+                let id = client
+                    .start_workflow::<wr_chain>(
+                        format!("wf/chain-{i}"),
+                        "workflows",
+                        NumberInput { value: i as u64 },
+                    )
+                    .await
+                    .unwrap();
+                runs.push(id);
+            }
+            let mut worker = Worker::builder(backend.clone())
+                .workflow_task_queue("workflows")
+                .activity_task_queue("activities")
+                .register_workflow(wr_chain)
+                .register_activity(wr_double)
+                .max_cached_workflows(cache)
+                .max_concurrent_workflow_tasks(batch)
+                .workflow_task_prefetch_limit(batch)
+                .workflow_task_commit_batch_size(batch)
+                .max_concurrent_activities(batch)
+                .activity_task_batch_size(batch)
+                .activity_completion_batch_size(batch)
+                .maintenance_interval(Duration::from_secs(3600))
+                .build();
+            drive_without_provider_wakes(&mut worker).await;
+            for (i, id) in runs.iter().enumerate() {
+                assert_eq!(
+                    completed_result(&backend, id).await,
+                    Some((i as u64 + 1) * 8),
+                    "batch={batch}, delay_empty={delay_empty}, cache={cache}"
+                );
+                assert_eq!(history(&backend, id).await.len(), 8);
+            }
+            let metrics = worker.metrics();
+            assert_eq!(metrics.workflow_tasks_committed, 4 * batch as u64);
+            assert_eq!(metrics.activity_tasks_completed, 3 * batch as u64);
+            assert_eq!(metrics.idle_waits, 7, "no extra empty claim after draining");
+        }
+    });
+}
+
+#[test]
+fn stale_first_completion_still_wakes_the_committed_sibling() {
+    block_on_tokio(async {
+        let mut backend = ObservingBackend::new(MemoryBackend::new());
+        backend.no_push = true;
+        backend.stale_first_completion = true;
+        let client = durust::Client::new(backend.clone());
+        let mut ids = vec![];
+        for i in 1..=2 {
+            ids.push(
+                client
+                    .start_workflow::<wr_double_plus_one>(
+                        format!("wf/partial-{i}"),
+                        "workflows",
+                        NumberInput { value: i },
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut worker = Worker::builder(backend.clone())
+            .workflow_task_queue("workflows")
+            .activity_task_queue("activities")
+            .register_workflow(wr_double_plus_one)
+            .register_activity(wr_double)
+            .max_concurrent_activities(2)
+            .activity_completion_batch_size(2)
+            .error_backoff(Duration::from_secs(3600))
+            .build();
+        drive_without_provider_wakes(&mut worker).await;
+        // Execution order can vary. Exactly the accepted completion can
+        // resume, with no wait for the activity loop's error backoff.
+        assert_eq!(worker.metrics().activity_loop_errors, 1);
+        assert_eq!(worker.metrics().workflow_tasks_committed, 3);
+        let a = completed_result(&backend, &ids[0]).await;
+        let b = completed_result(&backend, &ids[1]).await;
+        assert!(matches!((a, b), (Some(3), None) | (None, Some(5))));
+    });
+}
+
+#[test]
+fn run_rechecks_after_maintenance_failure_and_map_publication() {
+    block_on_tokio(async {
+        let mut backend = ObservingBackend::new(MemoryBackend::new());
+        backend.no_push = true;
+        let id = durust::Client::new(backend.clone())
+            .start_workflow::<wr_timer_and_failure>("wf/after-timer", "workflows", UnitInput {})
+            .await
+            .unwrap();
+        let mut worker = Worker::builder(backend.clone())
+            .workflow_task_queue("workflows")
+            .activity_task_queue("activities")
+            .register_workflow(wr_timer_and_failure)
+            .register_activity(wr_reject)
+            .register_activity(wr_double)
+            .maintenance_interval(Duration::ZERO)
+            .build();
+        let shutdown = worker.shutdown_handle();
+        {
+            let mut run = std::pin::pin!(worker.run());
+            assert!(futures::poll!(&mut run).is_pending());
+            backend.inner.advance_time(Duration::from_millis(1));
+            for _ in 0..12 {
+                assert!(futures::poll!(&mut run).is_pending());
+            }
+            shutdown.shutdown();
+            run.await.unwrap();
+        }
+        assert_eq!(worker.metrics().timers_fired, 1);
+        assert_eq!(worker.metrics().activity_tasks_failed, 1);
+        assert_eq!(worker.metrics().activity_tasks_completed, 1);
+        assert_eq!(completed_result(&backend, &id).await, Some(42));
+    });
+}
+
 // The README-shaped end-to-end path on SQLite: build a worker, drive
 // `run()`, complete a one-activity workflow, and stop it gracefully through
 // the shutdown handle. Pins that `run()` returns Ok on shutdown.
@@ -608,7 +809,9 @@ fn readme_shaped_worker_run_completes_workflow_on_sqlite() {
             .register_activity(wr_double)
             .max_cached_workflows(10_000)
             .max_concurrent_activities(8)
-            .idle_wait(Duration::from_millis(10))
+            // SQLite only sleeps in wait_for_ready. The worker must wake
+            // itself after committing the activity result.
+            .idle_wait(Duration::from_secs(3600))
             .build();
         let shutdown = worker.shutdown_handle();
 
@@ -631,7 +834,8 @@ fn readme_shaped_worker_run_completes_workflow_on_sqlite() {
 #[test]
 fn parked_activity_does_not_block_fast_activity_completions() {
     block_on_tokio(async {
-        let backend = MemoryBackend::new();
+        let mut backend = ObservingBackend::new(MemoryBackend::new());
+        backend.no_push = true;
         let client = durust::Client::new(backend.clone());
         let parked_run = client
             .start_workflow::<parked_workflow>("wf/parked", "workflows", UnitInput {})
@@ -681,15 +885,12 @@ fn parked_activity_does_not_block_fast_activity_completions() {
         let shutdown = worker.shutdown_handle();
 
         let (run_result, ()) = futures::future::join(worker.run(), async {
-            // All three fast activity completions land while the parked
-            // activity still holds the pass.
+            // The fast workflows must also have resumed before the activity
+            // loop drains its whole batch.
             wait_until(|| async {
                 let mut all = true;
                 for run in &fast_runs {
-                    all &= has_event(&backend, run, |data| {
-                        matches!(data, HistoryEventData::ActivityCompleted(_))
-                    })
-                    .await;
+                    all &= completed_result(&backend, run).await.is_some();
                 }
                 all
             })

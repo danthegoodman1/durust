@@ -161,6 +161,20 @@ fn phase_0011_postgres_provider_benchmark_profiles_have_stable_names() {
 }
 
 #[test]
+fn phase_0012_postgres_batch_profiles_have_stable_names() {
+    let source = include_str!("../benches/replay_core.rs");
+    for name in [
+        "workflow_task_append_commit_256_postgres",
+        "workflow_task_schedule_and_cancel_256_postgres",
+        "terminal_commit_with_16384_pending_activities",
+        "timer_due_scan_wakeup_64_postgres",
+    ] {
+        let path = format!("postgres_provider_hot_paths/{name}");
+        assert!(benchmark_exists(source, &path), "missing benchmark {path}");
+    }
+}
+
+#[test]
 fn phase_0012_mixed_sqlite_baseline_is_dimensioned_and_semantic() {
     let baseline: Value = serde_json::from_str(include_str!(
         "../benches/baselines/durust-mixed-sqlite.json"

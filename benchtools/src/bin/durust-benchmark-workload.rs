@@ -788,6 +788,27 @@ where
         })
     }
 
+    fn hydrate_child_workflow_map_result_manifest(
+        &self,
+        payload: durust::PayloadRef,
+    ) -> BoxFuture<'static, durust::Result<durust::PayloadRef>> {
+        let inner = self.inner.clone();
+        let metrics = self.metrics.clone();
+        Box::pin(async move {
+            let started = Instant::now();
+            let result = inner
+                .hydrate_child_workflow_map_result_manifest(payload)
+                .await;
+            metrics.record_operation(
+                "hydrate_child_workflow_map_result_manifest",
+                started.elapsed(),
+                success_item(&result),
+                result.is_ok(),
+            );
+            result
+        })
+    }
+
     fn commit_workflow_task(
         &self,
         claim: durust::provider::WorkflowTaskClaim,
@@ -2681,16 +2702,31 @@ where
 {
     let mut completed = 0_u64;
     for expected in runs {
-        let history = backend
-            .stream_history(StreamHistoryRequest {
-                run_id: expected.run_id.clone(),
-                after_event_id: EventId::ZERO,
-                up_to_event_id: EventId(i64::MAX as u64),
-                max_events: 10_000,
-                max_bytes: usize::MAX,
-            })
-            .await
-            .map_err(|err| err.to_string())?;
+        // Each consumed signal adds a fact. A wide join can fill multiple
+        // pages before the terminal event. Keep only the current page.
+        let mut after_event_id = EventId::ZERO;
+        let history = loop {
+            let page = backend
+                .stream_history(StreamHistoryRequest {
+                    run_id: expected.run_id.clone(),
+                    after_event_id,
+                    up_to_event_id: EventId(i64::MAX as u64),
+                    max_events: 10_000,
+                    max_bytes: usize::MAX,
+                })
+                .await
+                .map_err(|err| err.to_string())?;
+            if !page.has_more {
+                break page;
+            }
+            if page.last_event_id <= after_event_id {
+                return Err(format!(
+                    "history for {:?} stopped at {after_event_id}",
+                    expected.run_id
+                ));
+            }
+            after_event_id = page.last_event_id;
+        };
         let Some(last) = history.events.last() else {
             return Err(format!("run {:?} has empty history", expected.run_id));
         };
@@ -4689,6 +4725,38 @@ mod tests {
         assert_eq!(result.counters.child_completions, 4);
         assert_eq!(result.mixed_actions, 32);
         assert_eq!(result.worker_stats.workflow_tasks, 32);
+    }
+
+    #[test]
+    fn child_map_workload_hydrates_offloaded_result_pages() {
+        let mut options = default_options();
+        options.backend = BenchmarkBackend::Memory;
+        options.mode = "child-map".to_owned();
+        options.workflows = 1;
+        options.workers = 1;
+        options.child_map_items = 128;
+        options.child_map_max_in_flight = 16;
+        let result = run_memory_benchmark(options).unwrap();
+        assert!(result.correct);
+        assert_eq!(result.completed_workflows, 1);
+        assert_eq!(result.worker_stats.workflow_tasks, 258);
+        let reads = &result.processing_backend_metrics.operations["hydrate_child_workflow_map_result_manifest"];
+        assert_eq!((reads.calls, reads.items), (1, 1));
+    }
+
+    #[test]
+    fn verification_reads_the_terminal_event_after_a_full_page() {
+        let mut options = default_options();
+        options.backend = BenchmarkBackend::Memory;
+        options.mode = "signal-batch".to_owned();
+        options.workflows = 1;
+        options.workers = 1;
+        options.signal_batch_width = 9_999;
+        let result = run_memory_benchmark(options).unwrap();
+        assert!(result.correct);
+        assert_eq!(result.completed_workflows, 1);
+        let reads = &result.backend_metrics.operations["stream_history"];
+        assert_eq!((reads.calls, reads.items), (2, 10_001));
     }
 
     #[test]

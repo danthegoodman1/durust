@@ -71,6 +71,25 @@ Implemented:
   data is present and well-formed, and reports p50/p95/p99 plus throughput per
   benchmark. This is the first reusable reporting primitive for the phase 0012
   regression gate.
+- [Worker loop wakeups](evidence/0012-worker-wakeups.md) measure the time
+  from entering Rust `Worker::run` to the final workflow commit for a chain
+  of three activities. The Criterion group covers SQLite and Postgres with
+  the default polling intervals and a single worker serving both queues.
+- [Batched commits under pool pressure](evidence/0012-batch-progress.md)
+  cover pending preparations that hold connections while a ready task
+  needs one to commit. The tests cover blocked commits and claim releases.
+  Measurements cover Postgres pools of 1, 8 and 40 connections.
+- [Wide signal waits](evidence/0012-signal-scaling.md) measure cached
+  `select_all` races and `join_all` over pre-buffered deliveries. The
+  workload verifier follows history pages through the terminal event.
+- [Memory backend scaling](evidence/0012-memory-scaling.md) covers ready
+  queues, cancellation of losing activities, timer scans with signal
+  waiters, map refills, and verified mixed and child-map workloads.
+- [Postgres batching and lock ordering](evidence/0012-postgres-batches.md)
+  cover statement reuse, token allocation during lease updates, indexed
+  cleanup, timer wakeups, activity scheduling and cancellation, signal waits
+  and competing workers delivering child-map completions. The lock-order
+  regression test holds one descriptor and submits the children in reverse.
 - `durust-benchmark-compare`, a strict benchmark comparator that reads one
   candidate JSON file and one baseline JSON file, requires `correct=true`,
   validates comparable dimensions before comparing throughput, and fails when
@@ -155,18 +174,15 @@ Implemented:
   maintenance, removing hot `meta` counter locks, idle shard lease churn,
   thousands of individual activity claim round trips, and avoidable metadata
   transactions from the sharded workload.
-- Postgres durability-path transaction and statement reductions after the
-  accepted sharded baseline: claimed workflow tasks carry a bounded, contiguous
-  tail of prefetched history; cached wakes and cold recovery now consume that
-  claim-prefetched history before asking the provider to stream. Batch workflow
-  claim uses one sequence query plus one bulk lease update instead of one
-  token/update pair per claimed task; shard-journal append increments and
-  returns the journal sequence in one head-row upsert; batch workflow commit
-  bulk verifies shard leases once per transaction; workflow-task commits bulk
-  insert appended history events while preserving marker indexes; and Postgres
-  batch activity completion uses a SQL-native normal-activity path with
-  per-item results, falling back to scalar completion for duplicate input ids
-  and activity-map items.
+- Postgres workflow claims carry a bounded, contiguous tail of prefetched
+  history. Cached wakes and cold recovery consume that hint before requesting
+  a stream. Workflow and activity claims allocate tokens during the lease
+  update and associate them with the selected IDs before committing.
+  Shard-journal append increments and returns the journal sequence in one
+  head-row upsert. Workflow commits bulk verify shard leases and insert
+  history events while preserving marker indexes. Activity completion
+  batches ordinary results and falls back to scalar completion for duplicate
+  input IDs and activity-map items.
 - The Postgres simple workflow-commit batch path is now the target mixed
   workload architecture rather than a narrow compatibility fast path. It covers
   ordinary history-only commits, direct child workflow starts, terminal
@@ -213,31 +229,15 @@ Implemented:
 
 Remaining:
 
-- Reproduce the Postgres stall at workflow prefetch 32 and pool size 8
-  with a deterministic provider. Have a pending preparation hold the last
-  permit and a ready sibling request it for commit. Verify both can finish,
-  including on commit failure and shutdown, without waiting for all cold
-  recoveries before issuing a ready commit. Then repeat the small-pool
-  workload before increasing defaults.
 - Add comparable benchmark support for additional modes: bare, activity,
   broader signal-heavy profiles, timer, child, activity map, payload refs,
   recovery, and cached wake under recovery load. Child workflow map fanout and
   focused signal batching now have initial workload modes; checked-in
   thresholds remain pending measured baselines.
-- Extend target-architecture write-combining into the remaining hot scalar
-  paths: signal send/read, timer maintenance, activity-map item completion,
-  child-map item completion, and payload-ref materialization where the provider
-  can batch without weakening per-run fencing, event ordering, or crash safety.
-  A Phase 6 child-map indexing diagnostic,
-  `target/loop-phase6-child-map-small-run-1.json`, completed correctly with 40
-  workflows and 1,280 child starts/completions, but recorded 12 Postgres
-  deadlocks and workflow commit p95/p99 72.08/1070.72ms; two higher-concurrency
-  child-map attempts failed before JSON output with SQLSTATE 40P01. The measured
-  hot path is primary-key row-lock contention on
-  `child_workflow_maps where map_command_id = $1 for update`, so the follow-up
-  is child-map completion/materialization lock ordering, batching, or
-  transaction-shape work rather than an index experiment unless a cancellation
-  benchmark later proves `workflow_instances.parent_run_id` scans hot.
+- Measure further batching of signal delivery, activity-map and child-map
+  completion, and payload-reference materialization. Preserve per-run
+  fencing, event order, crash safety and the map engine's transition order.
+  Include mixed parent cancellation and child completion under contention.
 - Finish `0013-postgres-shard-native.md` snapshot/journal-tail rebuild before
   recommending the high-shard Postgres layout as the recovery architecture; the
   checked-in high-shard baseline currently proves scale-out for claim/commit

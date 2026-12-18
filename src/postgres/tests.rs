@@ -270,6 +270,155 @@ async fn force_terminal_for_tests(backend: &PostgresBackend, schema: &str, run_i
 }
 
 #[test]
+fn postgres_reuses_statement_shapes_across_runs_and_batch_sizes() {
+    block_on_tokio(async {
+        let Some(url) = postgres_url_or_skip("Postgres statement reuse") else {
+            return;
+        };
+        let backend = PostgresBackend::connect_with_config(
+            PostgresBackendConfig::new(url)
+                .schema(test_schema("cached_sql"))
+                .max_pool_size(1),
+        )
+        .await
+        .unwrap();
+        let mut warmed = None;
+        for (iteration, width) in [1, 2, 8, 3, 4, 6, 1, 12].into_iter().enumerate() {
+            let id = format!("run-{iteration}");
+            let task = start_and_claim_for_test(&backend, &id, &id).await;
+            let mut commit = WorkflowTaskCommit::default();
+            for seq in 1..=width {
+                commit.upsert_waits.push(crate::WaitRecord {
+                    wait_id: crate::WaitId::new(format!("{id}:{seq}")),
+                    run_id: task.run_id.clone(),
+                    command_id: crate::provider::command_id(&task.run_id, seq),
+                    kind: WaitKind::Timer,
+                    key: "timer".into(),
+                    ready_at: Some(TimestampMs(1)),
+                });
+            }
+            backend
+                .commit_workflow_task(task.claim, commit)
+                .await
+                .unwrap();
+            let outcome = backend
+                .fire_due_timers(FireDueTimersRequest {
+                    namespace: Namespace::default(),
+                    now: TimestampMs(1),
+                    limit: width as usize,
+                })
+                .await
+                .unwrap();
+            assert_eq!(outcome.fired, width as usize);
+            let history = backend
+                .stream_history(crate::StreamHistoryRequest {
+                    run_id: task.run_id,
+                    after_event_id: EventId(1),
+                    up_to_event_id: EventId(1 + width),
+                    max_events: width as usize,
+                    max_bytes: usize::MAX,
+                })
+                .await
+                .unwrap();
+            assert_eq!(history.events.len(), width as usize);
+            let size = backend.client().await.unwrap().statement_cache.size();
+            assert!(size > 0);
+            assert_eq!(size, *warmed.get_or_insert(size));
+        }
+        backend.drop_schema().await.unwrap();
+    });
+}
+
+#[test]
+fn postgres_due_timer_batch_skips_locked_waits_and_retries_after_rollback() {
+    block_on_tokio(async {
+        let Some(url) = postgres_url_or_skip("Postgres timer rollback") else {
+            return;
+        };
+        let backend = PostgresBackend::connect_with_config(
+            PostgresBackendConfig::new(url)
+                .schema(test_schema("timer_rollback"))
+                .max_pool_size(2),
+        )
+        .await
+        .unwrap();
+        let schema = backend.schema_sql();
+        let live = start_and_claim_for_test(&backend, "live", "timers").await;
+        let closed = start_and_claim_for_test(&backend, "closed", "timers").await;
+        force_terminal_for_tests(&backend, backend.schema(), &closed.run_id).await;
+        let mut client = backend.client().await.unwrap();
+        // Include two impossible leftovers to check the scan's repair boundary.
+        client
+            .execute(
+                &format!(
+                    "insert into {schema}.active_waits
+                    (wait_id, namespace, run_id, command_seq, kind, wait_key, ready_at_ms) values
+                    ('closed', $1, $2, 1, $4, 'timer', 1),
+                    ('missing', $1, 'absent', 1, $4, 'timer', 2),
+                    ('later', $1, $3, 1, $4, 'timer', 4),
+                    ('earlier', $1, $3, 2, $4, 'timer', 3)"
+                ),
+                &[
+                    &Namespace::default().0,
+                    &closed.run_id.0,
+                    &live.run_id.0,
+                    &wait_kind_to_str(&WaitKind::Timer),
+                ],
+            )
+            .await
+            .unwrap();
+        let request = FireDueTimersRequest {
+            namespace: Namespace::default(),
+            now: TimestampMs(4),
+            limit: 4,
+        };
+        let tx = client.transaction().await.unwrap();
+        assert_eq!(
+            fire_due_timers_tx(&tx, &schema, request.clone())
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            backend
+                .fire_due_timers(request.clone())
+                .await
+                .unwrap()
+                .fired,
+            0
+        );
+        tx.rollback().await.unwrap();
+        assert_eq!(
+            backend
+                .fire_due_timers(request.clone())
+                .await
+                .unwrap()
+                .fired,
+            2
+        );
+        assert_eq!(backend.fire_due_timers(request).await.unwrap().fired, 0);
+        let remaining = client
+            .query_one(&format!("select wait_id from {schema}.active_waits"), &[])
+            .await
+            .unwrap();
+        assert_eq!(remaining.get::<_, String>(0), "closed");
+        let fired = client.query(
+            &format!("select event_id, command_seq from {schema}.history_events where run_id = $1 and event_id > 1 order by event_id"),
+            &[&live.run_id.0],
+        ).await.unwrap();
+        assert_eq!(
+            fired
+                .iter()
+                .map(|r| (r.get::<_, i64>(0), r.get::<_, i64>(1)))
+                .collect::<Vec<_>>(),
+            [(2, 2), (3, 1)]
+        );
+        drop(client);
+        backend.drop_schema().await.unwrap();
+    });
+}
+
+#[test]
 fn postgres_terminal_run_with_live_claim_rejects_every_mutating_commit_kind_when_configured() {
     block_on_tokio(async {
         let Some(url) = postgres_url_or_skip("Postgres terminal guard test") else {
@@ -459,7 +608,7 @@ fn postgres_map_blob_io_is_linear_when_configured() {
             )
             .await
             .unwrap();
-            crate::map_pages::assert_map_load_budget(&backend, 1).await;
+            crate::map_pages::assert_map_load_budget(&backend, 1, usize::saturating_sub).await;
             backend.drop_schema().await.unwrap();
         });
 }
@@ -820,7 +969,37 @@ fn postgres_hot_path_ids_use_sequences_without_meta_counters() {
 }
 
 #[test]
-fn postgres_batch_claim_honors_shard_filter_when_configured() {
+fn postgres_claim_tokens_follow_selected_ids_and_fail_closed_on_bad_rows() {
+    block_on_tokio(async {
+        let Some(url) = postgres_url_or_skip("Postgres claim token ordering") else {
+            return;
+        };
+        let backend = PostgresBackend::connect_with_config(
+            PostgresBackendConfig::new(url).schema(test_schema("token_order")),
+        )
+        .await
+        .unwrap();
+        let client = backend.client().await.unwrap();
+        let rows = client
+            .query(
+                "values ('b', 9::bigint), ('a', 2), ('c', -1), ('d', null)",
+                &[],
+            )
+            .await
+            .unwrap();
+        let ids = ["a", "b"];
+        assert_eq!(ordered_claim_tokens(&ids, &rows[..2]).unwrap(), [2, 9]);
+        assert!(ordered_claim_tokens(&ids, &rows[..1]).is_err());
+        assert!(ordered_claim_tokens(&["a", "x"], &rows[..2]).is_err());
+        assert!(ordered_claim_tokens(&["a", "c"], &rows[1..3]).is_err());
+        assert!(ordered_claim_tokens(&["d"], &rows[3..]).is_err());
+        drop(client);
+        backend.drop_schema().await.unwrap();
+    });
+}
+
+#[test]
+fn postgres_scalar_and_batch_claim_honor_shard_filter_when_configured() {
     block_on_tokio(async {
         let Some(url) = postgres_url_or_skip("Postgres shard-filter claim test") else {
             return;
@@ -855,7 +1034,7 @@ fn postgres_batch_claim_honors_shard_filter_when_configured() {
         backend
             .start_workflow(crate::StartWorkflowRequest {
                 namespace: namespace.clone(),
-                workflow_id: other_workflow_id,
+                workflow_id: other_workflow_id.clone(),
                 workflow_type: workflow_type.clone(),
                 task_queue: queue.clone(),
                 input: crate::encode_payload(&"other").unwrap(),
@@ -863,20 +1042,39 @@ fn postgres_batch_claim_honors_shard_filter_when_configured() {
             .await
             .unwrap();
 
+        let worker = WorkerId::new("postgres-shard-filter-worker");
+        let mut claim = ClaimWorkflowTaskOptions {
+            namespace,
+            task_queue: queue,
+            registered_workflow_types: vec![workflow_type],
+            lease_duration: Duration::from_secs(30),
+            shard_filter: None,
+        };
+        for shards in [vec![], vec![ShardId(1)]] {
+            claim.shard_filter = Some(shards);
+            assert!(
+                backend
+                    .claim_workflow_task(worker.clone(), claim.clone())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        claim.shard_filter = Some(vec![other_shard]);
+        let other = backend
+            .claim_workflow_task(worker.clone(), claim.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.workflow_id, other_workflow_id);
+        backend
+            .release_workflow_task(other.claim, crate::WorkflowTaskRelease::immediate())
+            .await
+            .unwrap();
+
+        claim.shard_filter = Some(vec![target_shard]);
         let claimed = backend
-            .claim_workflow_tasks(
-                WorkerId::new("postgres-shard-filter-worker"),
-                crate::ClaimWorkflowTasksOptions {
-                    claim: crate::ClaimWorkflowTaskOptions {
-                        namespace,
-                        task_queue: queue,
-                        registered_workflow_types: vec![workflow_type],
-                        lease_duration: Duration::from_secs(30),
-                        shard_filter: Some(vec![target_shard]),
-                    },
-                    limit: 8,
-                },
-            )
+            .claim_workflow_tasks(worker, ClaimWorkflowTasksOptions { claim, limit: 8 })
             .await
             .unwrap();
         assert_eq!(claimed.len(), 1);
@@ -5514,6 +5712,216 @@ fn a_vanished_child_start_is_an_error_naming_the_child() {
         ),
         Ok((HistoryEventData::ChildWorkflowStarted(_), _))
     ));
+}
+
+#[test]
+fn postgres_reversed_child_completions_lock_maps_in_key_order() {
+    block_on_tokio(async {
+        let Some(url) = postgres_url_or_skip("Postgres child map lock order") else {
+            return;
+        };
+        let backend = PostgresBackend::connect_with_config(
+            PostgresBackendConfig::new(url)
+                .schema(test_schema("map_order"))
+                .max_pool_size(2),
+        )
+        .await
+        .unwrap();
+        let schema = backend.schema_sql();
+        let mut commits = Vec::new();
+        for id in ["first", "second"] {
+            let parent = start_and_claim_for_test(&backend, id, "parents").await;
+            let task = ChildWorkflowMapTask {
+                map_command_id: crate::provider::command_id(&parent.run_id, 1),
+                workflow_type: WorkflowType::new("map-child", 1),
+                task_queue: crate::TaskQueue::new("children"),
+                input_manifest: crate::encode_activity_map_input_manifest(
+                    vec![crate::encode_payload(&1_u64).unwrap()],
+                    1,
+                )
+                .unwrap(),
+                result_manifest_name: format!("result/{id}"),
+                workflow_id_prefix: format!("child/{id}"),
+                max_in_flight: 1,
+                parent_close_policy: ParentClosePolicy::Abandon,
+                failure_mode: ChildWorkflowMapFailureMode::CollectAll,
+            };
+            backend
+                .commit_workflow_task(
+                    parent.claim,
+                    WorkflowTaskCommit {
+                        schedule_child_workflow_maps: vec![task.clone()],
+                        ..WorkflowTaskCommit::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let child = backend
+                .claim_workflow_task(
+                    WorkerId::new("children"),
+                    ClaimWorkflowTaskOptions {
+                        namespace: Namespace::default(),
+                        task_queue: task.task_queue,
+                        registered_workflow_types: vec![task.workflow_type],
+                        lease_duration: Duration::from_secs(30),
+                        shard_filter: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            commits.push(crate::WorkflowTaskCommitInput {
+                claim: child.claim,
+                commit: WorkflowTaskCommit {
+                    append_events: vec![crate::NewHistoryEvent::new(
+                        HistoryEventData::WorkflowCompleted {
+                            result: crate::encode_payload(&1_u64).unwrap(),
+                        },
+                    )],
+                    ..WorkflowTaskCommit::default()
+                },
+            });
+        }
+        commits.reverse();
+        let mut blocker = backend.client().await.unwrap();
+        // With a pool of two, the batch can only use this other connection.
+        let submit_pid: i32 = backend
+            .client()
+            .await
+            .unwrap()
+            .query_one("select pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let tx = blocker.transaction().await.unwrap();
+        let keys = tx.query(
+            &format!("select map_command_id from {schema}.child_workflow_maps order by map_command_id"),
+            &[],
+        ).await.unwrap().into_iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>();
+        assert_eq!(keys.len(), 2);
+        let lock = format!(
+            "select 1 from {schema}.child_workflow_maps where map_command_id = $1 for update nowait"
+        );
+        tx.query_one(&lock, &[&keys[0]]).await.unwrap();
+        // Hold the first key until the batch is actually waiting on us.
+        // Its first submitted child belongs to the other map. If the batch
+        // had locked that map first, NOWAIT below would fail.
+        let observe = async {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    let waiting: bool = tx
+                        .query_one(
+                            "select pg_backend_pid() = any(pg_blocking_pids($1))",
+                            &[&submit_pid],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    if waiting {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("child batch never waited on the first descriptor");
+            tx.query_one(&lock, &[&keys[1]]).await.unwrap();
+            tx.rollback().await.unwrap();
+        };
+        let submit = backend.commit_workflow_tasks(crate::WorkflowTaskCommitBatch { commits });
+        let (results, ()) = futures::join!(submit, observe);
+        let results = results.unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|row| row.result.is_ok()));
+        let completed: i64 = blocker
+            .query_one(
+                &format!("select count(*) from {schema}.child_workflow_maps where completed"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(completed, 2);
+        drop(blocker);
+        backend.drop_schema().await.unwrap();
+    });
+}
+
+#[test]
+fn postgres_cleanup_uses_run_indexes_and_removes_only_owned_map_data() {
+    block_on_tokio(async {
+        let Some(url) = postgres_url_or_skip("Postgres indexed cleanup") else {
+            return;
+        };
+        let backend = PostgresBackend::connect_with_config(
+            PostgresBackendConfig::new(url).schema(test_schema("indexed_cleanup")),
+        )
+        .await
+        .unwrap();
+        let schema = backend.schema_sql();
+        let mut client = backend.client().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.batch_execute(&format!(
+            "insert into {schema}.activity_tasks
+                (activity_id, namespace, run_id, activity_name, task_queue, task, completed)
+             select 'task-'||i, 'default', 'run-'||i, 'a', 'q', ''::bytea, false
+             from generate_series(1, 4000) i;
+             analyze {schema}.activity_tasks;"
+        ))
+        .await
+        .unwrap();
+        for (kind, column) in [("activity", "result"), ("child_workflow", "outcome")] {
+            tx.batch_execute(&format!(
+                "insert into {schema}.{kind}_maps
+                    (map_command_id, namespace, run_id, command_seq, task, item_count,
+                     next_ordinal, in_flight, completed)
+                 select '{kind}-'||i, 'default', 'run-'||i, 1, ''::bytea, 2, 2, 1, false
+                 from generate_series(1, 4000) i;
+                 insert into {schema}.{kind}_map_results(map_command_id, item_ordinal, {column})
+                 select map_command_id, 0, ''::bytea from {schema}.{kind}_maps;
+                 insert into {schema}.map_input_pages
+                 select map_command_id, 0, 2, ''::bytea from {schema}.{kind}_maps;
+                 analyze {schema}.{kind}_maps;"
+            ))
+            .await
+            .unwrap();
+        }
+        let runs = [RunId::new("run-7"), RunId::new("run-83")];
+        for table in ["activity_tasks", "activity_maps", "child_workflow_maps"] {
+            let plan = tx
+                .query(
+                    &format!("explain delete from {schema}.{table} where run_id = any($1::text[])"),
+                    &[&vec!["run-7", "run-83"]],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.get::<_, String>(0))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(plan.contains(&format!("idx_{table}_run")), "{plan}");
+        }
+        cleanup_runs_operational_state_tx(&tx, &schema, &runs, TerminalCleanup::Closed)
+            .await
+            .unwrap();
+        for (table, key, expected) in [
+            ("activity_tasks", "run_id", 3998),
+            ("activity_maps", "run_id", 3998),
+            ("child_workflow_maps", "run_id", 3998),
+            ("activity_map_results", "map_command_id", 3998),
+            ("child_workflow_map_results", "map_command_id", 3998),
+            ("map_input_pages", "map_command_id", 7996),
+        ] {
+            let row = tx.query_one(
+                &format!("select count(*), count(*) filter (where {key} ~ '-(7|83)$') from {schema}.{table}"),
+                &[],
+            ).await.unwrap();
+            assert_eq!(row.get::<_, i64>(0), expected, "{table}");
+            assert_eq!(row.get::<_, i64>(1), 0, "{table}");
+        }
+        tx.rollback().await.unwrap();
+        drop(client);
+        backend.drop_schema().await.unwrap();
+    });
 }
 
 #[test]

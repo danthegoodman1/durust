@@ -22,9 +22,7 @@ use std::hint::black_box;
 #[cfg(feature = "postgres")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
-#[cfg(feature = "postgres")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const SQLITE_SINGLE_FILE_WORKFLOWS: usize = 1_000;
 const SQLITE_SINGLE_FILE_WORKERS: usize = 4;
@@ -60,6 +58,17 @@ async fn double_plus_one(input: BenchInput) -> durust::Result<u64> {
     Ok(doubled + 1)
 }
 
+#[durust::workflow(name = "bench.activity-chain", version = 1)]
+async fn activity_chain(input: BenchInput) -> durust::Result<u64> {
+    let mut value = input.value;
+    for _ in 0..3 {
+        value = durust::call_activity!(double(BenchInput { value }))
+            .task_queue("activities")
+            .await?;
+    }
+    Ok(value)
+}
+
 #[durust::workflow(name = "bench.large-payload-then-timer", version = 1)]
 async fn large_payload_then_timer(input: LargePayload) -> durust::Result<usize> {
     let len = input.body.len();
@@ -82,9 +91,17 @@ async fn join_four_activities(input: BenchInput) -> durust::Result<u64> {
 
 #[durust::workflow(name = "bench.select-all-activities", version = 1)]
 async fn select_all_activities(input: BenchInput) -> durust::Result<u64> {
-    let input = input.value;
+    race_activities(input.value, 4).await
+}
+
+#[durust::workflow(name = "bench.wide-activity-race", version = 1)]
+async fn wide_activity_race(input: BenchInput) -> durust::Result<u64> {
+    race_activities(10, input.value).await
+}
+
+async fn race_activities(input: u64, width: u64) -> durust::Result<u64> {
     let mut branches = Vec::new();
-    for offset in 0..4_u64 {
+    for offset in 0..width {
         let handle = durust::call_activity!(double(BenchInput {
             value: input + offset,
         }))
@@ -316,6 +333,98 @@ fn workflow_task_schedule(c: &mut Criterion) {
     });
 }
 
+// Exercise the actual idle waits in Worker::run. The deterministic pass
+// driver never parks, so its throughput cannot expose delays between loops.
+async fn measure_activity_chain<B: DurableBackend>(backend: &B, iterations: u64) -> Duration {
+    let mut elapsed = Duration::ZERO;
+    let client = Client::new(backend.clone());
+    for i in 0..iterations {
+        let run_id = client
+            .start_workflow::<activity_chain>(format!("chain/{i}"), "workflows", bench_input(5))
+            .await
+            .unwrap();
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let done = std::sync::Mutex::new((0, Some(sent)));
+        let mut worker = Worker::builder(backend.clone())
+            .workflow_task_queue("workflows")
+            .activity_task_queue("activities")
+            .register_workflow(activity_chain)
+            .register_activity(double)
+            .on_event(move |event| {
+                if let durust::WorkerEvent::WorkflowTaskCommitted { .. } = event {
+                    let mut state = done.lock().unwrap();
+                    state.0 += 1;
+                    if state.0 == 4 {
+                        state.1.take().unwrap().send(()).unwrap();
+                    }
+                }
+            })
+            .build();
+        let shutdown = worker.shutdown_handle();
+        let start = Instant::now();
+        let (result, latency) = tokio::time::timeout(
+            Duration::from_secs(15),
+            futures::future::join(worker.run(), async {
+                received.await.unwrap();
+                let latency = start.elapsed();
+                shutdown.shutdown();
+                latency
+            }),
+        )
+        .await
+        .expect("activity chain stalled");
+        result.unwrap();
+        elapsed += latency;
+        assert_eq!(worker.metrics().activity_tasks_completed, 3);
+        let history = backend
+            .stream_history(durust::provider::StreamHistoryRequest {
+                run_id,
+                after_event_id: EventId::ZERO,
+                up_to_event_id: EventId(9),
+                max_events: 9,
+                max_bytes: usize::MAX,
+            })
+            .await
+            .unwrap();
+        assert_eq!(history.events.len(), 8);
+        let HistoryEventData::WorkflowCompleted { result } = &history.events[7].data else {
+            panic!("chain did not complete");
+        };
+        assert_eq!(durust::decode_payload::<u64>(result).unwrap(), 40);
+    }
+    elapsed
+}
+
+fn worker_run_activity_chain(c: &mut Criterion) {
+    let mut group = c.benchmark_group("worker_run_activity_chain");
+    group.sample_size(10);
+    group.sampling_mode(criterion::SamplingMode::Flat);
+    group.bench_function("sqlite", |b| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        b.iter_custom(|iterations| {
+            let (_dir, backend) = sqlite_backend();
+            runtime.block_on(measure_activity_chain(&backend, iterations))
+        });
+    });
+    #[cfg(feature = "postgres")]
+    if let Some(url) = postgres_benchmark_url() {
+        group.bench_function("postgres", |b| {
+            b.iter_custom(|iterations| {
+                let fixture = setup_postgres_backend(url.clone(), "chain");
+                let elapsed = fixture
+                    .runtime
+                    .block_on(measure_activity_chain(&fixture.backend, iterations));
+                finish_postgres_bench(fixture);
+                elapsed
+            });
+        });
+    }
+    group.finish();
+}
+
 fn workflow_task_claim(c: &mut Criterion) {
     c.bench_function("workflow_task_claim_memory", |b| {
         b.iter_batched(
@@ -435,6 +544,100 @@ fn workflow_task_append_commit(c: &mut Criterion) {
             BatchSize::SmallInput,
         );
     });
+}
+
+// Use a fresh backend for each drain. A single-task fixture hides scans
+// over closed runs, completed items and siblings of cancelled activities.
+fn memory_backlog(c: &mut Criterion) {
+    let mut group = c.benchmark_group("memory_backlog");
+    group.sample_size(10);
+    group.sampling_mode(criterion::SamplingMode::Flat);
+    for count in [128, 4096] {
+        group.throughput(Throughput::Elements(count));
+        group.bench_function(format!("workflows/{count}"), |b| {
+            b.iter_batched(
+                || {
+                    block_on(async {
+                        let backend = MemoryBackend::new();
+                        let client = Client::new(backend.clone());
+                        for i in 0..count {
+                            client
+                                .start_workflow::<double_plus_one>(
+                                    format!("drain/{i}"),
+                                    "workflows",
+                                    bench_input(i),
+                                )
+                                .await
+                                .unwrap();
+                        }
+                        backend
+                    })
+                },
+                |backend| {
+                    block_on(async {
+                        let result = durust::encode_payload(&20_u64).unwrap();
+                        let worker = WorkerId::new("drain");
+                        for _ in 0..count {
+                            let task = backend
+                                .claim_workflow_task(worker.clone(), claim_workflow_options())
+                                .await
+                                .unwrap()
+                                .expect("ready workflow");
+                            let event = HistoryEventData::WorkflowCompleted {
+                                result: result.clone(),
+                            };
+                            let tail = backend
+                                .commit_workflow_task(
+                                    task.claim,
+                                    WorkflowTaskCommit {
+                                        append_events: vec![NewHistoryEvent::new(event)],
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                                .unwrap();
+                            assert_eq!(tail, EventId(2));
+                        }
+                        assert!(
+                            backend
+                                .claim_workflow_task(worker, claim_workflow_options())
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        backend
+                    })
+                },
+                BatchSize::PerIteration,
+            );
+        });
+        group.bench_function(format!("activity_map/{count}"), |b| {
+            b.iter(|| block_on(run_paged_map(MemoryBackend::new(), 0, count as usize, 16)));
+        });
+        group.bench_function(format!("activity_race/{count}"), |b| {
+            b.iter_batched(
+                || setup_wide_activity_race(count),
+                |(mut worker, backend)| {
+                    block_on(async {
+                        assert!(worker.run_workflow_once().await.unwrap());
+                        assert!(
+                            backend
+                                .claim_activity_task(
+                                    WorkerId::new("loser"),
+                                    claim_activity_options("activities")
+                                )
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        (worker, backend)
+                    })
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
 }
 
 fn cached_wake_poll(c: &mut Criterion) {
@@ -689,20 +892,22 @@ fn select_all_activity_race(c: &mut Criterion) {
 fn child_start_dispatch(c: &mut Criterion) {
     c.bench_function("child_start_dispatch_memory", |b| {
         b.iter_batched(
-            setup_child_start_outbox,
-            |backend| {
-                block_on(async {
-                    let outcome = backend
-                        .dispatch_child_workflow_starts(
-                            durust::provider::DispatchChildWorkflowStartsRequest {
-                                namespace: Namespace::default(),
-                                limit: 16,
-                            },
-                        )
-                        .await
-                        .unwrap();
-                    assert_eq!(outcome.dispatched, 1);
-                });
+            || {
+                let (backend, worker, options) = setup_claimable_workflow();
+                let parent = block_on(backend.claim_workflow_task(worker, options))
+                    .unwrap()
+                    .unwrap();
+                let (parent, commit) = child_start_commit(parent, durust::WorkflowId::new("child"));
+                (backend, parent.claim, commit)
+            },
+            |(backend, claim, commit)| {
+                // The commit dispatches the child synchronously. The parent
+                // tail must include both the request and the start event.
+                assert_eq!(
+                    block_on(backend.commit_workflow_task(claim, commit)).unwrap(),
+                    EventId(3)
+                );
+                backend
             },
             BatchSize::SmallInput,
         );
@@ -837,25 +1042,30 @@ fn sqlite_single_file_mixed_throughput(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(10));
     group.throughput(Throughput::Elements(SQLITE_SINGLE_FILE_WORKFLOWS as u64));
     group.bench_function("drain_1000_mixed_workflows_4_workers", |b| {
-        b.iter_batched(
-            setup_sqlite_single_file_mixed_workflows,
-            |(_dir, backend)| {
+        b.iter_custom(|iterations| {
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..iterations {
+                let (_dir, backend) = sqlite_backend();
+                let runs = block_on(start_sqlite_mixed_workflows(
+                    &backend,
+                    SQLITE_SINGLE_FILE_WORKFLOWS,
+                ));
+                let start = Instant::now();
                 let stats =
                     drain_sqlite_workers_concurrently(backend.clone(), SQLITE_SINGLE_FILE_WORKERS);
                 assert_mixed_sqlite_stats(stats);
-                block_on(async {
-                    let mut idle_check = sqlite_mixed_worker(backend, SQLITE_SINGLE_FILE_WORKERS);
-                    let idle_stats = idle_check
-                        .run_until_idle_with(WorkerRunOptions {
-                            max_iterations: SQLITE_DRAIN_MAX_ITERATIONS,
-                        })
-                        .await
-                        .unwrap();
-                    assert_eq!(idle_stats, WorkerRunStats::default());
-                });
-            },
-            BatchSize::SmallInput,
-        );
+                let mut idle_check =
+                    sqlite_mixed_worker(backend.clone(), SQLITE_SINGLE_FILE_WORKERS);
+                let idle_stats = block_on(idle_check.run_until_idle_with(WorkerRunOptions {
+                    max_iterations: SQLITE_DRAIN_MAX_ITERATIONS,
+                }))
+                .unwrap();
+                assert_eq!(idle_stats, WorkerRunStats::default());
+                elapsed += start.elapsed();
+                block_on(verify_sqlite_mixed_workflows(&backend, runs));
+            }
+            elapsed
+        });
     });
     group.finish();
 }
@@ -869,6 +1079,60 @@ fn postgres_provider_hot_paths(c: &mut Criterion) {
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(5));
+
+    group.bench_function("workflow_batch_under_pool_pressure", |b| {
+        // One run can commit immediately. Its 15 neighbors need signal
+        // reads through the same eight connections as the commit.
+        const BATCH: usize = 16;
+        b.iter_custom(|iters| {
+            let fixture = setup_postgres_backend(database_url.clone(), "pressure");
+            let elapsed = fixture.runtime.block_on(async {
+                let client = Client::new(fixture.backend.clone());
+                let mut worker = Worker::builder(fixture.backend.clone())
+                    .workflow_task_queue("workflows")
+                    .register_workflow(child_double)
+                    .register_workflow(select_signal_timer)
+                    .max_concurrent_workflow_tasks(BATCH)
+                    .workflow_task_prefetch_limit(BATCH)
+                    .workflow_task_commit_batch_size(BATCH)
+                    .build();
+                let mut elapsed = Duration::ZERO;
+                for i in 0..iters {
+                    client
+                        .start_workflow::<child_double>(
+                            format!("ready/{i}"),
+                            "workflows",
+                            bench_input(5),
+                        )
+                        .await
+                        .unwrap();
+                    for j in 1..BATCH {
+                        client
+                            .start_workflow::<select_signal_timer>(
+                                format!("waiting/{i}/{j}"),
+                                "workflows",
+                                bench_input(60_000),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    let start = Instant::now();
+                    let committed = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        worker.run_workflow_batch_once(),
+                    )
+                    .await
+                    .expect("workflow batch stalled with pending reads")
+                    .unwrap();
+                    elapsed += start.elapsed();
+                    assert_eq!(committed, BATCH);
+                }
+                elapsed
+            });
+            finish_postgres_bench(fixture);
+            elapsed
+        });
+    });
 
     group.bench_function("workflow_task_claim_postgres", |b| {
         let database_url = database_url.clone();
@@ -899,14 +1163,24 @@ fn postgres_provider_hot_paths(c: &mut Criterion) {
         });
     });
 
-    group.bench_function("workflow_task_append_commit_postgres", |b| {
-        let database_url = database_url.clone();
+    let commit_activities = |b: &mut criterion::Bencher<'_>, count: u64, cancel: bool| {
         b.iter_custom(|iters| {
             measure_postgres_bench(
                 database_url.clone(),
                 "commit",
                 iters,
-                setup_postgres_claimed_workflow_for_commit,
+                |fixture, iteration| {
+                    let (claimed, mut commit) =
+                        setup_postgres_claimed_workflow_for_commit(fixture, iteration, count);
+                    if cancel {
+                        commit.cancel_commands = commit
+                            .schedule_activities
+                            .iter()
+                            .map(|task| task.command_id.clone())
+                            .collect();
+                    }
+                    (claimed, commit)
+                },
                 |fixture, values| {
                     fixture.runtime.block_on(async {
                         for (claimed, batch) in values {
@@ -915,12 +1189,56 @@ fn postgres_provider_hot_paths(c: &mut Criterion) {
                                 .commit_workflow_task(claimed.claim, batch)
                                 .await
                                 .unwrap();
-                            assert!(outcome.0 > 0);
+                            assert_eq!(outcome.0, 1 + count);
                         }
                     });
                 },
             )
         });
+    };
+    group.bench_function("workflow_task_append_commit_postgres", |b| {
+        commit_activities(b, 1, false)
+    });
+    group.bench_function("workflow_task_append_commit_256_postgres", |b| {
+        commit_activities(b, 256, false)
+    });
+    group.bench_function("workflow_task_schedule_and_cancel_256_postgres", |b| {
+        commit_activities(b, 256, true)
+    });
+
+    group.bench_function("terminal_commit_with_16384_pending_activities", |b| {
+        let fixture = setup_postgres_backend(database_url.clone(), "terminal");
+        let (busy, backlog) = setup_postgres_claimed_workflow_for_commit(&fixture, 0, 16_384);
+        fixture
+            .runtime
+            .block_on(fixture.backend.commit_workflow_task(busy.claim, backlog))
+            .unwrap();
+        let mut ordinal = 0;
+        b.iter_custom(|iters| {
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..iters {
+                ordinal += 1;
+                start_postgres_workflow(&fixture, "close", ordinal);
+                let task = claim_postgres_workflow_task(&fixture, "closing-worker");
+                let commit = WorkflowTaskCommit {
+                    append_events: vec![NewHistoryEvent::new(
+                        HistoryEventData::WorkflowCompleted {
+                            result: durust::encode_payload(&()).unwrap(),
+                        },
+                    )],
+                    ..WorkflowTaskCommit::default()
+                };
+                let start = Instant::now();
+                let tail = fixture
+                    .runtime
+                    .block_on(fixture.backend.commit_workflow_task(task.claim, commit))
+                    .unwrap();
+                elapsed += start.elapsed();
+                assert_eq!(tail, EventId(2));
+            }
+            elapsed
+        });
+        finish_postgres_bench(fixture);
     });
 
     group.bench_function("history_stream_postgres", |b| {
@@ -1068,14 +1386,13 @@ fn postgres_provider_hot_paths(c: &mut Criterion) {
         });
     });
 
-    group.bench_function("timer_due_scan_wakeup_postgres", |b| {
-        let database_url = database_url.clone();
+    let wake_timers = |b: &mut criterion::Bencher<'_>, count: usize| {
         b.iter_custom(|iters| {
             measure_postgres_bench(
                 database_url.clone(),
                 "timer",
                 iters,
-                setup_postgres_due_timer,
+                |fixture, iteration| setup_postgres_due_timers(fixture, iteration, count),
                 |fixture, values| {
                     fixture.runtime.block_on(async {
                         for _ in values {
@@ -1084,17 +1401,19 @@ fn postgres_provider_hot_paths(c: &mut Criterion) {
                                 .fire_due_timers(FireDueTimersRequest {
                                     namespace: Namespace::default(),
                                     now: TimestampMs(10),
-                                    limit: 1,
+                                    limit: count,
                                 })
                                 .await
                                 .unwrap();
-                            assert_eq!(fired.fired, 1);
+                            assert_eq!(fired.fired, count);
                         }
                     });
                 },
             )
         });
-    });
+    };
+    group.bench_function("timer_due_scan_wakeup_postgres", |b| wake_timers(b, 1));
+    group.bench_function("timer_due_scan_wakeup_64_postgres", |b| wake_timers(b, 64));
 
     group.bench_function("signal_send_consume_postgres", |b| {
         let database_url = database_url.clone();
@@ -1332,6 +1651,110 @@ fn timer_due_scan_wakeup(c: &mut Criterion) {
             BatchSize::SmallInput,
         );
     });
+
+    // The one timer stays in the future throughout the idle scans. Signal
+    // waiters on the same provider must not affect its deadline or budget.
+    let mut group = c.benchmark_group("idle_timer_scan_memory");
+    for width in [0, 128, 4096] {
+        group.bench_function(width.to_string(), |b| {
+            let backend = setup_due_timer();
+            if width > 0 {
+                block_on(async {
+                    Client::new(backend.clone())
+                        .start_workflow::<signal_race>("waiting", "default", bench_input(width))
+                        .await
+                        .unwrap();
+                    let mut worker = Worker::builder(backend.clone())
+                        .register_workflow(signal_race)
+                        .build();
+                    assert!(worker.run_workflow_once().await.unwrap());
+                });
+            }
+            let scan = |now| {
+                block_on(backend.fire_due_timers(FireDueTimersRequest {
+                    namespace: Namespace::default(),
+                    now: TimestampMs(now),
+                    limit: 1,
+                }))
+                .unwrap()
+                .fired
+            };
+            b.iter(|| assert_eq!(scan(9), 0));
+            assert_eq!(scan(10), 1);
+            assert_eq!(scan(10), 0);
+        });
+    }
+    group.finish();
+}
+
+#[durust::workflow(name = "bench.signal-race", version = 1)]
+async fn signal_race(input: BenchInput) -> durust::Result<(usize, u64)> {
+    let branches = (0..input.value).map(|i| durust::signal::<u64>(format!("gate-{i}")));
+    let winner = durust::select_all(branches).await?;
+    Ok((winner.branch_index, winner.value))
+}
+
+// Time one cached wake, including the inbox batch, withdrawal of all
+// losing requests, and the commit. The last branch is the only ready one.
+fn cached_signal_race(c: &mut Criterion) {
+    let mut group = c.benchmark_group("cached_signal_race_memory");
+    group.sample_size(10);
+    group.sampling_mode(criterion::SamplingMode::Flat);
+    for width in [8, 256, 2048, 8192, 16384] {
+        group.bench_function(width.to_string(), |b| {
+            b.iter_custom(|iterations| {
+                block_on(async {
+                    let mut elapsed = Duration::ZERO;
+                    for _ in 0..iterations {
+                        let backend = MemoryBackend::new();
+                        let client = Client::new(backend.clone());
+                        let run_id = client
+                            .start_workflow::<signal_race>("race", "default", bench_input(width))
+                            .await
+                            .unwrap();
+                        let mut worker = Worker::builder(backend.clone())
+                            .register_workflow(signal_race)
+                            .build();
+                        assert!(worker.run_workflow_once().await.unwrap());
+                        client
+                            .signal_workflow(
+                                "race",
+                                format!("gate-{}", width - 1),
+                                "winner",
+                                42_u64,
+                            )
+                            .await
+                            .unwrap();
+                        let start = Instant::now();
+                        assert!(worker.run_workflow_once().await.unwrap());
+                        elapsed += start.elapsed();
+                        let history = backend
+                            .stream_history(durust::provider::StreamHistoryRequest {
+                                run_id,
+                                after_event_id: EventId::ZERO,
+                                up_to_event_id: EventId(5),
+                                max_events: 5,
+                                max_bytes: usize::MAX,
+                            })
+                            .await
+                            .unwrap();
+                        assert_eq!(history.events.len(), 4);
+                        let HistoryEventData::WorkflowCompleted { result } =
+                            &history.events[3].data
+                        else {
+                            panic!("signal race did not finish");
+                        };
+                        assert_eq!(
+                            durust::decode_payload::<(usize, u64)>(result).unwrap(),
+                            (width as usize - 1, 42)
+                        );
+                    }
+                    elapsed
+                })
+            });
+        });
+    }
+    group.finish();
 }
 
 fn signal_send_consume(c: &mut Criterion) {
@@ -1957,23 +2380,6 @@ fn child_fanout_sqlite_worker(backend: SqliteBackend) -> Worker<SqliteBackend> {
         .build()
 }
 
-fn setup_child_start_outbox() -> MemoryBackend {
-    block_on(async {
-        let backend = MemoryBackend::new();
-        let client = Client::new(backend.clone());
-        client
-            .start_workflow::<child_start>("bench/child-parent", "workflows", bench_input(42))
-            .await
-            .unwrap();
-        let mut worker = Worker::builder(backend.clone())
-            .workflow_task_queue("workflows")
-            .register_workflow(child_start)
-            .build();
-        assert!(worker.run_workflow_once().await.unwrap());
-        backend
-    })
-}
-
 fn setup_version_marker_replay() -> MemoryBackend {
     block_on(async {
         let backend = MemoryBackend::new();
@@ -2038,25 +2444,46 @@ fn setup_select_all_activity_race() -> (Worker<MemoryBackend>, MemoryBackend) {
             )
             .await
             .unwrap();
-        let mut worker = select_all_worker(backend.clone());
-        worker.run_workflow_once().await.unwrap();
-        let claimed = backend
-            .claim_activity_task(
-                WorkerId::new("bench-select-all-activity"),
-                claim_activity_options("activities"),
-            )
-            .await
-            .unwrap()
-            .expect("select_all activity");
-        backend
-            .complete_activity(CompleteActivityRequest {
-                claim: claimed.claim,
-                result: durust::encode_payload(&20_u64).unwrap(),
-            })
+        let worker = select_all_worker(backend.clone());
+        finish_first_activity(backend, worker).await
+    })
+}
+
+fn setup_wide_activity_race(width: u64) -> (Worker<MemoryBackend>, MemoryBackend) {
+    block_on(async {
+        let backend = MemoryBackend::new();
+        Client::new(backend.clone())
+            .start_workflow::<wide_activity_race>("race", "default", bench_input(width))
             .await
             .unwrap();
-        (worker, backend)
+        let worker = Worker::builder(backend.clone())
+            .register_workflow(wide_activity_race)
+            .build();
+        finish_first_activity(backend, worker).await
     })
+}
+
+async fn finish_first_activity(
+    backend: MemoryBackend,
+    mut worker: Worker<MemoryBackend>,
+) -> (Worker<MemoryBackend>, MemoryBackend) {
+    worker.run_workflow_once().await.unwrap();
+    let claimed = backend
+        .claim_activity_task(
+            WorkerId::new("bench-select-all-activity"),
+            claim_activity_options("activities"),
+        )
+        .await
+        .unwrap()
+        .expect("select_all activity");
+    backend
+        .complete_activity(CompleteActivityRequest {
+            claim: claimed.claim,
+            result: durust::encode_payload(&20_u64).unwrap(),
+        })
+        .await
+        .unwrap();
+    (worker, backend)
 }
 
 fn setup_claimed_projection_update() -> (MemoryBackend, ClaimedWorkflowTask, durust::PayloadRef) {
@@ -2614,7 +3041,8 @@ fn setup_materialized_child_workflow_map() -> (MemoryBackend, ClaimedWorkflowTas
             })
             .await
             .unwrap();
-        assert_eq!(dispatched.dispatched, 64);
+        // The scheduling commit has already dispatched all admitted items.
+        assert_eq!(dispatched.dispatched, 0);
         let child_claim = backend
             .claim_workflow_task(
                 WorkerId::new("bench-child-map-worker"),
@@ -2804,70 +3232,93 @@ fn large_payload_replay_worker(backend: MemoryBackend) -> Worker<MemoryBackend> 
         .build()
 }
 
-fn setup_sqlite_single_file_mixed_workflows() -> (tempfile::TempDir, SqliteBackend) {
-    block_on(async {
-        let (dir, backend) = sqlite_backend();
-        start_sqlite_mixed_workflows(&backend, SQLITE_SINGLE_FILE_WORKFLOWS).await;
-        (dir, backend)
-    })
-}
-
-async fn start_sqlite_mixed_workflows(backend: &SqliteBackend, workflows: usize) {
+async fn start_sqlite_mixed_workflows(
+    backend: &SqliteBackend,
+    workflows: usize,
+) -> Vec<durust::RunId> {
+    let mut runs = Vec::with_capacity(workflows);
     let client = Client::new(backend.clone());
     for index in 0..workflows {
         let input = index as u64;
-        match index % 5 {
-            0 => {
-                client
-                    .start_workflow::<double_plus_one>(
-                        format!("bench/sqlite-mixed/double/{index}"),
-                        "workflows",
-                        bench_input(input),
-                    )
-                    .await
-                    .unwrap();
-            }
-            1 => {
-                client
-                    .start_workflow::<join_all_activities>(
-                        format!("bench/sqlite-mixed/join-all/{index}"),
-                        "workflows",
-                        bench_input(input),
-                    )
-                    .await
-                    .unwrap();
-            }
-            2 => {
-                client
-                    .start_workflow::<select_all_activities>(
-                        format!("bench/sqlite-mixed/select-all/{index}"),
-                        "workflows",
-                        bench_input(input),
-                    )
-                    .await
-                    .unwrap();
-            }
-            3 => {
-                client
-                    .start_workflow::<child_start>(
-                        format!("bench/sqlite-mixed/child-start/{index}"),
-                        "workflows",
-                        bench_input(input),
-                    )
-                    .await
-                    .unwrap();
-            }
-            _ => {
-                client
-                    .start_workflow::<select_all_mixed>(
-                        format!("bench/sqlite-mixed/mixed/{index}"),
-                        "workflows",
-                        bench_input(input),
-                    )
-                    .await
-                    .unwrap();
-            }
+        let run = match index % 5 {
+            0 => client
+                .start_workflow::<double_plus_one>(
+                    format!("bench/sqlite-mixed/double/{index}"),
+                    "workflows",
+                    bench_input(input),
+                )
+                .await
+                .unwrap(),
+            1 => client
+                .start_workflow::<join_all_activities>(
+                    format!("bench/sqlite-mixed/join-all/{index}"),
+                    "workflows",
+                    bench_input(input),
+                )
+                .await
+                .unwrap(),
+            2 => client
+                .start_workflow::<select_all_activities>(
+                    format!("bench/sqlite-mixed/select-all/{index}"),
+                    "workflows",
+                    bench_input(input),
+                )
+                .await
+                .unwrap(),
+            3 => client
+                .start_workflow::<child_start>(
+                    format!("bench/sqlite-mixed/child-start/{index}"),
+                    "workflows",
+                    bench_input(input),
+                )
+                .await
+                .unwrap(),
+            _ => client
+                .start_workflow::<select_all_mixed>(
+                    format!("bench/sqlite-mixed/mixed/{index}"),
+                    "workflows",
+                    bench_input(input),
+                )
+                .await
+                .unwrap(),
         };
+        runs.push(run);
+    }
+    runs
+}
+
+// Dispatch may happen in the scheduling commit. Count the recorded starts
+// for both child-producing workflows, independent of which worker saw them.
+async fn verify_sqlite_mixed_workflows(backend: &SqliteBackend, runs: Vec<durust::RunId>) {
+    for (i, run_id) in runs.into_iter().enumerate() {
+        let history = backend
+            .stream_history_for_replay(durust::provider::StreamHistoryRequest {
+                run_id,
+                after_event_id: EventId::ZERO,
+                up_to_event_id: EventId(i64::MAX as u64),
+                max_events: 64,
+                max_bytes: usize::MAX,
+            })
+            .await
+            .unwrap();
+        assert!(!history.has_more);
+        assert!(
+            matches!(
+                history.events.last().map(|e| &e.data),
+                Some(HistoryEventData::WorkflowCompleted { .. })
+            ),
+            "mixed workflow {i} did not complete"
+        );
+        let starts = history
+            .events
+            .iter()
+            .filter(|e| matches!(e.data, HistoryEventData::ChildWorkflowStarted(_)))
+            .count();
+        assert_eq!(
+            starts,
+            usize::from(matches!(i % 5, 3 | 4)),
+            "child starts on workflow {i}"
+        );
     }
 }
 
@@ -3094,47 +3545,42 @@ fn claim_postgres_workflow_task(
 fn setup_postgres_claimed_workflow_for_commit(
     fixture: &PostgresBenchFixture,
     iteration: u64,
+    count: u64,
 ) -> (ClaimedWorkflowTask, WorkflowTaskCommit) {
     start_postgres_workflow(fixture, "commit", iteration);
     let claimed = claim_postgres_workflow_task(fixture, "bench-postgres-commit-worker");
     let input = durust::encode_payload(&BenchInput { value: 10 }).unwrap();
-    let scheduled = ActivityScheduled {
-        command_id: durust::provider::command_id(&claimed.run_id, 1),
-        activity_name: ActivityName::new("bench.double"),
-        task_queue: TaskQueue::new("activities"),
-        retry_policy: durust::RetryPolicy::none(),
-        start_to_close_timeout: None,
-        heartbeat_timeout: None,
-        fingerprint: durust::provider::activity_fingerprint(
-            ActivityName::new("bench.double"),
-            durust::payload_digest(&input),
-            "sha256:bench-options".to_owned(),
-        ),
-        input,
-    };
-    let activity_task = ActivityTask::from_scheduled(&scheduled);
-    (
-        claimed,
-        WorkflowTaskCommit {
-            append_events: vec![NewHistoryEvent::new(HistoryEventData::ActivityScheduled(
+    let mut commit = WorkflowTaskCommit::default();
+    for seq in 1..=count {
+        let scheduled = ActivityScheduled {
+            command_id: durust::provider::command_id(&claimed.run_id, seq),
+            activity_name: ActivityName::new("bench.double"),
+            task_queue: TaskQueue::new("activities"),
+            retry_policy: durust::RetryPolicy::none(),
+            start_to_close_timeout: None,
+            heartbeat_timeout: None,
+            fingerprint: durust::provider::activity_fingerprint(
+                ActivityName::new("bench.double"),
+                durust::payload_digest(&input),
+                "sha256:bench-options".to_owned(),
+            ),
+            input: input.clone(),
+        };
+        commit
+            .schedule_activities
+            .push(ActivityTask::from_scheduled(&scheduled));
+        commit
+            .append_events
+            .push(NewHistoryEvent::new(HistoryEventData::ActivityScheduled(
                 scheduled,
-            ))],
-            upsert_waits: Vec::new(),
-            schedule_activities: vec![activity_task],
-            schedule_activity_maps: Vec::new(),
-            schedule_child_workflow_maps: Vec::new(),
-            start_child_workflows: Vec::new(),
-            consume_signals: Vec::new(),
-            delete_waits: Vec::new(),
-            cancel_commands: Vec::new(),
-            query_projection: None,
-        },
-    )
+            )));
+    }
+    (claimed, commit)
 }
 
 #[cfg(feature = "postgres")]
 fn setup_postgres_scheduled_activity(fixture: &PostgresBenchFixture, iteration: u64) {
-    let (claimed, batch) = setup_postgres_claimed_workflow_for_commit(fixture, iteration);
+    let (claimed, batch) = setup_postgres_claimed_workflow_for_commit(fixture, iteration, 1);
     fixture
         .runtime
         .block_on(fixture.backend.commit_workflow_task(claimed.claim, batch))
@@ -3195,43 +3641,33 @@ fn setup_postgres_claimed_heartbeat_activity(
 }
 
 #[cfg(feature = "postgres")]
-fn setup_postgres_due_timer(fixture: &PostgresBenchFixture, iteration: u64) {
+fn setup_postgres_due_timers(fixture: &PostgresBenchFixture, iteration: u64, count: usize) {
     start_postgres_workflow(fixture, "timer", iteration);
     let claimed = claim_postgres_workflow_task(fixture, "bench-postgres-timer-worker");
-    let command_id = durust::provider::command_id(&claimed.run_id, 1);
+    let mut commit = WorkflowTaskCommit::default();
+    for seq in 1..=count as u64 {
+        let command_id = durust::provider::command_id(&claimed.run_id, seq);
+        commit
+            .append_events
+            .push(NewHistoryEvent::new(HistoryEventData::TimerStarted(
+                durust::provider::TimerStarted {
+                    command_id: command_id.clone(),
+                    fire_at: TimestampMs(10),
+                    fingerprint: durust::provider::timer_fingerprint("sleep", TimestampMs(10)),
+                },
+            )));
+        commit.upsert_waits.push(WaitRecord {
+            wait_id: durust::WaitId::new(format!("{}:{}:timer", command_id.run_id, seq)),
+            run_id: command_id.run_id.clone(),
+            command_id,
+            kind: WaitKind::Timer,
+            key: "timer".to_owned(),
+            ready_at: Some(TimestampMs(10)),
+        });
+    }
     fixture
         .runtime
-        .block_on(fixture.backend.commit_workflow_task(
-            claimed.claim,
-            WorkflowTaskCommit {
-                append_events: vec![NewHistoryEvent::new(HistoryEventData::TimerStarted(
-                    durust::provider::TimerStarted {
-                        command_id: command_id.clone(),
-                        fire_at: TimestampMs(10),
-                        fingerprint: durust::provider::timer_fingerprint("sleep", TimestampMs(10)),
-                    },
-                ))],
-                upsert_waits: vec![WaitRecord {
-                    wait_id: durust::WaitId::new(format!(
-                        "{}:{}:timer",
-                        command_id.run_id, command_id.seq.0
-                    )),
-                    run_id: command_id.run_id.clone(),
-                    command_id,
-                    kind: WaitKind::Timer,
-                    key: "timer".to_owned(),
-                    ready_at: Some(TimestampMs(10)),
-                }],
-                schedule_activities: Vec::new(),
-                schedule_activity_maps: Vec::new(),
-                schedule_child_workflow_maps: Vec::new(),
-                start_child_workflows: Vec::new(),
-                consume_signals: Vec::new(),
-                delete_waits: Vec::new(),
-                cancel_commands: Vec::new(),
-                query_projection: None,
-            },
-        ))
+        .block_on(fixture.backend.commit_workflow_task(claimed.claim, commit))
         .unwrap();
 }
 
@@ -3392,10 +3828,19 @@ fn setup_postgres_child_start(
 ) -> (ClaimedWorkflowTask, WorkflowTaskCommit) {
     start_postgres_workflow(fixture, "child_parent", iteration);
     let claimed = claim_postgres_workflow_task(fixture, "bench-postgres-child-worker");
+    child_start_commit(
+        claimed,
+        postgres_workflow_id("child_target", &fixture.schema, iteration),
+    )
+}
+
+fn child_start_commit(
+    claimed: ClaimedWorkflowTask,
+    workflow_id: durust::WorkflowId,
+) -> (ClaimedWorkflowTask, WorkflowTaskCommit) {
     let command_id = durust::provider::command_id(&claimed.run_id, 1);
     let input = durust::encode_payload(&10_u64).unwrap();
     let workflow_type = WorkflowType::new("bench.child-double", 1);
-    let workflow_id = postgres_workflow_id("child_target", &fixture.schema, iteration);
     let task_queue = TaskQueue::new("workflows");
     let requested = durust::provider::ChildWorkflowStartRequested {
         command_id: command_id.clone(),
@@ -3483,6 +3928,8 @@ fn setup_postgres_claimed_activity_map_workflow(
 
 fn add_worker_stats(mut left: WorkerRunStats, right: WorkerRunStats) -> WorkerRunStats {
     left.workflow_tasks += right.workflow_tasks;
+    left.workflow_tasks_failed += right.workflow_tasks_failed;
+    left.workflow_tasks_deferred += right.workflow_tasks_deferred;
     left.activity_tasks += right.activity_tasks;
     left.timers_fired += right.timers_fired;
     left.activities_timed_out += right.activities_timed_out;
@@ -3499,10 +3946,7 @@ fn assert_mixed_sqlite_stats(stats: WorkerRunStats) {
         stats.activity_tasks >= SQLITE_SINGLE_FILE_WORKFLOWS,
         "expected activity work from double and join_all workflows, got {stats:?}"
     );
-    assert!(
-        stats.child_workflow_starts_dispatched >= SQLITE_SINGLE_FILE_WORKFLOWS / 5,
-        "expected child dispatch work from child workflows, got {stats:?}"
-    );
+    assert_eq!(stats.workflow_tasks_failed, 0, "{stats:?}");
     assert!(
         stats.timers_fired > 0,
         "expected timer work from mixed select workflows, got {stats:?}"
@@ -3669,10 +4113,12 @@ fn paged_map_refill(c: &mut Criterion) {
 criterion_group!(
     benches,
     paged_map_refill,
+    worker_run_activity_chain,
     workflow_task_schedule,
     workflow_task_claim,
     sqlite_claim_backlog,
     workflow_task_append_commit,
+    memory_backlog,
     cached_wake_poll,
     crash_replay,
     held_handle_wake,
@@ -3696,6 +4142,7 @@ criterion_group!(
     payload_provider_refs,
     payload_replay,
     timer_due_scan_wakeup,
+    cached_signal_race,
     signal_send_consume,
     activity_map_materialize,
     activity_map_item_complete,

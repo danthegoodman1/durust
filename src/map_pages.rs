@@ -86,23 +86,32 @@ impl Refill {
         }
     }
 
-    pub fn push(&mut self, page: &Page, payload: PayloadRef) -> Result<()> {
+    fn span(&self, page: &Page) -> Result<Range<usize>> {
         let start = page.first.max(self.range.start);
         let end = page.end.min(self.range.end);
         if start >= end || page.first < 0 || start != self.range.start + self.items.len() as i64 {
             return Err(invalid());
         }
+        Ok((start - page.first) as usize..(end - page.first) as usize)
+    }
+
+    pub fn push(&mut self, page: &Page, payload: PayloadRef) -> Result<()> {
+        let span = self.span(page)?;
         let decoded: ActivityMapInputPage = decode_payload(&payload)?;
         if decoded.items.len() != (page.end - page.first) as usize {
             return Err(invalid());
         }
-        self.items.extend(
-            decoded
-                .items
-                .into_iter()
-                .skip((start - page.first) as usize)
-                .take((end - start) as usize),
-        );
+        self.items
+            .extend(decoded.items.into_iter().skip(span.start).take(span.len()));
+        Ok(())
+    }
+
+    pub fn push_borrowed(&mut self, page: &Page, decoded: &ActivityMapInputPage) -> Result<()> {
+        let span = self.span(page)?;
+        if decoded.items.len() != (page.end - page.first) as usize {
+            return Err(invalid());
+        }
+        self.items.extend_from_slice(&decoded.items[span]);
         Ok(())
     }
 
@@ -225,6 +234,7 @@ pub(crate) fn record_load(bytes: usize) {
 pub(crate) async fn assert_map_load_budget<B: crate::DurableBackend>(
     backend: &B,
     final_root_reads: usize,
+    expected_refills: fn(usize, usize) -> usize,
 ) {
     use crate::*;
     use std::time::Duration;
@@ -330,7 +340,7 @@ pub(crate) async fn assert_map_load_budget<B: crate::DurableBackend>(
                 refills.1 += reads.1;
             }
         }
-        assert_eq!(refills.0, n.saturating_sub(slots));
+        assert_eq!(refills.0, expected_refills(n, slots));
         assert!(refills.1 <= 4096 * refills.0);
     }
 }
@@ -345,7 +355,9 @@ mod tests {
         let backend = crate::MemoryBackend::with_payload_storage(
             crate::PayloadStorageConfig::new().inline_threshold_bytes(1),
         );
-        futures::executor::block_on(assert_map_load_budget(&backend, 0));
+        futures::executor::block_on(assert_map_load_budget(&backend, 0, |n, slots| {
+            n.div_ceil(8) - slots.min(n).div_ceil(8)
+        }));
     }
 
     #[test]
@@ -357,7 +369,7 @@ mod tests {
             crate::PayloadStorageConfig::new().inline_threshold_bytes(1),
         )
         .unwrap();
-        futures::executor::block_on(assert_map_load_budget(&backend, 1));
+        futures::executor::block_on(assert_map_load_budget(&backend, 1, usize::saturating_sub));
     }
 
     #[test]
