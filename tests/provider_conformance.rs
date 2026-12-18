@@ -4902,6 +4902,34 @@ where
         .unwrap();
     assert_eq!(other, durust::provider::SignalWorkflowOutcome::Accepted);
 
+    // Exercise interior as well as leaf keys in the pending index. A
+    // missed head can strand a waiter indefinitely if no new signal arrives.
+    let mut requests = Vec::new();
+    for n in 0..96 {
+        let name = format!("buffered-{n:03}");
+        client
+            .signal_workflow("wf/signal-inbox", name.clone(), format!("first-{n}"), n)
+            .await
+            .unwrap();
+        requests.push(durust::provider::ReadSignalInboxRequest {
+            run_id: run_id.clone(),
+            signal_name: durust::SignalName::new(name),
+        });
+    }
+    requests.reverse();
+    let heads = backend
+        .read_signal_inboxes(durust::provider::ReadSignalInboxesRequest { requests })
+        .await
+        .unwrap();
+    assert_eq!(heads.len(), 96);
+    for (n, head) in (0..96).rev().zip(heads) {
+        assert_eq!(
+            head.map(|record| record.signal_id),
+            Some(durust::SignalId::new(format!("first-{n}"))),
+            "missing or reordered buffered signal {n}"
+        );
+    }
+
     let batch = backend
         .read_signal_inboxes(durust::provider::ReadSignalInboxesRequest {
             requests: vec![

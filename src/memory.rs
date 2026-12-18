@@ -370,9 +370,11 @@ impl MemoryState {
         if self.pending_signals.is_empty() {
             return None;
         }
-        let ((owner, id, key, _), signal) =
-            self.pending_signals
-                .get_next(&(ns.clone(), workflow.clone(), name.to_owned(), 0))?;
+        // A lower bound can fall just past a leaf with the first matching
+        // entry in its parent. im 15's get_next stops at the empty leaf
+        // suffix. The range cursor climbs back to that parent.
+        let start = (ns.clone(), workflow.clone(), name.to_owned(), 0);
+        let ((owner, id, key, _), signal) = self.pending_signals.range(start..).next()?;
         (owner == ns && id == workflow && key == name).then_some(signal)
     }
 
@@ -3839,6 +3841,42 @@ mod tests {
     use crate::provider_util::commit_test_support;
     use crate::{CodecId, CompressionId, SchemaFingerprint};
     use futures::executor::block_on;
+
+    #[test]
+    fn pending_heads_match_fifo_across_index_splits_and_removals() {
+        let mut state = MemoryState::default();
+        let ns = Namespace::default();
+        let workflow = WorkflowId::new("wf");
+        // A permutation visits every name once per wave. More than 64²
+        // keys exercises successive internal levels of the ordered index.
+        for wave in 0..2 {
+            for i in 0..4096 {
+                let name = format!("signal-{:04}", (i * 1031) % 4096);
+                let key = (ns.clone(), workflow.clone(), name.clone(), wave + 1);
+                state
+                    .pending_signals
+                    .insert(key, SignalId::new(format!("{wave}/{name}")));
+            }
+        }
+        for wave in 0..2 {
+            for i in 0..4096 {
+                let name = format!("signal-{i:04}");
+                assert_eq!(
+                    state.first_pending_signal(&ns, &workflow, &name),
+                    Some(&SignalId::new(format!("{wave}/{name}")))
+                );
+                state.pending_signals.remove(&(
+                    ns.clone(),
+                    workflow.clone(),
+                    name.clone(),
+                    wave + 1,
+                ));
+                if wave == 1 {
+                    assert_eq!(state.first_pending_signal(&ns, &workflow, &name), None);
+                }
+            }
+        }
+    }
 
     async fn start_and_claim(
         backend: &MemoryBackend,
