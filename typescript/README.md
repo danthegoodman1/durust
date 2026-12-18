@@ -661,6 +661,20 @@ There is no changelog yet, so breaking changes are recorded here, newest first.
 A change is listed if it can break a deployment that is working today — either
 its code will not compile, or its in-flight runs stop replaying.
 
+### Postgres connection pooling and cleanup indexes
+
+The provider caches named prepared statements on each connection. If you
+route connections through a proxy, check that it preserves session affinity
+or supports named prepared statements across transactions.
+
+On first open, the provider creates indexes on `run_id` in `activity_tasks`,
+`activity_maps` and `child_workflow_maps`. This can block writes during the
+build. For large installations, you can build the same indexes concurrently
+before deploying. Use the provider schema and the names
+`idx_activity_tasks_run`, `idx_activity_maps_run` and
+`idx_child_workflow_maps_run`, respectively. History format and schema
+version stay unchanged.
+
 ### The commit fence is the claim token, and `SelectWinner` drops its event id
 
 **Who is affected.** Every deployment. In-flight runs whose history contains a

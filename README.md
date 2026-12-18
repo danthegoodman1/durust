@@ -217,9 +217,10 @@ throughput knobs:
 - `activity_completion_batch_size` batches activity completion RPCs.
 
 Size Postgres batches against the connections available to all workers sharing
-the pool. In a [mixed workload](impl-plan/evidence/0012-worker-throughput.md),
-one worker with prefetch 32 stalled with eight connections and completed with
-40. Check progress and commit latency as well as throughput when tuning.
+the pool. The worker keeps pending reads moving while a commit waits for a
+connection. The [pool pressure measurements](impl-plan/evidence/0012-batch-progress.md)
+cover prefetch 32 with pools of 1, 8 and 40 connections. Check commit latency
+as well as throughput when tuning.
 
 Activity-only workers are just workers that register activities and poll an
 activity queue (`WorkerBuilder::run` builds and runs in one step):
@@ -963,7 +964,9 @@ durust = { version = "0.1", default-features = false }    # memory only
 - `postgres` gates `PostgresBackend` and its `tokio-postgres`/`deadpool-postgres`
   dependencies. The default includes a bounded history hint on workflow
   claims. Consumers that stream their own history can set
-  `PostgresBackendConfig::claim_history_prefetch(false)`.
+  `PostgresBackendConfig::claim_history_prefetch(false)`. See
+  [connection pooling and indexes](#postgres-connection-pooling-and-cleanup-indexes)
+  for deployment notes.
 - `s3` gates `S3BlobStore`; the `PayloadBackend` decorator and the SQLite
   local-directory blob store are always available.
 - `testing` gates `durust::testing`, the deterministic simulation harness
@@ -979,10 +982,13 @@ consumers never compile them.
 
 See the [runtime and provider comparison](impl-plan/evidence/0020-performance.md)
 for map refill costs, native claim sizes and replay measurements against 0.2.3.
+The [Postgres measurements on Linux](impl-plan/evidence/0012-postgres-batches.md)
+cover timer bursts, cancellation, child-map contention and mixed workflows
+with one or 100 logical shards.
 
-These numbers are local medians from three runs on a shared Darwin 25.5.0
-machine. They are useful for close comparisons on the same machine, not as
-portable capacity claims. The mixed workload starts each parent workflow, runs
+The table below shows local medians from three runs on a shared Darwin
+25.5.0 machine. Use them for comparisons on the same machine. The mixed
+workload starts each parent workflow, runs
 three activities, sends one signal, fires one timer, starts and completes one
 child workflow, then verifies completion. The TypeScript implementation has its
 own benchmark section in [`typescript/README.md`](typescript/README.md).
@@ -1076,6 +1082,20 @@ working today — either its code will not compile, or its in-flight runs stop
 replaying. `typescript/README.md` keeps the same ledger for the TypeScript
 packages; a change that breaks both is written in both, because the affected
 reader only reads one.
+
+### Postgres connection pooling and cleanup indexes
+
+The provider caches named prepared statements on each connection. If you
+route connections through a proxy, check that it preserves session affinity
+or supports named prepared statements across transactions.
+
+On first open, the provider creates indexes on `run_id` in `activity_tasks`,
+`activity_maps` and `child_workflow_maps`. This can block writes during the
+build. For large installations, you can build the same indexes concurrently
+before deploying. Use the provider schema and the names
+`idx_activity_tasks_run`, `idx_activity_maps_run` and
+`idx_child_workflow_maps_run`, respectively. History format and schema
+version stay unchanged.
 
 ### The commit fence is the claim token, and `SelectWinner` drops its event id
 
