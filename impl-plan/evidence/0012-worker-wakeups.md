@@ -108,6 +108,26 @@ two activities 5% more slowly while a client was still starting them (3,482
 against 3,320 workflows/sec, 11 paired runs). It wakes sooner and so takes
 smaller batches.
 
+## Cost of a cross-process signal on Postgres
+
+Work published by another process waits for the poll. `NOTIFY` could end that
+wait, and where it runs decides its cost. `pgbench` committed one-row inserts for
+five seconds per run against Postgres 16 with default durability:
+
+| Connections | Insert only (commits/s) | `NOTIFY` in the same transaction (commits/s) |
+| ---: | ---: | ---: |
+| 1 | 459 | 450 |
+| 8 | 1,987 | 442 |
+| 32 | 7,741 | 444 |
+
+Each cell is the median of three runs. A notifying transaction holds one
+cluster-wide lock while it commits, so such transactions commit one at a time. Sent as its own statement 100 times a second, `NOTIFY` left the
+32-connection insert rate unchanged (7,720 against 7,714, four paired runs).
+
+A cross-process signal should therefore run after the commit, outside its
+transaction, and coalesce publications. Polling remains the fallback for a lost
+one.
+
 ## Handoffs between a TypeScript worker's loops
 
 [worker-wake-benchmark.mjs](../../typescript/scripts/worker-wake-benchmark.mjs)

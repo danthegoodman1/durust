@@ -24,18 +24,20 @@ use crate::{
     ActivityTaskClaim, BlobStoreConfig, CancelWorkflowOutcome, CancelWorkflowRequest,
     ChildStartOutboxMessage, ChildWorkflowMapFailureMode, ChildWorkflowMapItem,
     ChildWorkflowMapItemOutcome, ChildWorkflowMapTask, ClaimActivityOptions,
-    ClaimWorkflowTaskOptions, ClaimedActivityTask, ClaimedWorkflowTask, CommandId, CommandSeq,
-    CompleteActivityOutcome, CompleteActivityRequest, DispatchChildWorkflowStartsOutcome,
-    DispatchChildWorkflowStartsRequest, DurableBackend, Error, EventId, FailActivityOutcome,
-    FailActivityRequest, FireDueTimersOutcome, FireDueTimersRequest, HistoryChunk, HistoryEvent,
-    HistoryEventData, ParentClosePolicy, PayloadBlob, PayloadRef, PayloadRootRef,
-    PayloadRootsOutcome, PayloadStorageConfig, ReadSignalInboxRequest, Result, RunId,
-    SignalInboxRecord, SignalWorkflowOutcome, SignalWorkflowRequest, StartWorkflowOutcome,
+    ClaimActivityTasksOptions, ClaimWorkflowTaskOptions, ClaimWorkflowTasksOptions,
+    ClaimedActivityTask, ClaimedWorkflowTask, CommandId, CommandSeq, CompleteActivityOutcome,
+    CompleteActivityRequest, CompleteActivityTaskBatchResult, CompleteActivityTasksRequest,
+    DispatchChildWorkflowStartsOutcome, DispatchChildWorkflowStartsRequest, DurableBackend, Error,
+    EventId, FailActivityOutcome, FailActivityRequest, FireDueTimersOutcome, FireDueTimersRequest,
+    HistoryChunk, HistoryEvent, HistoryEventData, ParentClosePolicy, PayloadBlob, PayloadRef,
+    PayloadRootRef, PayloadRootsOutcome, PayloadStorageConfig, ReadSignalInboxRequest, Result,
+    RunId, SignalInboxRecord, SignalWorkflowOutcome, SignalWorkflowRequest, StartWorkflowOutcome,
     StartWorkflowRequest, TimeoutDueActivitiesOutcome, TimeoutDueActivitiesRequest, TimestampMs,
     WaitKind, WorkerId, WorkflowChangeMarkerKind, WorkflowChangeVersionRecord,
     WorkflowChangeVersionStatus, WorkflowChangeVersionsOutcome, WorkflowChangeVersionsRequest,
-    WorkflowId, WorkflowTaskClaim, WorkflowTaskCommit, WorkflowTaskReason, WorkflowType,
-    digest_bytes, event_payload_len, is_terminal,
+    WorkflowId, WorkflowTaskClaim, WorkflowTaskCommit, WorkflowTaskCommitBatch,
+    WorkflowTaskCommitBatchResult, WorkflowTaskReason, WorkflowType, digest_bytes,
+    event_payload_len, is_terminal,
 };
 use futures::future::{BoxFuture, ready};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -394,6 +396,659 @@ const ACTIVITY_CLAIM_SQL: &str = "
       and i.terminal = 0
     order by a.rowid asc";
 
+/// Transaction bodies shared by the scalar and batch provider methods. The
+/// caller owns the transaction, so an error leaves its writes to be rolled back.
+impl SqliteBackend {
+    /// Runs `body` in one write transaction and commits it unless it fails.
+    /// The commit is on disk when this returns.
+    fn write_transaction<T>(&self, body: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        run_write_transaction(&mut *self.connection()?, body)
+    }
+
+    /// Runs `body` like [`Self::write_transaction`], but leaves the sync to the
+    /// next durable commit, whose fsync covers every earlier WAL frame.
+    ///
+    /// A power loss before then forgets the transaction, so this is only for
+    /// workflow-task claims. A forgotten claim is one whose lease expired: the
+    /// task is claimable again, and every holder died with the host, because
+    /// WAL mode confines a database to one. Activity claims must be durable. A
+    /// forgotten one would let an activity run once more than its retry policy
+    /// allows.
+    fn claim_transaction<T>(&self, body: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.connection()?;
+        conn.execute_batch("pragma synchronous = normal")
+            .map_err(sqlite_error)?;
+        let result = run_write_transaction(&mut conn, body);
+        // Panicking here, or in `body`, poisons the mutex, so nothing can
+        // commit through a connection left at `normal`.
+        conn.execute_batch("pragma synchronous = full")
+            .expect("restore full synchronous mode");
+        result
+    }
+
+    fn claim_workflow_task_tx(
+        &self,
+        tx: &Transaction<'_>,
+        worker_id: &WorkerId,
+        opts: &ClaimWorkflowTaskOptions,
+    ) -> Result<Option<ClaimedWorkflowTask>> {
+        let now_ms = self.clock.now().0;
+        let mut stmt = tx
+            .prepare_cached(WORKFLOW_CLAIM_SQL)
+            .map_err(sqlite_error)?;
+        let rows = stmt
+            .query_map(
+                params![opts.namespace.0, opts.task_queue.0, now_ms],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, u32>(3)?,
+                        row.get::<_, u64>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .map_err(sqlite_error)?;
+
+        let mut selected = None;
+        for row in rows {
+            let (run_id, workflow_id, name, version, tail, reason) = row.map_err(sqlite_error)?;
+            let workflow_type = WorkflowType::new(name, version);
+            if opts
+                .registered_workflow_types
+                .iter()
+                .any(|registered| registered == &workflow_type)
+            {
+                selected = Some((
+                    RunId::new(run_id),
+                    WorkflowId::new(workflow_id),
+                    workflow_type,
+                    EventId(tail),
+                    reason_from_str(&reason)?,
+                ));
+                break;
+            }
+        }
+        drop(stmt);
+
+        let Some((run_id, workflow_id, workflow_type, tail, reason)) = selected else {
+            return Ok(None);
+        };
+        // The ready reason and visibility stay on the row while claimed so
+        // a reclaim after lease expiry hands out the same task a fresh
+        // claim would; commit, conflict, and release overwrite them.
+        let token = next_counter(tx, "claim")?;
+        tx.execute(
+            "update workflow_instances
+                 set workflow_claim_token = ?1, claim_lease_until_ms = ?2,
+                     claim_tail_event_id = current_event_id
+                 where run_id = ?3",
+            params![
+                token,
+                claim_lease_until_ms(TimestampMs(now_ms), opts.lease_duration),
+                run_id.0
+            ],
+        )
+        .map_err(sqlite_error)?;
+        Ok(Some(ClaimedWorkflowTask {
+            run_id: run_id.clone(),
+            workflow_id,
+            workflow_type,
+            claim: WorkflowTaskClaim {
+                run_id,
+                worker_id: worker_id.clone(),
+                token,
+            },
+            replay_target_event_id: tail,
+            reason,
+            prefetched_history: Vec::new(),
+        }))
+    }
+
+    fn commit_workflow_task_tx(
+        &self,
+        tx: &Transaction<'_>,
+        claim: WorkflowTaskClaim,
+        batch: WorkflowTaskCommit,
+    ) -> Result<EventId> {
+        let Some((
+            current_tail,
+            claim_token,
+            terminal,
+            namespace,
+            workflow_id,
+            ready_reason,
+            claim_tail_event_id,
+        )) = tx
+            .query_row(
+                "select current_event_id, workflow_claim_token, terminal, namespace,
+                            workflow_id, ready_reason, claim_tail_event_id
+                     from workflow_instances where run_id = ?1",
+                params![claim.run_id.0],
+                |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, Option<u64>>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<u64>>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sqlite_error)?
+        else {
+            return Err(Error::RunNotFound(claim.run_id));
+        };
+        if claim_token != Some(claim.token) {
+            return Err(Error::StaleLease);
+        }
+        // Facts that landed under this claim: the task never saw them, so
+        // their wake reason must survive the commit's wholesale rewrite of
+        // `ready_reason` below.
+        let unobserved_fact_reason = if claim_tail_event_id < Some(current_tail) {
+            ready_reason.as_deref().map(reason_from_str).transpose()?
+        } else {
+            None
+        };
+        if terminal && commit_has_workflow_visible_mutations(&batch) {
+            return Err(Error::TerminalWorkflow);
+        }
+        batch.validate_owner(&claim.run_id)?;
+
+        let config = self.payload_config.clone();
+        let append_events = normalize_history_events_for_storage(tx, &config, batch.append_events)?;
+        let schedule_activities =
+            normalize_activity_tasks_for_storage(tx, &config, batch.schedule_activities)?;
+        let schedule_activity_maps = batch
+            .schedule_activity_maps
+            .into_iter()
+            .map(|task| normalize_activity_map_task_for_storage(tx, &config, task))
+            .collect::<Result<Vec<_>>>()?;
+        let schedule_child_workflow_maps = batch
+            .schedule_child_workflow_maps
+            .into_iter()
+            .map(|task| normalize_child_workflow_map_task_for_storage(tx, &config, task))
+            .collect::<Result<Vec<_>>>()?;
+        let start_child_workflows = batch
+            .start_child_workflows
+            .into_iter()
+            .map(|message| normalize_child_start_message_for_storage(tx, &config, message))
+            .collect::<Result<Vec<_>>>()?;
+        let query_projection = batch
+            .query_projection
+            .map(|payload| normalize_payload_for_storage(tx, &config, payload))
+            .transpose()?;
+
+        let mut next_event_id = EventId(current_tail);
+        let mut became_terminal = false;
+        let mut terminal_event = None;
+        for event in append_events {
+            next_event_id = next_event_id.next();
+            became_terminal |= is_terminal(&event.data);
+            if is_terminal(&event.data) {
+                terminal_event = Some(event.data.clone());
+            }
+            insert_history_event(tx, &claim.run_id, next_event_id, event.data)?;
+        }
+        for task in schedule_activities {
+            let task_blob = rmp_serde::to_vec_named(&task)
+                .map_err(|err| Error::PayloadEncode(err.to_string()))?;
+            // `timeout_at_ms` is stamped by the claim: start-to-close is
+            // measured from the attempt's start.
+            tx.execute(
+                "insert into activity_tasks
+                     (activity_id, namespace, run_id, activity_name, task_queue, task,
+                      claim_token, completed, timeout_at_ms, heartbeat_deadline_at_ms)
+                     values (?1, ?2, ?3, ?4, ?5, ?6, null, 0, null, null)",
+                params![
+                    task.activity_id.0,
+                    namespace.as_str(),
+                    task.run_id.0,
+                    task.activity_name.0,
+                    task.task_queue.0,
+                    task_blob
+                ],
+            )
+            .map_err(sqlite_error)?;
+        }
+        let mut map_ready_reason = None;
+        // The query projection records the history point the workflow task
+        // itself observed, so it keeps the append loop's tail even when a
+        // map completed during this commit appends past it. Memory has no
+        // separate cursor to drift, so capturing this is what keeps the
+        // three providers stamping the same event id.
+        let projection_event_id = next_event_id;
+        let mut commit_tail_published = false;
+        for map_task in schedule_activity_maps {
+            insert_activity_map(tx, &config, namespace.as_str(), &map_task)?;
+            if let Some((state, map_namespace, task)) =
+                activity_map_state(tx, &map_task.map_command_id)?
+            {
+                publish_commit_tail_before_map_append(
+                    tx,
+                    &claim.run_id,
+                    next_event_id,
+                    &state,
+                    &mut commit_tail_published,
+                )?;
+                if let Some(event_id) = step_map(
+                    tx,
+                    &config,
+                    &state,
+                    &map_namespace,
+                    &MapTask::Activity(task),
+                    MapEvent::DescriptorCreated {
+                        parent_terminal: became_terminal,
+                    },
+                )? {
+                    next_event_id = event_id;
+                    map_ready_reason = Some(WorkflowTaskReason::ActivityMapCompleted);
+                }
+            }
+        }
+        for map_task in schedule_child_workflow_maps {
+            insert_child_workflow_map(tx, &config, namespace.as_str(), &map_task)?;
+            if let Some((state, map_namespace, task)) =
+                child_workflow_map_state(tx, &map_task.map_command_id)?
+            {
+                publish_commit_tail_before_map_append(
+                    tx,
+                    &claim.run_id,
+                    next_event_id,
+                    &state,
+                    &mut commit_tail_published,
+                )?;
+                if let Some(event_id) = step_map(
+                    tx,
+                    &config,
+                    &state,
+                    &map_namespace,
+                    &MapTask::ChildWorkflow(task),
+                    MapEvent::DescriptorCreated {
+                        parent_terminal: became_terminal,
+                    },
+                )? {
+                    next_event_id = event_id;
+                    map_ready_reason = Some(WorkflowTaskReason::ChildWorkflowMapCompleted);
+                }
+            }
+        }
+        for message in start_child_workflows {
+            insert_child_outbox(tx, namespace.as_str(), &message)?;
+        }
+        // Fenced to the claimed run, as in the memory provider.
+        for wait in batch.upsert_waits {
+            if wait.run_id != claim.run_id || wait.command_id.run_id != claim.run_id {
+                continue;
+            }
+            tx.execute(
+                "insert into active_waits
+                     (wait_id, run_id, command_seq, kind, wait_key, ready_at_ms)
+                     values (?1, ?2, ?3, ?4, ?5, ?6)
+                     on conflict(wait_id) do update set
+                        run_id = excluded.run_id,
+                        command_seq = excluded.command_seq,
+                        kind = excluded.kind,
+                        wait_key = excluded.wait_key,
+                        ready_at_ms = excluded.ready_at_ms
+                        where active_waits.run_id = excluded.run_id",
+                params![
+                    wait.wait_id.0,
+                    wait.run_id.0,
+                    wait.command_id.seq.0,
+                    wait_kind_to_str(&wait.kind),
+                    wait.key,
+                    wait.ready_at.map(|ready_at| ready_at.0),
+                ],
+            )
+            .map_err(sqlite_error)?;
+        }
+        for signal_id in batch.consume_signals {
+            tx.execute(
+                    "update signals set consumed = 1 where signal_id = ?1 and (namespace,workflow_id) = (select namespace,workflow_id from workflow_instances where run_id=?2)",
+                    params![signal_id.0, claim.run_id.0],
+                )
+                .map_err(sqlite_error)?;
+        }
+        for wait_id in batch.delete_waits {
+            tx.execute(
+                "delete from active_waits where wait_id = ?1 and run_id = ?2",
+                params![wait_id.0, claim.run_id.0],
+            )
+            .map_err(sqlite_error)?;
+        }
+        for command_id in batch.cancel_commands {
+            cancel_command_operational_state(tx, &config, &command_id)?;
+        }
+        if let Some(payload) = query_projection {
+            let payload_blob = rmp_serde::to_vec_named(&payload)
+                .map_err(|err| Error::PayloadEncode(err.to_string()))?;
+            tx.execute(
+                "insert into query_projections
+                     (namespace, workflow_id, run_id, event_id, payload)
+                     values (?1, ?2, ?3, ?4, ?5)
+                     on conflict(namespace, workflow_id) do update set
+                        run_id = excluded.run_id,
+                        event_id = excluded.event_id,
+                        payload = excluded.payload",
+                params![
+                    namespace.as_str(),
+                    workflow_id.as_str(),
+                    claim.run_id.0,
+                    projection_event_id.0,
+                    payload_blob
+                ],
+            )
+            .map_err(sqlite_error)?;
+        }
+        let terminal_after_commit = became_terminal || terminal;
+        if terminal_after_commit {
+            let cleanup = terminal_event
+                .as_ref()
+                .map(TerminalCleanup::for_terminal_event)
+                .unwrap_or(TerminalCleanup::Closed);
+            cleanup_run_operational_state(tx, &claim.run_id, cleanup)?;
+            if let Some(event @ HistoryEventData::WorkflowContinuedAsNew { .. }) =
+                terminal_event.clone()
+            {
+                cancel_children_for_parent(tx, &claim.run_id)?;
+                // Dispatch abandoned starts while their original parent is
+                // still addressable, without waking the closed generation.
+                tx.execute(
+                    "update workflow_instances set terminal=1 where run_id=?1",
+                    [&claim.run_id.0],
+                )
+                .map_err(sqlite_error)?;
+                dispatch_pending_child_starts(tx, &config, namespace.as_str(), usize::MAX)?;
+                continue_run_as_new(tx, &claim.run_id, event)?;
+                return Ok(next_event_id);
+            }
+            if let Some(event) = terminal_event {
+                handle_terminal_run(tx, &config, &claim.run_id, &event)?;
+            }
+        }
+        // SQLite applies child starts through the outbox, so no
+        // same-commit child reason exists; an empty map completed at
+        // descriptor creation is the one same-commit reason this provider
+        // can produce, and only the signal recheck can otherwise re-mark
+        // the run. This update rewrites `ready_reason` wholesale, so a
+        // reason `append_map_terminal_event` already wrote has to be
+        // carried through it rather than left to survive it.
+        let signal_ready = !terminal_after_commit
+            && signal_wait_ready(tx, &claim.run_id, &namespace, &workflow_id)?;
+        let ready_reason = post_commit_ready_reason(
+            terminal_after_commit,
+            map_ready_reason,
+            signal_ready,
+            unobserved_fact_reason,
+        )
+        .as_ref()
+        .map(reason_to_str);
+        tx.execute(
+            "update workflow_instances
+                 set current_event_id = ?1,
+                     workflow_claim_token = null,
+                     claim_tail_event_id = null,
+                     terminal = ?2,
+                     ready_reason = ?3,
+                     ready_at_ms = 0
+                 where run_id = ?4",
+            params![
+                next_event_id.0,
+                terminal_after_commit,
+                ready_reason,
+                claim.run_id.0
+            ],
+        )
+        .map_err(sqlite_error)?;
+        // The commit starts the children it requested and the map items it
+        // admitted before it commits, as the Postgres provider does; the
+        // returned tail predates their `ChildWorkflowStarted` events.
+        dispatch_pending_child_starts(tx, &config, namespace.as_str(), usize::MAX)?;
+        // The tail the caller learns includes what the dispatch appended,
+        // as it does on Postgres.
+        let new_tail_event_id: u64 = tx
+            .query_row(
+                "select current_event_id from workflow_instances where run_id = ?1",
+                params![claim.run_id.0],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error)?;
+        Ok(EventId(new_tail_event_id))
+    }
+
+    fn claim_activity_task_tx(
+        &self,
+        tx: &Transaction<'_>,
+        worker_id: &WorkerId,
+        opts: &ClaimActivityOptions,
+    ) -> Result<Option<ClaimedActivityTask>> {
+        let now = self.clock.now();
+        let mut stmt = tx
+            .prepare_cached(ACTIVITY_CLAIM_SQL)
+            .map_err(sqlite_error)?;
+        let rows = stmt
+            .query_map(params![opts.namespace.0, opts.task_queue.0, now.0], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(sqlite_error)?;
+        let mut selected = None;
+        for row in rows {
+            let (activity_id, activity_name, task_blob) = row.map_err(sqlite_error)?;
+            if opts
+                .registered_activity_names
+                .iter()
+                .any(|registered| registered.0 == activity_name)
+            {
+                let task: ActivityTask = rmp_serde::from_slice(&task_blob)
+                    .map_err(|err| Error::PayloadDecode(err.to_string()))?;
+                let task = hydrate_activity_task_from_storage(tx, &self.payload_config, task)?;
+                if let Some(map_item) = &task.map_item
+                    && activity_map_is_completed(tx, &map_item.map_command_id)?
+                {
+                    tx.execute(
+                        "update activity_tasks
+                                 set completed = 1,
+                                     heartbeat_deadline_at_ms = null,
+                                     implicit_heartbeat_ms = null
+                                 where activity_id = ?1",
+                        params![activity_id],
+                    )
+                    .map_err(sqlite_error)?;
+                    continue;
+                }
+                selected = Some((ActivityId(activity_id), task));
+                break;
+            }
+        }
+        drop(stmt);
+
+        let Some((activity_id, task)) = selected else {
+            return Ok(None);
+        };
+        let token = next_counter(tx, "claim")?;
+        // Start-to-close is measured from the claim, so the deadline is
+        // stamped here; tasks without explicit timeouts get the lease as
+        // an implicit heartbeat interval instead.
+        let implicit_heartbeat_ms = activity_claim_implicit_heartbeat_ms(
+            task.start_to_close_timeout,
+            task.heartbeat_timeout,
+            opts.lease_duration,
+        );
+        tx.execute(
+            "update activity_tasks
+                 set claim_token = ?1,
+                     timeout_at_ms = ?2,
+                     heartbeat_deadline_at_ms = ?3,
+                     implicit_heartbeat_ms = ?4
+                 where activity_id = ?5",
+            params![
+                token,
+                activity_timeout_at_ms_from(now, task.start_to_close_timeout),
+                activity_heartbeat_deadline_at_ms(
+                    now,
+                    task.heartbeat_timeout,
+                    implicit_heartbeat_ms
+                ),
+                implicit_heartbeat_ms,
+                activity_id.0
+            ],
+        )
+        .map_err(sqlite_error)?;
+        Ok(Some(ClaimedActivityTask {
+            task,
+            claim: ActivityTaskClaim {
+                activity_id,
+                worker_id: worker_id.clone(),
+                token,
+            },
+        }))
+    }
+
+    fn complete_activity_tx(
+        &self,
+        tx: &Transaction<'_>,
+        req: CompleteActivityRequest,
+    ) -> Result<CompleteActivityOutcome> {
+        let Some((task_blob, claim_token, completed)) = tx
+            .query_row(
+                "select task, claim_token, completed from activity_tasks where activity_id = ?1",
+                params![req.claim.activity_id.0],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Option<u64>>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sqlite_error)?
+        else {
+            missing_activity_outcome(tx, &req.claim.activity_id)?;
+            return Ok(CompleteActivityOutcome::AlreadyCompleted);
+        };
+        if completed {
+            return Ok(CompleteActivityOutcome::AlreadyCompleted);
+        }
+        if claim_token != Some(req.claim.token) {
+            return Err(Error::StaleLease);
+        }
+        let task: ActivityTask = rmp_serde::from_slice(&task_blob)
+            .map_err(|err| Error::PayloadDecode(err.to_string()))?;
+        let result = normalize_payload_for_storage(tx, &self.payload_config, req.result)?;
+        if let Some(map_item) = task.map_item.clone() {
+            let outcome = complete_map_item(
+                tx,
+                &self.payload_config,
+                task,
+                map_item,
+                result,
+                req.claim.activity_id.clone(),
+            )?;
+            return Ok(outcome);
+        }
+        let Some((tail, terminal)) = tx
+            .query_row(
+                "select current_event_id, terminal from workflow_instances where run_id = ?1",
+                params![task.run_id.0],
+                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()
+            .map_err(sqlite_error)?
+        else {
+            return Err(Error::RunNotFound(task.run_id));
+        };
+        if terminal {
+            return Err(Error::TerminalWorkflow);
+        }
+        let event_id = EventId(tail).next();
+        insert_history_event(
+            tx,
+            &task.run_id,
+            event_id,
+            HistoryEventData::ActivityCompleted(crate::ActivityCompleted {
+                command_id: task.command_id,
+                result,
+            }),
+        )?;
+        set_workflow_ready(
+            tx,
+            &task.run_id,
+            event_id,
+            WorkflowTaskReason::ActivityCompleted,
+        )?;
+        tx.execute(
+            "update activity_tasks
+                 set completed = 1,
+                     heartbeat_deadline_at_ms = null,
+                     implicit_heartbeat_ms = null
+                 where activity_id = ?1",
+            params![req.claim.activity_id.0],
+        )
+        .map_err(sqlite_error)?;
+        Ok(CompleteActivityOutcome::Completed { event_id })
+    }
+}
+
+fn run_write_transaction<T>(
+    conn: &mut Connection,
+    body: impl FnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sqlite_error)?;
+    let output = body(&tx)?;
+    tx.commit().map_err(sqlite_error)?;
+    Ok(output)
+}
+
+/// Claims up to `limit` tasks in the caller's transaction. A task that fails to
+/// claim ends the batch: the tasks before it are returned, and it fails the
+/// next call, where it is first.
+fn claim_batch<T>(
+    tx: &Transaction<'_>,
+    limit: usize,
+    mut claim: impl FnMut() -> Result<Option<T>>,
+) -> Result<Vec<T>> {
+    let mut claimed = Vec::new();
+    for _ in 0..limit {
+        match batch_item(tx, &mut claim)? {
+            Ok(Some(task)) => claimed.push(task),
+            Ok(None) => break,
+            Err(err) if claimed.is_empty() => return Err(err),
+            Err(_) => break,
+        }
+    }
+    Ok(claimed)
+}
+
+/// Runs one item of a batch inside the batch's transaction. A failed item rolls
+/// back alone and its error is the inner result. The outer error means the
+/// transaction itself is gone, as after a full disk, and nothing in the batch
+/// can commit.
+fn batch_item<T>(tx: &Transaction<'_>, item: impl FnOnce() -> Result<T>) -> Result<Result<T>> {
+    tx.execute_batch("savepoint batch_item")
+        .map_err(sqlite_error)?;
+    let result = item();
+    let end = if result.is_ok() {
+        "release batch_item"
+    } else {
+        "rollback to batch_item; release batch_item"
+    };
+    tx.execute_batch(end).map_err(sqlite_error)?;
+    Ok(result)
+}
+
 impl DurableBackend for SqliteBackend {
     fn payload_storage_config(&self) -> PayloadStorageConfig {
         self.payload_config.clone()
@@ -519,88 +1174,21 @@ impl DurableBackend for SqliteBackend {
         worker_id: WorkerId,
         opts: ClaimWorkflowTaskOptions,
     ) -> BoxFuture<'static, Result<Option<ClaimedWorkflowTask>>> {
-        let result = (|| {
-            let mut conn = self.connection()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_error)?;
-            let now_ms = self.clock.now().0;
-            let mut stmt = tx
-                .prepare_cached(WORKFLOW_CLAIM_SQL)
-                .map_err(sqlite_error)?;
-            let rows = stmt
-                .query_map(
-                    params![opts.namespace.0, opts.task_queue.0, now_ms],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, u32>(3)?,
-                            row.get::<_, u64>(4)?,
-                            row.get::<_, String>(5)?,
-                        ))
-                    },
-                )
-                .map_err(sqlite_error)?;
+        let result =
+            self.claim_transaction(|tx| self.claim_workflow_task_tx(tx, &worker_id, &opts));
+        Box::pin(ready(result))
+    }
 
-            let mut selected = None;
-            for row in rows {
-                let (run_id, workflow_id, name, version, tail, reason) =
-                    row.map_err(sqlite_error)?;
-                let workflow_type = WorkflowType::new(name, version);
-                if opts
-                    .registered_workflow_types
-                    .iter()
-                    .any(|registered| registered == &workflow_type)
-                {
-                    selected = Some((
-                        RunId::new(run_id),
-                        WorkflowId::new(workflow_id),
-                        workflow_type,
-                        EventId(tail),
-                        reason_from_str(&reason)?,
-                    ));
-                    break;
-                }
-            }
-            drop(stmt);
-
-            let Some((run_id, workflow_id, workflow_type, tail, reason)) = selected else {
-                tx.commit().map_err(sqlite_error)?;
-                return Ok(None);
-            };
-            // The ready reason and visibility stay on the row while claimed so
-            // a reclaim after lease expiry hands out the same task a fresh
-            // claim would; commit, conflict, and release overwrite them.
-            let token = next_counter(&tx, "claim")?;
-            tx.execute(
-                "update workflow_instances
-                 set workflow_claim_token = ?1, claim_lease_until_ms = ?2,
-                     claim_tail_event_id = current_event_id
-                 where run_id = ?3",
-                params![
-                    token,
-                    claim_lease_until_ms(TimestampMs(now_ms), opts.lease_duration),
-                    run_id.0
-                ],
-            )
-            .map_err(sqlite_error)?;
-            tx.commit().map_err(sqlite_error)?;
-            Ok(Some(ClaimedWorkflowTask {
-                run_id: run_id.clone(),
-                workflow_id,
-                workflow_type,
-                claim: WorkflowTaskClaim {
-                    run_id,
-                    worker_id,
-                    token,
-                },
-                replay_target_event_id: tail,
-                reason,
-                prefetched_history: Vec::new(),
-            }))
-        })();
+    fn claim_workflow_tasks(
+        &self,
+        worker_id: WorkerId,
+        opts: ClaimWorkflowTasksOptions,
+    ) -> BoxFuture<'static, Result<Vec<ClaimedWorkflowTask>>> {
+        let result = self.claim_transaction(|tx| {
+            claim_batch(tx, opts.limit, || {
+                self.claim_workflow_task_tx(tx, &worker_id, &opts.claim)
+            })
+        });
         Box::pin(ready(result))
     }
 
@@ -658,324 +1246,41 @@ impl DurableBackend for SqliteBackend {
         batch: WorkflowTaskCommit,
     ) -> BoxFuture<'static, Result<EventId>> {
         let published = published_by_commit(&batch);
-        let result = (|| {
-            let mut conn = self.connection()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_error)?;
-            let Some((
-                current_tail,
-                claim_token,
-                terminal,
-                namespace,
-                workflow_id,
-                ready_reason,
-                claim_tail_event_id,
-            )) = tx
-                .query_row(
-                    "select current_event_id, workflow_claim_token, terminal, namespace,
-                            workflow_id, ready_reason, claim_tail_event_id
-                     from workflow_instances where run_id = ?1",
-                    params![claim.run_id.0],
-                    |row| {
-                        Ok((
-                            row.get::<_, u64>(0)?,
-                            row.get::<_, Option<u64>>(1)?,
-                            row.get::<_, bool>(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get::<_, String>(4)?,
-                            row.get::<_, Option<String>>(5)?,
-                            row.get::<_, Option<u64>>(6)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(sqlite_error)?
-            else {
-                return Err(Error::RunNotFound(claim.run_id));
-            };
-            if claim_token != Some(claim.token) {
-                return Err(Error::StaleLease);
-            }
-            // Facts that landed under this claim: the task never saw them, so
-            // their wake reason must survive the commit's wholesale rewrite of
-            // `ready_reason` below.
-            let unobserved_fact_reason = if claim_tail_event_id < Some(current_tail) {
-                ready_reason.as_deref().map(reason_from_str).transpose()?
-            } else {
-                None
-            };
-            if terminal && commit_has_workflow_visible_mutations(&batch) {
-                return Err(Error::TerminalWorkflow);
-            }
-            batch.validate_owner(&claim.run_id)?;
-
-            let config = self.payload_config.clone();
-            let append_events =
-                normalize_history_events_for_storage(&tx, &config, batch.append_events)?;
-            let schedule_activities =
-                normalize_activity_tasks_for_storage(&tx, &config, batch.schedule_activities)?;
-            let schedule_activity_maps = batch
-                .schedule_activity_maps
-                .into_iter()
-                .map(|task| normalize_activity_map_task_for_storage(&tx, &config, task))
-                .collect::<Result<Vec<_>>>()?;
-            let schedule_child_workflow_maps = batch
-                .schedule_child_workflow_maps
-                .into_iter()
-                .map(|task| normalize_child_workflow_map_task_for_storage(&tx, &config, task))
-                .collect::<Result<Vec<_>>>()?;
-            let start_child_workflows = batch
-                .start_child_workflows
-                .into_iter()
-                .map(|message| normalize_child_start_message_for_storage(&tx, &config, message))
-                .collect::<Result<Vec<_>>>()?;
-            let query_projection = batch
-                .query_projection
-                .map(|payload| normalize_payload_for_storage(&tx, &config, payload))
-                .transpose()?;
-
-            let mut next_event_id = EventId(current_tail);
-            let mut became_terminal = false;
-            let mut terminal_event = None;
-            for event in append_events {
-                next_event_id = next_event_id.next();
-                became_terminal |= is_terminal(&event.data);
-                if is_terminal(&event.data) {
-                    terminal_event = Some(event.data.clone());
-                }
-                insert_history_event(&tx, &claim.run_id, next_event_id, event.data)?;
-            }
-            for task in schedule_activities {
-                let task_blob = rmp_serde::to_vec_named(&task)
-                    .map_err(|err| Error::PayloadEncode(err.to_string()))?;
-                // `timeout_at_ms` is stamped by the claim: start-to-close is
-                // measured from the attempt's start.
-                tx.execute(
-                    "insert into activity_tasks
-                     (activity_id, namespace, run_id, activity_name, task_queue, task,
-                      claim_token, completed, timeout_at_ms, heartbeat_deadline_at_ms)
-                     values (?1, ?2, ?3, ?4, ?5, ?6, null, 0, null, null)",
-                    params![
-                        task.activity_id.0,
-                        namespace.as_str(),
-                        task.run_id.0,
-                        task.activity_name.0,
-                        task.task_queue.0,
-                        task_blob
-                    ],
-                )
-                .map_err(sqlite_error)?;
-            }
-            let mut map_ready_reason = None;
-            // The query projection records the history point the workflow task
-            // itself observed, so it keeps the append loop's tail even when a
-            // map completed during this commit appends past it. Memory has no
-            // separate cursor to drift, so capturing this is what keeps the
-            // three providers stamping the same event id.
-            let projection_event_id = next_event_id;
-            let mut commit_tail_published = false;
-            for map_task in schedule_activity_maps {
-                insert_activity_map(&tx, &config, namespace.as_str(), &map_task)?;
-                if let Some((state, map_namespace, task)) =
-                    activity_map_state(&tx, &map_task.map_command_id)?
-                {
-                    publish_commit_tail_before_map_append(
-                        &tx,
-                        &claim.run_id,
-                        next_event_id,
-                        &state,
-                        &mut commit_tail_published,
-                    )?;
-                    if let Some(event_id) = step_map(
-                        &tx,
-                        &config,
-                        &state,
-                        &map_namespace,
-                        &MapTask::Activity(task),
-                        MapEvent::DescriptorCreated {
-                            parent_terminal: became_terminal,
-                        },
-                    )? {
-                        next_event_id = event_id;
-                        map_ready_reason = Some(WorkflowTaskReason::ActivityMapCompleted);
-                    }
-                }
-            }
-            for map_task in schedule_child_workflow_maps {
-                insert_child_workflow_map(&tx, &config, namespace.as_str(), &map_task)?;
-                if let Some((state, map_namespace, task)) =
-                    child_workflow_map_state(&tx, &map_task.map_command_id)?
-                {
-                    publish_commit_tail_before_map_append(
-                        &tx,
-                        &claim.run_id,
-                        next_event_id,
-                        &state,
-                        &mut commit_tail_published,
-                    )?;
-                    if let Some(event_id) = step_map(
-                        &tx,
-                        &config,
-                        &state,
-                        &map_namespace,
-                        &MapTask::ChildWorkflow(task),
-                        MapEvent::DescriptorCreated {
-                            parent_terminal: became_terminal,
-                        },
-                    )? {
-                        next_event_id = event_id;
-                        map_ready_reason = Some(WorkflowTaskReason::ChildWorkflowMapCompleted);
-                    }
-                }
-            }
-            for message in start_child_workflows {
-                insert_child_outbox(&tx, namespace.as_str(), &message)?;
-            }
-            // Fenced to the claimed run, as in the memory provider.
-            for wait in batch.upsert_waits {
-                if wait.run_id != claim.run_id || wait.command_id.run_id != claim.run_id {
-                    continue;
-                }
-                tx.execute(
-                    "insert into active_waits
-                     (wait_id, run_id, command_seq, kind, wait_key, ready_at_ms)
-                     values (?1, ?2, ?3, ?4, ?5, ?6)
-                     on conflict(wait_id) do update set
-                        run_id = excluded.run_id,
-                        command_seq = excluded.command_seq,
-                        kind = excluded.kind,
-                        wait_key = excluded.wait_key,
-                        ready_at_ms = excluded.ready_at_ms
-                        where active_waits.run_id = excluded.run_id",
-                    params![
-                        wait.wait_id.0,
-                        wait.run_id.0,
-                        wait.command_id.seq.0,
-                        wait_kind_to_str(&wait.kind),
-                        wait.key,
-                        wait.ready_at.map(|ready_at| ready_at.0),
-                    ],
-                )
-                .map_err(sqlite_error)?;
-            }
-            for signal_id in batch.consume_signals {
-                tx.execute(
-                    "update signals set consumed = 1 where signal_id = ?1 and (namespace,workflow_id) = (select namespace,workflow_id from workflow_instances where run_id=?2)",
-                    params![signal_id.0, claim.run_id.0],
-                )
-                .map_err(sqlite_error)?;
-            }
-            for wait_id in batch.delete_waits {
-                tx.execute(
-                    "delete from active_waits where wait_id = ?1 and run_id = ?2",
-                    params![wait_id.0, claim.run_id.0],
-                )
-                .map_err(sqlite_error)?;
-            }
-            for command_id in batch.cancel_commands {
-                cancel_command_operational_state(&tx, &config, &command_id)?;
-            }
-            if let Some(payload) = query_projection {
-                let payload_blob = rmp_serde::to_vec_named(&payload)
-                    .map_err(|err| Error::PayloadEncode(err.to_string()))?;
-                tx.execute(
-                    "insert into query_projections
-                     (namespace, workflow_id, run_id, event_id, payload)
-                     values (?1, ?2, ?3, ?4, ?5)
-                     on conflict(namespace, workflow_id) do update set
-                        run_id = excluded.run_id,
-                        event_id = excluded.event_id,
-                        payload = excluded.payload",
-                    params![
-                        namespace.as_str(),
-                        workflow_id.as_str(),
-                        claim.run_id.0,
-                        projection_event_id.0,
-                        payload_blob
-                    ],
-                )
-                .map_err(sqlite_error)?;
-            }
-            let terminal_after_commit = became_terminal || terminal;
-            if terminal_after_commit {
-                let cleanup = terminal_event
-                    .as_ref()
-                    .map(TerminalCleanup::for_terminal_event)
-                    .unwrap_or(TerminalCleanup::Closed);
-                cleanup_run_operational_state(&tx, &claim.run_id, cleanup)?;
-                if let Some(event @ HistoryEventData::WorkflowContinuedAsNew { .. }) =
-                    terminal_event.clone()
-                {
-                    cancel_children_for_parent(&tx, &claim.run_id)?;
-                    // Dispatch abandoned starts while their original parent is
-                    // still addressable, without waking the closed generation.
-                    tx.execute(
-                        "update workflow_instances set terminal=1 where run_id=?1",
-                        [&claim.run_id.0],
-                    )
-                    .map_err(sqlite_error)?;
-                    dispatch_pending_child_starts(&tx, &config, namespace.as_str(), usize::MAX)?;
-                    continue_run_as_new(&tx, &claim.run_id, event)?;
-                    tx.commit().map_err(sqlite_error)?;
-                    return Ok(next_event_id);
-                }
-                if let Some(event) = terminal_event {
-                    handle_terminal_run(&tx, &config, &claim.run_id, &event)?;
-                }
-            }
-            // SQLite applies child starts through the outbox, so no
-            // same-commit child reason exists; an empty map completed at
-            // descriptor creation is the one same-commit reason this provider
-            // can produce, and only the signal recheck can otherwise re-mark
-            // the run. This update rewrites `ready_reason` wholesale, so a
-            // reason `append_map_terminal_event` already wrote has to be
-            // carried through it rather than left to survive it.
-            let signal_ready = !terminal_after_commit
-                && signal_wait_ready(&tx, &claim.run_id, &namespace, &workflow_id)?;
-            let ready_reason = post_commit_ready_reason(
-                terminal_after_commit,
-                map_ready_reason,
-                signal_ready,
-                unobserved_fact_reason,
-            )
-            .as_ref()
-            .map(reason_to_str);
-            tx.execute(
-                "update workflow_instances
-                 set current_event_id = ?1,
-                     workflow_claim_token = null,
-                     claim_tail_event_id = null,
-                     terminal = ?2,
-                     ready_reason = ?3,
-                     ready_at_ms = 0
-                 where run_id = ?4",
-                params![
-                    next_event_id.0,
-                    terminal_after_commit,
-                    ready_reason,
-                    claim.run_id.0
-                ],
-            )
-            .map_err(sqlite_error)?;
-            // The commit starts the children it requested and the map items it
-            // admitted before it commits, as the Postgres provider does; the
-            // returned tail predates their `ChildWorkflowStarted` events.
-            dispatch_pending_child_starts(&tx, &config, namespace.as_str(), usize::MAX)?;
-            // The tail the caller learns includes what the dispatch appended,
-            // as it does on Postgres.
-            let new_tail_event_id: u64 = tx
-                .query_row(
-                    "select current_event_id from workflow_instances where run_id = ?1",
-                    params![claim.run_id.0],
-                    |row| row.get(0),
-                )
-                .map_err(sqlite_error)?;
-            tx.commit().map_err(sqlite_error)?;
-            Ok(EventId(new_tail_event_id))
-        })();
+        let result = self.write_transaction(|tx| self.commit_workflow_task_tx(tx, claim, batch));
         if result.is_ok() {
             self.work.publish(published);
+        }
+        Box::pin(ready(result))
+    }
+
+    fn commit_workflow_tasks(
+        &self,
+        batch: WorkflowTaskCommitBatch,
+    ) -> BoxFuture<'static, Result<Vec<WorkflowTaskCommitBatchResult>>> {
+        let published = batch
+            .commits
+            .iter()
+            .map(|item| published_by_commit(&item.commit))
+            .collect::<Vec<_>>();
+        let result = self.write_transaction(|tx| {
+            batch
+                .commits
+                .into_iter()
+                .map(|item| {
+                    let claim = item.claim;
+                    let result = batch_item(tx, || {
+                        self.commit_workflow_task_tx(tx, claim.clone(), item.commit)
+                    })?;
+                    Ok(WorkflowTaskCommitBatchResult { claim, result })
+                })
+                .collect::<Result<Vec<_>>>()
+        });
+        if let Ok(results) = &result {
+            for (item, published) in results.iter().zip(published) {
+                if item.result.is_ok() {
+                    self.work.publish(published);
+                }
+            }
         }
         Box::pin(ready(result))
     }
@@ -1338,98 +1643,21 @@ impl DurableBackend for SqliteBackend {
         worker_id: WorkerId,
         opts: ClaimActivityOptions,
     ) -> BoxFuture<'static, Result<Option<ClaimedActivityTask>>> {
-        let result = (|| {
-            let mut conn = self.connection()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_error)?;
-            let now = self.clock.now();
-            let mut stmt = tx
-                .prepare_cached(ACTIVITY_CLAIM_SQL)
-                .map_err(sqlite_error)?;
-            let rows = stmt
-                .query_map(params![opts.namespace.0, opts.task_queue.0, now.0], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                    ))
-                })
-                .map_err(sqlite_error)?;
-            let mut selected = None;
-            for row in rows {
-                let (activity_id, activity_name, task_blob) = row.map_err(sqlite_error)?;
-                if opts
-                    .registered_activity_names
-                    .iter()
-                    .any(|registered| registered.0 == activity_name)
-                {
-                    let task: ActivityTask = rmp_serde::from_slice(&task_blob)
-                        .map_err(|err| Error::PayloadDecode(err.to_string()))?;
-                    let task = hydrate_activity_task_from_storage(&tx, &self.payload_config, task)?;
-                    if let Some(map_item) = &task.map_item
-                        && activity_map_is_completed(&tx, &map_item.map_command_id)?
-                    {
-                        tx.execute(
-                            "update activity_tasks
-                                 set completed = 1,
-                                     heartbeat_deadline_at_ms = null,
-                                     implicit_heartbeat_ms = null
-                                 where activity_id = ?1",
-                            params![activity_id],
-                        )
-                        .map_err(sqlite_error)?;
-                        continue;
-                    }
-                    selected = Some((ActivityId(activity_id), task));
-                    break;
-                }
-            }
-            drop(stmt);
+        let result =
+            self.write_transaction(|tx| self.claim_activity_task_tx(tx, &worker_id, &opts));
+        Box::pin(ready(result))
+    }
 
-            let Some((activity_id, task)) = selected else {
-                tx.commit().map_err(sqlite_error)?;
-                return Ok(None);
-            };
-            let token = next_counter(&tx, "claim")?;
-            // Start-to-close is measured from the claim, so the deadline is
-            // stamped here; tasks without explicit timeouts get the lease as
-            // an implicit heartbeat interval instead.
-            let implicit_heartbeat_ms = activity_claim_implicit_heartbeat_ms(
-                task.start_to_close_timeout,
-                task.heartbeat_timeout,
-                opts.lease_duration,
-            );
-            tx.execute(
-                "update activity_tasks
-                 set claim_token = ?1,
-                     timeout_at_ms = ?2,
-                     heartbeat_deadline_at_ms = ?3,
-                     implicit_heartbeat_ms = ?4
-                 where activity_id = ?5",
-                params![
-                    token,
-                    activity_timeout_at_ms_from(now, task.start_to_close_timeout),
-                    activity_heartbeat_deadline_at_ms(
-                        now,
-                        task.heartbeat_timeout,
-                        implicit_heartbeat_ms
-                    ),
-                    implicit_heartbeat_ms,
-                    activity_id.0
-                ],
-            )
-            .map_err(sqlite_error)?;
-            tx.commit().map_err(sqlite_error)?;
-            Ok(Some(ClaimedActivityTask {
-                task,
-                claim: ActivityTaskClaim {
-                    activity_id,
-                    worker_id,
-                    token,
-                },
-            }))
-        })();
+    fn claim_activity_tasks(
+        &self,
+        worker_id: WorkerId,
+        opts: ClaimActivityTasksOptions,
+    ) -> BoxFuture<'static, Result<Vec<ClaimedActivityTask>>> {
+        let result = self.write_transaction(|tx| {
+            claim_batch(tx, opts.limit, || {
+                self.claim_activity_task_tx(tx, &worker_id, &opts.claim)
+            })
+        });
         Box::pin(ready(result))
     }
 
@@ -1498,94 +1726,25 @@ impl DurableBackend for SqliteBackend {
         &self,
         req: CompleteActivityRequest,
     ) -> BoxFuture<'static, Result<CompleteActivityOutcome>> {
-        let result = (|| {
-            let mut conn = self.connection()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_error)?;
-            let Some((task_blob, claim_token, completed)) = tx
-                .query_row(
-                    "select task, claim_token, completed from activity_tasks where activity_id = ?1",
-                    params![req.claim.activity_id.0],
-                    |row| {
-                        Ok((
-                            row.get::<_, Vec<u8>>(0)?,
-                            row.get::<_, Option<u64>>(1)?,
-                            row.get::<_, bool>(2)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(sqlite_error)?
-            else {
-                missing_activity_outcome(&tx, &req.claim.activity_id)?;
-                tx.commit().map_err(sqlite_error)?;
-                return Ok(CompleteActivityOutcome::AlreadyCompleted);
-            };
-            if completed {
-                tx.commit().map_err(sqlite_error)?;
-                return Ok(CompleteActivityOutcome::AlreadyCompleted);
-            }
-            if claim_token != Some(req.claim.token) {
-                return Err(Error::StaleLease);
-            }
-            let task: ActivityTask = rmp_serde::from_slice(&task_blob)
-                .map_err(|err| Error::PayloadDecode(err.to_string()))?;
-            let result = normalize_payload_for_storage(&tx, &self.payload_config, req.result)?;
-            if let Some(map_item) = task.map_item.clone() {
-                let outcome = complete_map_item(
-                    &tx,
-                    &self.payload_config,
-                    task,
-                    map_item,
-                    result,
-                    req.claim.activity_id.clone(),
-                )?;
-                tx.commit().map_err(sqlite_error)?;
-                return Ok(outcome);
-            }
-            let Some((tail, terminal)) = tx
-                .query_row(
-                    "select current_event_id, terminal from workflow_instances where run_id = ?1",
-                    params![task.run_id.0],
-                    |row| Ok((row.get::<_, u64>(0)?, row.get::<_, bool>(1)?)),
-                )
-                .optional()
-                .map_err(sqlite_error)?
-            else {
-                return Err(Error::RunNotFound(task.run_id));
-            };
-            if terminal {
-                return Err(Error::TerminalWorkflow);
-            }
-            let event_id = EventId(tail).next();
-            insert_history_event(
-                &tx,
-                &task.run_id,
-                event_id,
-                HistoryEventData::ActivityCompleted(crate::ActivityCompleted {
-                    command_id: task.command_id,
-                    result,
-                }),
-            )?;
-            set_workflow_ready(
-                &tx,
-                &task.run_id,
-                event_id,
-                WorkflowTaskReason::ActivityCompleted,
-            )?;
-            tx.execute(
-                "update activity_tasks
-                 set completed = 1,
-                     heartbeat_deadline_at_ms = null,
-                     implicit_heartbeat_ms = null
-                 where activity_id = ?1",
-                params![req.claim.activity_id.0],
-            )
-            .map_err(sqlite_error)?;
-            tx.commit().map_err(sqlite_error)?;
-            Ok(CompleteActivityOutcome::Completed { event_id })
-        })();
+        let result = self.write_transaction(|tx| self.complete_activity_tx(tx, req));
+        self.work.publish_outcome(&result);
+        Box::pin(ready(result))
+    }
+
+    fn complete_activity_tasks(
+        &self,
+        req: CompleteActivityTasksRequest,
+    ) -> BoxFuture<'static, Result<Vec<CompleteActivityTaskBatchResult>>> {
+        let result = self.write_transaction(|tx| {
+            req.completions
+                .into_iter()
+                .map(|completion| {
+                    let claim = completion.claim.clone();
+                    let result = batch_item(tx, || self.complete_activity_tx(tx, completion))?;
+                    Ok(CompleteActivityTaskBatchResult { claim, result })
+                })
+                .collect::<Result<Vec<_>>>()
+        });
         self.work.publish_outcome(&result);
         Box::pin(ready(result))
     }
@@ -5588,6 +5747,71 @@ mod tests {
             .query_row("pragma busy_timeout", [], |row| row.get(0))
             .unwrap();
         assert_eq!(timeout_ms, DEFAULT_BUSY_TIMEOUT.as_millis() as u64);
+    }
+
+    #[test]
+    fn a_claim_batch_returns_the_tasks_before_a_broken_one() {
+        futures::executor::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = SqliteBackend::open(dir.path().join("broken-claim.sqlite3")).unwrap();
+            for i in 0..3 {
+                backend
+                    .start_workflow(StartWorkflowRequest {
+                        namespace: Namespace::default(),
+                        workflow_id: WorkflowId::new(format!("wf/broken-{i}")),
+                        workflow_type: WorkflowType::new("test.broken", 1),
+                        task_queue: crate::TaskQueue::new("broken"),
+                        input: crate::encode_payload(&()).unwrap(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            let set_reason = |reason: &str| {
+                backend
+                    .connection()
+                    .unwrap()
+                    .execute(
+                        "update workflow_instances set ready_reason = ?1
+                         where workflow_id = 'wf/broken-1'",
+                        [reason],
+                    )
+                    .unwrap();
+            };
+            let claim = || async {
+                let opts = ClaimWorkflowTasksOptions {
+                    claim: ClaimWorkflowTaskOptions {
+                        namespace: Namespace::default(),
+                        task_queue: crate::TaskQueue::new("broken"),
+                        registered_workflow_types: vec![WorkflowType::new("test.broken", 1)],
+                        lease_duration: Duration::from_secs(30),
+                        shard_filter: None,
+                    },
+                    limit: 3,
+                };
+                let claimed = backend
+                    .claim_workflow_tasks(WorkerId::new("broken"), opts)
+                    .await?;
+                Ok::<_, Error>(
+                    claimed
+                        .into_iter()
+                        .map(|task| task.workflow_id.0)
+                        .collect::<Vec<_>>(),
+                )
+            };
+            set_reason("Unreadable");
+            assert_eq!(claim().await.unwrap(), ["wf/broken-0"]);
+            claim().await.unwrap_err();
+            set_reason(reason_to_str(&WorkflowTaskReason::WorkflowStarted));
+            assert_eq!(claim().await.unwrap(), ["wf/broken-1", "wf/broken-2"]);
+
+            // The error paths restore full sync with the rest.
+            let synchronous: u8 = backend
+                .connection()
+                .unwrap()
+                .query_row("pragma synchronous", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 2);
+        });
     }
 
     /// Row 6G's upgrade half: a database written before empty input manifests

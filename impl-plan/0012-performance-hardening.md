@@ -140,10 +140,12 @@ Implemented:
   shape, where the shared SQLite connection avoids multi-worker mutex/cache
   churn. The accepted index experiment measured a 3-run median of 215.63
   processing workflows/sec and 1,725.01 processing mixed-actions/sec.
-- A measured SQLite follow-up kept only queue indexes. A combined maintenance
-  transaction improved maintenance p95 but regressed 4-worker throughput beyond
-  the gate, and SQLite batch claim overrides improved activity-claim p95 but
-  regressed both 4-worker and 1-worker throughput, so both were dropped.
+- [SQLite batches and fsyncs](evidence/0012-sqlite-batches.md) cover batch
+  claims, commits and completions that share one transaction, at widths 1 and 32
+  with one and four workers. Fsync counts are asserted per operation, and
+  restarts from a WAL cut at every frame check batch atomicity. Maintenance runs
+  one transaction per operation: combining them improved its p95 but took
+  4-worker throughput below the gate.
 - [Queue depth and worker batching measurements](evidence/0012-worker-throughput.md)
   cover SQLite claim and cleanup indexes at 1,000 and 10,000 workflows, the
   first claim on a new connection, and Postgres prefetch at fixed concurrency.
