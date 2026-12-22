@@ -1808,6 +1808,12 @@ pub struct ClaimActivityOptions {
 
 The provider should match both queue and registered type/name. If no matching task exists, it returns `Ok(None)`. A task for an unregistered type must remain claimable by another worker that advertises the matching capability.
 
+An activity claim must be durable before the provider returns it, because it
+starts an attempt that counts against the activity's retry policy. A provider may
+lose a workflow-task claim to a power failure if every holder fails with it. The
+task then becomes claimable again, as after a lease expiry. A later durable
+commit must never reach the disk without the claims committed before it.
+
 Batch claim and batch commit methods are a provider-neutral optimization
 surface. Memory may implement them by looping over the one-at-a-time methods.
 SQLite runs each batch in one transaction, so a batch costs one fsync, with a

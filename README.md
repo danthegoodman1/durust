@@ -218,7 +218,7 @@ throughput knobs:
 
 On SQLite, a claim, commit or completion batch costs one fsync whatever its size,
 so these limits set the throughput ceiling. A worker with every limit at 32
-[drained 64 workflows](impl-plan/evidence/0012-sqlite-batches.md) about 15 times
+[drained 64 workflows](impl-plan/evidence/0012-sqlite-batches.md) about 14 times
 faster than one at the defaults.
 
 Size Postgres batches against the connections available to all workers sharing
@@ -950,6 +950,10 @@ SQLite provider for local development and conformance (`sqlite` feature, default
 Postgres provider (`postgres` feature)
 S3-compatible payload blob store (`s3` feature)
 ```
+
+SQLite syncs history, commits, activity claims and completions to disk before
+each call returns. A workflow claim reaches the disk with the next commit. If the
+power fails first, the task is claimable again, as if its lease had expired.
 
 The memory provider prioritizes correctness, provider conformance, and simple
 transaction boundaries. Its performance gates keep development and simulation

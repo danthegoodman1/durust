@@ -319,7 +319,7 @@ async fn history_len(backend: &SqliteBackend, run_id: &RunId) -> usize {
 }
 
 #[test]
-fn a_batch_costs_one_sync() {
+fn a_batch_costs_one_sync_and_a_workflow_claim_defers_its_own() {
     block_on(async {
         let db = Database::open();
         let backend = &db.backend;
@@ -330,19 +330,19 @@ fn a_batch_costs_one_sync() {
         }
 
         let (syncs, mut claimed) = db.syncs(|| claim_workflows(backend, 7)).await;
-        assert_eq!((syncs, claimed.len()), (1, 7), "workflow claim batch");
+        assert_eq!((syncs, claimed.len()), (0, 7), "workflow claim batch");
         let (syncs, single) = db
             .syncs(|| backend.claim_workflow_task(worker.clone(), workflow_claim()))
             .await;
         claimed.push(single.unwrap().expect("workflow task"));
-        assert_eq!(syncs, 1, "workflow claim");
+        assert_eq!(syncs, 0, "workflow claim");
 
         let single = schedule_activity(claimed.pop().unwrap());
         let (syncs, result) = db
             .syncs(|| backend.commit_workflow_task(single.claim, single.commit))
             .await;
         result.unwrap();
-        assert_eq!(syncs, 1, "commit");
+        assert_eq!(syncs, 1, "a commit syncs even straight after a claim");
         let (syncs, ()) = db.syncs(|| commit_batch(backend, claimed)).await;
         assert_eq!(syncs, 1, "commit batch");
 
@@ -369,6 +369,57 @@ fn a_batch_costs_one_sync() {
 
         let (syncs, claimed) = db.syncs(|| claim_activities(backend, 8)).await;
         assert_eq!((syncs, claimed.len()), (0, 0), "empty claim");
+    });
+}
+
+#[test]
+fn a_workflow_claim_lost_to_power_failure_is_claimable_again() {
+    block_on(async {
+        let db = Database::open();
+        let run_id = start(&db.backend, "wf/lost-claim").await;
+        let synced = synced_wal::of(&db.wal).len;
+        assert_eq!(synced, db.wal_len(), "the start is on disk");
+        let claimed = claim_workflows(&db.backend, 1).await;
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(synced_wal::of(&db.wal).len, synced);
+        assert!(db.wal_len() > synced);
+
+        let mut lost = 0;
+        for (kept, zeroed) in db.power_losses(synced, db.wal_len()) {
+            let restarted = db.after_power_loss(kept, zeroed);
+            assert_eq!(history_len(&restarted.backend, &run_id).await, 1);
+            let reclaimed = claim_workflows(&restarted.backend, 1).await;
+            assert_eq!(
+                reclaimed.is_empty(),
+                restarted.intact,
+                "cut at {kept}, zeroed {zeroed}"
+            );
+            if !restarted.intact {
+                lost += 1;
+                commit_batch(&restarted.backend, reclaimed).await;
+                assert_eq!(history_len(&restarted.backend, &run_id).await, 2);
+            }
+        }
+        assert!(lost > 0);
+    });
+}
+
+#[test]
+fn a_durable_commit_carries_earlier_claims_to_disk() {
+    block_on(async {
+        let db = Database::open();
+        let first = start(&db.backend, "wf/claimed").await;
+        let second = start(&db.backend, "wf/committed").await;
+        let mut claimed = claim_workflows(&db.backend, 2).await;
+        commit_batch(&db.backend, vec![claimed.pop().unwrap()]).await;
+        let synced = synced_wal::of(&db.wal).len;
+        assert_eq!(synced, db.wal_len());
+
+        let restarted = db.after_power_loss(synced, false);
+        assert_eq!(history_len(&restarted.backend, &second).await, 2);
+        assert!(claim_workflows(&restarted.backend, 2).await.is_empty());
+        commit_batch(&restarted.backend, claimed).await;
+        assert_eq!(history_len(&restarted.backend, &first).await, 2);
     });
 }
 

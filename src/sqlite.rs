@@ -405,6 +405,27 @@ impl SqliteBackend {
         run_write_transaction(&mut *self.connection()?, body)
     }
 
+    /// Runs `body` like [`Self::write_transaction`], but leaves the sync to the
+    /// next durable commit, whose fsync covers every earlier WAL frame.
+    ///
+    /// A power loss before then forgets the transaction, so this is only for
+    /// workflow-task claims. A forgotten claim is one whose lease expired: the
+    /// task is claimable again, and every holder died with the host, because
+    /// WAL mode confines a database to one. Activity claims must be durable. A
+    /// forgotten one would let an activity run once more than its retry policy
+    /// allows.
+    fn claim_transaction<T>(&self, body: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.connection()?;
+        conn.execute_batch("pragma synchronous = normal")
+            .map_err(sqlite_error)?;
+        let result = run_write_transaction(&mut conn, body);
+        // Panicking here, or in `body`, poisons the mutex, so nothing can
+        // commit through a connection left at `normal`.
+        conn.execute_batch("pragma synchronous = full")
+            .expect("restore full synchronous mode");
+        result
+    }
+
     fn claim_workflow_task_tx(
         &self,
         tx: &Transaction<'_>,
@@ -1154,7 +1175,7 @@ impl DurableBackend for SqliteBackend {
         opts: ClaimWorkflowTaskOptions,
     ) -> BoxFuture<'static, Result<Option<ClaimedWorkflowTask>>> {
         let result =
-            self.write_transaction(|tx| self.claim_workflow_task_tx(tx, &worker_id, &opts));
+            self.claim_transaction(|tx| self.claim_workflow_task_tx(tx, &worker_id, &opts));
         Box::pin(ready(result))
     }
 
@@ -1163,7 +1184,7 @@ impl DurableBackend for SqliteBackend {
         worker_id: WorkerId,
         opts: ClaimWorkflowTasksOptions,
     ) -> BoxFuture<'static, Result<Vec<ClaimedWorkflowTask>>> {
-        let result = self.write_transaction(|tx| {
+        let result = self.claim_transaction(|tx| {
             claim_batch(tx, opts.limit, || {
                 self.claim_workflow_task_tx(tx, &worker_id, &opts.claim)
             })
@@ -5782,6 +5803,14 @@ mod tests {
             claim().await.unwrap_err();
             set_reason(reason_to_str(&WorkflowTaskReason::WorkflowStarted));
             assert_eq!(claim().await.unwrap(), ["wf/broken-1", "wf/broken-2"]);
+
+            // The error paths restore full sync with the rest.
+            let synchronous: u8 = backend
+                .connection()
+                .unwrap()
+                .query_row("pragma synchronous", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 2);
         });
     }
 
