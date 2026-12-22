@@ -7,15 +7,16 @@ use crate::map_pages::{self, Output, Page, Refill};
 use crate::payload::ManifestKind;
 use crate::provider_util::hydrate;
 use crate::provider_util::{
-    ActivityFailureDecision, TerminalCleanup, activity_claim_implicit_heartbeat_ms,
-    activity_failure_decision, activity_heartbeat_deadline_at_ms, activity_timeout_at_ms_from,
-    activity_timeout_attribution, activity_timeout_decision, child_terminal_event_data_and_reason,
+    ActivityFailureDecision, Published, TerminalCleanup, WorkSignal,
+    activity_claim_implicit_heartbeat_ms, activity_failure_decision,
+    activity_heartbeat_deadline_at_ms, activity_timeout_at_ms_from, activity_timeout_attribution,
+    activity_timeout_decision, child_terminal_event_data_and_reason,
     child_terminal_map_item_outcome, claim_lease_until_ms, codec_from_str, codec_to_str,
     commit_has_workflow_visible_mutations, compression_from_str, compression_to_str,
     decode_encryption_metadata, encode_encryption_metadata, event_type_to_str,
     marker_kind_from_str, marker_kind_to_str, parent_close_policy_to_str, payload_gc_cutoff_ms,
-    post_commit_ready_reason, ready_at_ms_for_delay, reason_from_str, reason_to_str,
-    retry_visible_at_ms, timeout_message, unix_epoch_millis, wait_kind_to_str,
+    post_commit_ready_reason, published_by_commit, ready_at_ms_for_delay, reason_from_str,
+    reason_to_str, retry_visible_at_ms, timeout_message, unix_epoch_millis, wait_kind_to_str,
 };
 use crate::{
     ActivityFailed, ActivityId, ActivityMapInputManifest, ActivityMapInputPage, ActivityMapItem,
@@ -54,6 +55,7 @@ pub struct SqliteBackend {
     /// Read for every lease, deadline, and `current_time`; blob and marker
     /// index timestamps stay on the wall clock.
     clock: crate::ProviderClock,
+    work: WorkSignal,
 }
 
 impl fmt::Debug for SqliteBackend {
@@ -91,6 +93,7 @@ impl SqliteBackend {
             payload_config,
             conn: Arc::new(Mutex::new(conn)),
             clock,
+            work: WorkSignal::default(),
         };
         backend.repair_stalled_empty_maps()?;
         Ok(backend)
@@ -447,6 +450,7 @@ impl DurableBackend for SqliteBackend {
             tx.commit().map_err(sqlite_error)?;
             Ok(StartWorkflowOutcome::Started { run_id })
         })();
+        self.work.publish_outcome(&result);
         Box::pin(ready(result))
     }
 
@@ -502,6 +506,7 @@ impl DurableBackend for SqliteBackend {
             tx.commit().map_err(sqlite_error)?;
             Ok(CancelWorkflowOutcome::Cancelled { run_id, event_id })
         })();
+        self.work.publish_outcome(&result);
         Box::pin(ready(result))
     }
 
@@ -652,6 +657,7 @@ impl DurableBackend for SqliteBackend {
         claim: WorkflowTaskClaim,
         batch: WorkflowTaskCommit,
     ) -> BoxFuture<'static, Result<EventId>> {
+        let published = published_by_commit(&batch);
         let result = (|| {
             let mut conn = self.connection()?;
             let tx = conn
@@ -968,6 +974,9 @@ impl DurableBackend for SqliteBackend {
             tx.commit().map_err(sqlite_error)?;
             Ok(EventId(new_tail_event_id))
         })();
+        if result.is_ok() {
+            self.work.publish(published);
+        }
         Box::pin(ready(result))
     }
 
@@ -1011,7 +1020,19 @@ impl DurableBackend for SqliteBackend {
             .map_err(sqlite_error)?;
             tx.commit().map_err(sqlite_error)
         })();
+        // A delayed release is claimable only once its backoff passes.
+        if result.is_ok() && release.delay.is_zero() {
+            self.work.publish(Published::Workflow);
+        }
         Box::pin(ready(result))
+    }
+
+    fn wait_for_ready(&self, req: crate::WaitForReadyRequest) -> BoxFuture<'static, Result<()>> {
+        let work = self.work.clone();
+        Box::pin(async move {
+            work.wait(req).await;
+            Ok(())
+        })
     }
 
     fn signal_workflow(
@@ -1088,6 +1109,7 @@ impl DurableBackend for SqliteBackend {
             tx.commit().map_err(sqlite_error)?;
             Ok(SignalWorkflowOutcome::Accepted)
         })();
+        self.work.publish_outcome(&result);
         Box::pin(ready(result))
     }
 
@@ -1249,6 +1271,7 @@ impl DurableBackend for SqliteBackend {
             tx.commit().map_err(sqlite_error)?;
             Ok(FireDueTimersOutcome { fired })
         })();
+        self.work.publish_outcome(&result);
         Box::pin(ready(result))
     }
 
@@ -1306,6 +1329,7 @@ impl DurableBackend for SqliteBackend {
             tx.commit().map_err(sqlite_error)?;
             Ok(TimeoutDueActivitiesOutcome { timed_out })
         })();
+        self.work.publish_outcome(&result);
         Box::pin(ready(result))
     }
 
@@ -1562,6 +1586,7 @@ impl DurableBackend for SqliteBackend {
             tx.commit().map_err(sqlite_error)?;
             Ok(CompleteActivityOutcome::Completed { event_id })
         })();
+        self.work.publish_outcome(&result);
         Box::pin(ready(result))
     }
 
@@ -1713,6 +1738,7 @@ impl DurableBackend for SqliteBackend {
             tx.commit().map_err(sqlite_error)?;
             Ok(FailActivityOutcome::Failed { event_id })
         })();
+        self.work.publish_outcome(&result);
         Box::pin(ready(result))
     }
 
@@ -1734,6 +1760,7 @@ impl DurableBackend for SqliteBackend {
             tx.commit().map_err(sqlite_error)?;
             Ok(DispatchChildWorkflowStartsOutcome { dispatched })
         })();
+        self.work.publish_outcome(&result);
         Box::pin(ready(result))
     }
 

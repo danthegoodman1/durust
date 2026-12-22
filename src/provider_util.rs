@@ -5,14 +5,163 @@
 
 use crate::{
     ActivityId, ActivityTask, ChildWorkflowMapItemOutcome, CommandId, HistoryEventData, RunId,
-    TimestampMs, WorkflowTaskCommit, WorkflowTaskReason,
+    TimestampMs, WaitForReadyRequest, WorkflowTaskCommit, WorkflowTaskReason,
 };
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 use crate::{
     CodecId, CompressionId, EncryptionMetadata, Error, HistoryEventType, ParentClosePolicy, Result,
     WaitKind, WorkflowChangeMarkerKind,
 };
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Which claims a publication may satisfy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Published {
+    Workflow,
+    Both,
+}
+
+/// Wakes `DurableBackend::wait_for_ready` callers when a provider handle
+/// publishes work. Clones of one handle share the signal; a separately opened
+/// handle, in this process or another, has its own and is found by polling.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WorkSignal {
+    workflow: Arc<tokio::sync::Notify>,
+    activity: Arc<tokio::sync::Notify>,
+}
+
+impl WorkSignal {
+    /// Call after the mutation commits, so a woken caller's claim can see it.
+    pub(crate) fn publish(&self, published: Published) {
+        self.workflow.notify_waiters();
+        if published == Published::Both {
+            self.activity.notify_waiters();
+        }
+    }
+
+    /// Publishes what a committed outcome may have made claimable.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    pub(crate) fn publish_outcome<T: PublishesWork>(&self, result: &Result<T>) {
+        if let Some(published) = result.as_ref().ok().and_then(T::published) {
+            self.publish(published);
+        }
+    }
+
+    /// Resolves at the next publication the caller can claim, or after
+    /// `max_wait`. The sleep bounds the delay for work published between the
+    /// caller's last claim and this registration.
+    pub(crate) async fn wait(self, req: WaitForReadyRequest) {
+        async fn published(notify: &tokio::sync::Notify, claims: bool) {
+            if claims {
+                notify.notified().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        }
+        let workflow = std::pin::pin!(published(&self.workflow, req.workflow_task_queue.is_some()));
+        let activity = std::pin::pin!(published(&self.activity, req.activity_task_queue.is_some()));
+        let sleep = std::pin::pin!(tokio::time::sleep(req.max_wait));
+        futures::future::select(futures::future::select(workflow, activity), sleep).await;
+    }
+}
+
+/// What a workflow task commit publishes. Any commit can leave a run ready: its
+/// own, a parent, or a child.
+pub(crate) fn published_by_commit(commit: &WorkflowTaskCommit) -> Published {
+    if commit.schedule_activities.is_empty() && commit.schedule_activity_maps.is_empty() {
+        Published::Workflow
+    } else {
+        Published::Both
+    }
+}
+
+/// What an outcome may have made claimable. A duplicate request or an empty
+/// scan changes nothing, so it publishes nothing.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) trait PublishesWork {
+    fn published(&self) -> Option<Published>;
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod publishes_work {
+    use super::{Published, PublishesWork};
+    use crate::{
+        CancelWorkflowOutcome, CompleteActivityOutcome, CompleteActivityTaskBatchResult,
+        DispatchChildWorkflowStartsOutcome, FailActivityOutcome, FireDueTimersOutcome,
+        RunDueMaintenanceOutcome, SignalWorkflowOutcome, StartWorkflowOutcome,
+        TimeoutDueActivitiesOutcome,
+    };
+
+    impl PublishesWork for StartWorkflowOutcome {
+        fn published(&self) -> Option<Published> {
+            matches!(self, Self::Started { .. }).then_some(Published::Workflow)
+        }
+    }
+
+    // Closing a child wakes its parent.
+    impl PublishesWork for CancelWorkflowOutcome {
+        fn published(&self) -> Option<Published> {
+            matches!(self, Self::Cancelled { .. }).then_some(Published::Workflow)
+        }
+    }
+
+    impl PublishesWork for SignalWorkflowOutcome {
+        fn published(&self) -> Option<Published> {
+            matches!(self, Self::Accepted).then_some(Published::Workflow)
+        }
+    }
+
+    // A completed map item can admit the map's next item.
+    impl PublishesWork for CompleteActivityOutcome {
+        fn published(&self) -> Option<Published> {
+            matches!(self, Self::Completed { .. }).then_some(Published::Both)
+        }
+    }
+
+    impl PublishesWork for Vec<CompleteActivityTaskBatchResult> {
+        fn published(&self) -> Option<Published> {
+            self.iter()
+                .any(|item| matches!(item.result, Ok(CompleteActivityOutcome::Completed { .. })))
+                .then_some(Published::Both)
+        }
+    }
+
+    // The retry can be claimable at once.
+    impl PublishesWork for FailActivityOutcome {
+        fn published(&self) -> Option<Published> {
+            (!matches!(self, Self::AlreadyCompleted)).then_some(Published::Both)
+        }
+    }
+
+    impl PublishesWork for FireDueTimersOutcome {
+        fn published(&self) -> Option<Published> {
+            (self.fired > 0).then_some(Published::Workflow)
+        }
+    }
+
+    impl PublishesWork for TimeoutDueActivitiesOutcome {
+        fn published(&self) -> Option<Published> {
+            (self.timed_out > 0).then_some(Published::Both)
+        }
+    }
+
+    impl PublishesWork for RunDueMaintenanceOutcome {
+        fn published(&self) -> Option<Published> {
+            if self.activities_timed_out > 0 {
+                Some(Published::Both)
+            } else {
+                (self.timers_fired > 0).then_some(Published::Workflow)
+            }
+        }
+    }
+
+    impl PublishesWork for DispatchChildWorkflowStartsOutcome {
+        fn published(&self) -> Option<Published> {
+            (self.dispatched > 0).then_some(Published::Workflow)
+        }
+    }
+}
 
 /// The run an activity id belongs to. Ids are `{run_id}:{seq}` for plain
 /// activities and `{run_id}:{seq}:map:{ordinal}` for map items, and run ids

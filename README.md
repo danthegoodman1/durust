@@ -282,8 +282,10 @@ old payloads.
 
 `Worker::run` wakes its activity loop when a workflow commit schedules work
 for a matching queue and registered activity. Activity outcomes wake the
-workflow loop. Each loop still claims work through the provider, and work
-published elsewhere still depends on provider notifications or polling.
+workflow loop. A client start, signal or cancellation wakes a parked worker
+when both use clones of one memory, SQLite or Postgres handle. Each loop still
+claims work through the provider, and it finds work published by another
+process by polling, at most `max_idle_wait` later.
 
 `max_local_activities_per_workflow_task` gives the workflow loop an extra
 chance to claim activities after a commit. Its default of zero leaves those

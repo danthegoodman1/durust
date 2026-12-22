@@ -191,10 +191,10 @@ pub trait DurableBackend: Clone + Send + Sync + 'static {
 
     /// Blocks until work may be claimable for the given queues or `max_wait`
     /// elapses. The default is a plain bounded sleep, so polling drivers work
-    /// against every provider; the memory provider overrides it with its
-    /// in-process notify, and the SQL providers keep the sleep. Spurious
-    /// wakeups are allowed; callers must re-check for work after every
-    /// return.
+    /// against every provider. The built-in providers return early when a
+    /// clone of the same handle publishes work; work published through another
+    /// handle or process is found when `max_wait` elapses. Spurious wakeups
+    /// are allowed; callers must re-check for work after every return.
     fn wait_for_ready(&self, req: WaitForReadyRequest) -> BoxFuture<'static, Result<()>> {
         Box::pin(async move {
             tokio::time::sleep(req.max_wait).await;
@@ -322,8 +322,12 @@ pub enum CancelWorkflowOutcome {
 #[derive(Clone, Debug)]
 pub struct WaitForReadyRequest {
     pub namespace: Namespace,
-    pub workflow_task_queue: TaskQueue,
-    pub activity_task_queue: TaskQueue,
+    /// The queue the caller claims workflow tasks from, or `None` if it claims
+    /// none. A provider may leave the caller asleep for work it does not claim.
+    pub workflow_task_queue: Option<TaskQueue>,
+    /// The queue the caller claims activity tasks from, or `None` if it claims
+    /// none.
+    pub activity_task_queue: Option<TaskQueue>,
     /// Upper bound on the wait; providers without push notifications sleep
     /// this long, providers with them use it as the staleness bound for
     /// notifications that raced past the waiter's registration.

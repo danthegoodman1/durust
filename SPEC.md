@@ -801,10 +801,12 @@ worker.run().await?;
 
 `Worker::run` drives workflow, activity and maintenance loops independently.
 Idle task loops wait for provider readiness, a publication by another loop
-on the same worker, or the polling deadline. Local hints coalesce and only
+on the same worker, or the polling deadline. Hints coalesce and only
 trigger a fresh claim. They cannot grant a lease, interrupt error backoff
-or change maintenance pacing. External work still relies on provider
-readiness and bounded polling. `shutdown.shutdown()` stops the worker gracefully.
+or change maintenance pacing. The built-in providers signal readiness when
+any clone of the same handle publishes work that the waiting loop claims, so a
+client in the worker's process reaches a parked worker at once. Work published
+by another process relies on bounded polling. `shutdown.shutdown()` stops the worker gracefully.
 `WorkerBuilder::run` builds and runs in one step for workers that never need
 the `Worker` value itself.
 

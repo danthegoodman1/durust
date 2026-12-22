@@ -1116,7 +1116,7 @@ where
                     passes_since_yield = 0;
                     self.metrics.idle_waits.fetch_add(1, Ordering::Relaxed);
                     if self
-                        .wait_for_ready_or_shutdown(shutdown, idle_wait, published)
+                        .wait_for_ready_or_shutdown(shutdown, worker_loop, idle_wait, published)
                         .await
                         == LoopWait::ShutdownRequested
                     {
@@ -1244,13 +1244,18 @@ where
     async fn wait_for_ready_or_shutdown(
         &self,
         shutdown: &WorkerShutdown,
+        worker_loop: WorkerLoop,
         max_wait: Duration,
         published: impl Future<Output = ()>,
     ) -> LoopWait {
+        // Each loop names only the queue it claims from, so the provider need
+        // not wake it for the other loop's work.
         let wait = self.backend.wait_for_ready(WaitForReadyRequest {
             namespace: self.namespace.clone(),
-            workflow_task_queue: self.workflow_task_queue.clone(),
-            activity_task_queue: self.activity_task_queue.clone(),
+            workflow_task_queue: (worker_loop == WorkerLoop::Workflow)
+                .then(|| self.workflow_task_queue.clone()),
+            activity_task_queue: (worker_loop == WorkerLoop::Activity)
+                .then(|| self.activity_task_queue.clone()),
             max_wait,
         });
         let published = std::pin::pin!(published);

@@ -58,6 +58,11 @@ async fn double_plus_one(input: BenchInput) -> durust::Result<u64> {
     Ok(doubled + 1)
 }
 
+#[durust::workflow(name = "bench.immediate", version = 1)]
+async fn immediate(input: BenchInput) -> durust::Result<u64> {
+    Ok(input.value)
+}
+
 #[durust::workflow(name = "bench.activity-chain", version = 1)]
 async fn activity_chain(input: BenchInput) -> durust::Result<u64> {
     let mut value = input.value;
@@ -417,6 +422,77 @@ fn worker_run_activity_chain(c: &mut Criterion) {
                 let elapsed = fixture
                     .runtime
                     .block_on(measure_activity_chain(&fixture.backend, iterations));
+                finish_postgres_bench(fixture);
+                elapsed
+            });
+        });
+    }
+    group.finish();
+}
+
+// Time from a client's start call to the commit that completes the run, on a
+// worker that went idle 150 ms earlier. The pause is untimed.
+async fn measure_parked_start<B: DurableBackend>(backend: &B, iterations: u64) -> Duration {
+    let client = Client::new(backend.clone());
+    let committed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let observed = committed.clone();
+    let mut worker = Worker::builder(backend.clone())
+        .workflow_task_queue("workflows")
+        .activity_task_queue("activities")
+        .register_workflow(immediate)
+        .register_activity(double)
+        .on_event(move |event| {
+            if let durust::WorkerEvent::WorkflowTaskCommitted { .. } = event {
+                observed.notify_one();
+            }
+        })
+        .build();
+    let shutdown = worker.shutdown_handle();
+    let (result, elapsed) = futures::future::join(worker.run(), async {
+        let mut elapsed = Duration::ZERO;
+        for i in 0..iterations {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let start = Instant::now();
+            client
+                .start_workflow::<immediate>(format!("parked/{i}"), "workflows", bench_input(5))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(15), committed.notified())
+                .await
+                .expect("parked worker stalled");
+            elapsed += start.elapsed();
+        }
+        shutdown.shutdown();
+        elapsed
+    })
+    .await;
+    result.unwrap();
+    assert_eq!(worker.metrics().workflow_tasks_committed, iterations);
+    elapsed
+}
+
+fn worker_run_parked_start(c: &mut Criterion) {
+    let mut group = c.benchmark_group("worker_run_parked_start");
+    group.sample_size(10);
+    group.sampling_mode(criterion::SamplingMode::Flat);
+    group.bench_function("sqlite", |b| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        b.iter_custom(|iterations| {
+            let (_dir, backend) = sqlite_backend();
+            runtime.block_on(measure_parked_start(&backend, iterations))
+        });
+    });
+    #[cfg(feature = "postgres")]
+    if let Some(url) = postgres_benchmark_url() {
+        group.bench_function("postgres", |b| {
+            b.iter_custom(|iterations| {
+                let fixture = setup_postgres_backend(url.clone(), "parked");
+                let elapsed = fixture
+                    .runtime
+                    .block_on(measure_parked_start(&fixture.backend, iterations));
                 finish_postgres_bench(fixture);
                 elapsed
             });
@@ -4114,6 +4190,7 @@ criterion_group!(
     benches,
     paged_map_refill,
     worker_run_activity_chain,
+    worker_run_parked_start,
     workflow_task_schedule,
     workflow_task_claim,
     sqlite_claim_backlog,

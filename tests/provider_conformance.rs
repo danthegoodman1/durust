@@ -2798,6 +2798,338 @@ where
     );
 }
 
+fn ready_request(workflows: bool, activities: bool) -> durust::provider::WaitForReadyRequest {
+    durust::provider::WaitForReadyRequest {
+        namespace: Namespace::default(),
+        workflow_task_queue: workflows.then(|| TaskQueue::new("ready-workflows")),
+        activity_task_queue: activities.then(|| TaskQueue::new("racing-fact-activities")),
+        max_wait: Duration::from_secs(3600),
+    }
+}
+
+/// Which parked callers an operation woke.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Woken {
+    Neither,
+    WorkflowCaller,
+    Both,
+}
+
+/// Runs `operation` while one caller waits for workflow tasks, another for
+/// activity tasks, and a third for either, and reports which it woke. The
+/// hour-long bound means only a publication can; a provider publishes before it
+/// answers, so one poll settles it. `operation` is a closure because some
+/// providers do their work in the call that returns the future.
+async fn wakes_parked_callers<B, F>(
+    backend: &B,
+    operation: impl FnOnce() -> F,
+) -> (F::Output, Woken)
+where
+    B: DurableBackend,
+    F: Future,
+{
+    let mut workflows = std::pin::pin!(backend.wait_for_ready(ready_request(true, false)));
+    let mut activities = std::pin::pin!(backend.wait_for_ready(ready_request(false, true)));
+    let mut either = std::pin::pin!(backend.wait_for_ready(ready_request(true, true)));
+    let mut none = std::pin::pin!(backend.wait_for_ready(ready_request(false, false)));
+    assert!(futures::poll!(&mut workflows).is_pending());
+    assert!(futures::poll!(&mut activities).is_pending());
+    assert!(futures::poll!(&mut either).is_pending());
+    assert!(futures::poll!(&mut none).is_pending());
+    let output = operation().await;
+    let woken = (
+        futures::poll!(&mut workflows).is_ready(),
+        futures::poll!(&mut activities).is_ready(),
+    );
+    assert_eq!(futures::poll!(&mut either).is_ready(), woken.0 || woken.1);
+    assert!(futures::poll!(&mut none).is_pending());
+    let woken = match woken {
+        (false, false) => Woken::Neither,
+        (true, false) => Woken::WorkflowCaller,
+        (true, true) => Woken::Both,
+        (false, true) => panic!("woke only the activity caller"),
+    };
+    (output, woken)
+}
+
+/// Every operation that makes work claimable wakes the callers parked on a clone
+/// of the same handle that can claim it. Claims, duplicates, and empty scans
+/// leave them parked, so idle workers do not spin each other.
+async fn publications_wake_callers_parked_on_the_same_handle<B>(backend: B)
+where
+    B: DurableBackend,
+{
+    let other = backend.clone();
+    let client = Client::new(backend.clone());
+    let start =
+        |id: &'static str| client.start_workflow::<workflow>(id, "ready-workflows", input(1));
+    let claim_opts = workflow_claim_opts("ready-workflows");
+    let claim = || backend.claim_workflow_task(WorkerId::new("ready"), claim_opts.clone());
+    let now = backend.current_time().await.unwrap();
+    let mut observed = Vec::new();
+
+    let (run_id, woken) = wakes_parked_callers(&other, || start("wf/ready")).await;
+    let run_id = run_id.unwrap();
+    observed.push(("start", woken));
+    let (_, woken) = wakes_parked_callers(&other, || start("wf/ready")).await;
+    observed.push(("duplicate start", woken));
+
+    let (claimed, woken) = wakes_parked_callers(&other, claim).await;
+    observed.push(("workflow claim", woken));
+    let (released, woken) = wakes_parked_callers(&other, || {
+        backend.release_workflow_task(
+            claimed.unwrap().expect("workflow task").claim,
+            durust::provider::WorkflowTaskRelease::immediate(),
+        )
+    })
+    .await;
+    released.unwrap();
+    observed.push(("release", woken));
+
+    let mut activity = racing_fact_activity(&durust::provider::command_id(&run_id, 1));
+    activity.retry_policy = durust::RetryPolicy::none().max_attempts(2);
+    let commit_claim = claim().await.unwrap().expect("workflow task").claim;
+    let (committed, woken) = wakes_parked_callers(&other, || {
+        backend.commit_workflow_task(
+            commit_claim,
+            WorkflowTaskCommit {
+                append_events: vec![NewHistoryEvent::new(HistoryEventData::ActivityScheduled(
+                    activity.clone(),
+                ))],
+                schedule_activities: vec![durust::provider::ActivityTask::from_scheduled(
+                    &activity,
+                )],
+                ..WorkflowTaskCommit::default()
+            },
+        )
+    })
+    .await;
+    committed.unwrap();
+    observed.push(("commit", woken));
+
+    let (first, woken) =
+        wakes_parked_callers(&other, || claim_racing_fact_activity(&backend)).await;
+    observed.push(("activity claim", woken));
+    let (retried, woken) = wakes_parked_callers(&other, || {
+        backend.fail_activity(FailActivityRequest {
+            claim: first.claim,
+            failure: durust::DurableFailure::new("test.transient", "transient"),
+        })
+    })
+    .await;
+    retried.unwrap();
+    observed.push(("activity retry", woken));
+
+    let completion = CompleteActivityRequest {
+        claim: claim_racing_fact_activity(&backend).await.claim,
+        result: durust::encode_payload(&2u64).unwrap(),
+    };
+    for operation in ["completion", "duplicate completion"] {
+        let (completed, woken) =
+            wakes_parked_callers(&other, || backend.complete_activity(completion.clone())).await;
+        completed.unwrap();
+        observed.push((operation, woken));
+    }
+
+    let fire_at = durust::TimestampMs(now.0.saturating_add(3_600_000));
+    let command_id = durust::provider::command_id(&run_id, 2);
+    let commit_claim = claim().await.unwrap().expect("workflow task").claim;
+    let (committed, woken) = wakes_parked_callers(&other, || {
+        backend.commit_workflow_task(
+            commit_claim,
+            WorkflowTaskCommit {
+                append_events: vec![NewHistoryEvent::new(HistoryEventData::TimerStarted(
+                    durust::provider::TimerStarted {
+                        command_id: command_id.clone(),
+                        fire_at,
+                        fingerprint: durust::provider::timer_fingerprint("sleep_until", fire_at),
+                    },
+                ))],
+                upsert_waits: vec![durust::provider::WaitRecord {
+                    wait_id: durust::WaitId::new(format!("{run_id}:2:timer")),
+                    run_id: run_id.clone(),
+                    command_id,
+                    kind: durust::provider::WaitKind::Timer,
+                    key: "timer".to_owned(),
+                    ready_at: Some(fire_at),
+                }],
+                ..WorkflowTaskCommit::default()
+            },
+        )
+    })
+    .await;
+    committed.unwrap();
+    observed.push(("timer commit", woken));
+    for (operation, now) in [("idle maintenance", now), ("due timer", fire_at)] {
+        let (scanned, woken) = wakes_parked_callers(&other, || {
+            backend.run_due_maintenance(durust::provider::RunDueMaintenanceRequest {
+                namespace: Namespace::default(),
+                now,
+                timer_limit: 16,
+                activity_limit: 16,
+            })
+        })
+        .await;
+        scanned.unwrap();
+        observed.push((operation, woken));
+    }
+
+    for operation in ["signal", "duplicate signal"] {
+        let (signaled, woken) = wakes_parked_callers(&other, || {
+            backend.signal_workflow(durust::provider::SignalWorkflowRequest {
+                namespace: Namespace::default(),
+                workflow_id: durust::WorkflowId::new("wf/ready"),
+                signal_id: durust::SignalId::new("signal/ready"),
+                signal_name: durust::SignalName::new("go"),
+                payload: durust::encode_payload(&()).unwrap(),
+            })
+        })
+        .await;
+        signaled.unwrap();
+        observed.push((operation, woken));
+    }
+
+    for operation in ["cancel", "duplicate cancel"] {
+        let (cancelled, woken) = wakes_parked_callers(&other, || {
+            backend.cancel_workflow(durust::provider::CancelWorkflowRequest {
+                namespace: Namespace::default(),
+                workflow_id: durust::WorkflowId::new("wf/ready"),
+                reason: "done".to_owned(),
+            })
+        })
+        .await;
+        cancelled.unwrap();
+        observed.push((operation, woken));
+    }
+
+    let run_id = start("wf/ready-batch").await.unwrap();
+    let activity = racing_fact_activity(&durust::provider::command_id(&run_id, 1));
+    let commit = WorkflowTaskCommitBatch {
+        commits: vec![WorkflowTaskCommitInput {
+            claim: claim().await.unwrap().expect("workflow task").claim,
+            commit: WorkflowTaskCommit {
+                append_events: vec![NewHistoryEvent::new(HistoryEventData::ActivityScheduled(
+                    activity.clone(),
+                ))],
+                schedule_activities: vec![durust::provider::ActivityTask::from_scheduled(
+                    &activity,
+                )],
+                ..WorkflowTaskCommit::default()
+            },
+        }],
+    };
+    for operation in ["batch commit", "stale batch commit"] {
+        let (_, woken) =
+            wakes_parked_callers(&other, || backend.commit_workflow_tasks(commit.clone())).await;
+        observed.push((operation, woken));
+    }
+    let completions = CompleteActivityTasksRequest {
+        completions: vec![CompleteActivityRequest {
+            claim: claim_racing_fact_activity(&backend).await.claim,
+            result: durust::encode_payload(&2u64).unwrap(),
+        }],
+    };
+    for operation in ["batch completion", "duplicate batch completion"] {
+        let (_, woken) = wakes_parked_callers(&other, || {
+            backend.complete_activity_tasks(completions.clone())
+        })
+        .await;
+        observed.push((operation, woken));
+    }
+
+    assert_eq!(
+        observed,
+        [
+            ("start", Woken::WorkflowCaller),
+            ("duplicate start", Woken::Neither),
+            ("workflow claim", Woken::Neither),
+            ("release", Woken::WorkflowCaller),
+            ("commit", Woken::Both),
+            ("activity claim", Woken::Neither),
+            ("activity retry", Woken::Both),
+            ("completion", Woken::Both),
+            ("duplicate completion", Woken::Neither),
+            ("timer commit", Woken::WorkflowCaller),
+            ("idle maintenance", Woken::Neither),
+            ("due timer", Woken::WorkflowCaller),
+            ("signal", Woken::WorkflowCaller),
+            ("duplicate signal", Woken::Neither),
+            ("cancel", Woken::WorkflowCaller),
+            ("duplicate cancel", Woken::Neither),
+            ("batch commit", Woken::Both),
+            ("stale batch commit", Woken::Neither),
+            ("batch completion", Woken::Both),
+            ("duplicate batch completion", Woken::Neither),
+        ]
+    );
+}
+
+#[test]
+fn publications_wake_callers_parked_on_the_same_memory_handle() {
+    block_on_tokio(publications_wake_callers_parked_on_the_same_handle(
+        MemoryBackend::new(),
+    ));
+}
+
+#[test]
+fn publications_wake_callers_parked_on_the_same_sqlite_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = SqliteBackend::open(dir.path().join("ready.sqlite3")).unwrap();
+    block_on_tokio(publications_wake_callers_parked_on_the_same_handle(backend));
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn publications_wake_callers_parked_on_the_same_postgres_handle_when_configured() {
+    let Some(url) = postgres_url_or_skip("postgres readiness publications") else {
+        return;
+    };
+    block_on_tokio(async {
+        let schema = postgres_test_schema("durust_ready");
+        let backend = PostgresBackend::connect_with_config(
+            PostgresBackendConfig::new(url.as_str()).schema(schema.clone()),
+        )
+        .await
+        .unwrap();
+        publications_wake_callers_parked_on_the_same_handle(backend).await;
+        drop_postgres_schema(&url, &schema).await;
+    });
+}
+
+/// A second handle on one database has its own readiness signal. Its caller
+/// stays parked until `max_wait` and then finds the work by claiming.
+#[test]
+fn a_separately_opened_sqlite_handle_finds_work_when_the_wait_elapses() {
+    block_on_tokio(async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two-handles.sqlite3");
+        let publisher = Client::new(SqliteBackend::open(&path).unwrap());
+        let waiter = SqliteBackend::open(&path).unwrap();
+        let (_, woken) = wakes_parked_callers(&waiter, || {
+            publisher.start_workflow::<workflow>("wf/two-handles", "ready-workflows", input(1))
+        })
+        .await;
+        assert_eq!(woken, Woken::Neither);
+        waiter
+            .wait_for_ready(durust::provider::WaitForReadyRequest {
+                max_wait: Duration::from_millis(1),
+                ..ready_request(true, false)
+            })
+            .await
+            .unwrap();
+        assert!(
+            waiter
+                .claim_workflow_task(
+                    WorkerId::new("other"),
+                    workflow_claim_opts("ready-workflows")
+                )
+                .await
+                .unwrap()
+                .is_some()
+        );
+    });
+}
+
 async fn start_large_payload_workflow<B>(
     backend: B,
     workflow_id: &str,

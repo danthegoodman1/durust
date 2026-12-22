@@ -3587,6 +3587,251 @@ describe("Worker run loops", () => {
     }
   });
 
+  describe("wakeups between loops", () => {
+    // Only a publication by a peer loop can end a sleep this long.
+    const hourMs = 3_600_000;
+    const asleep = {
+      idleBackoffMs: hourMs,
+      errorBackoffMs: hourMs,
+      maintenanceIntervalMs: hourMs,
+      maxMaintenanceIntervalMs: hourMs
+    } as const;
+
+    const chainWorkflow = workflow({
+      name: "loops.chain",
+      version: 1,
+      handler: async (input: { readonly sku: string }): Promise<{ readonly cents: number }> => {
+        let cents = 0;
+        for (let step = 0; step < 3; step += 1) {
+          const quote = await callActivity(
+            quoteActivity,
+            { sku: input.sku },
+            { taskQueue: "activities" }
+          );
+          cents += quote.cents;
+        }
+        return { cents };
+      }
+    });
+
+    it.each([
+      { batch: 1, holdEmptyClaims: false },
+      { batch: 1, holdEmptyClaims: true },
+      { batch: 4, holdEmptyClaims: false },
+      { batch: 4, holdEmptyClaims: true }
+    ])(
+      "runs an activity chain with no idle sleep elapsing (batch $batch, held empty claims $holdEmptyClaims)",
+      async ({ batch, holdEmptyClaims }) => {
+        const inner = NativeBackend.memory();
+        const registry = new Registry()
+          .registerWorkflow(chainWorkflow)
+          .registerActivity(quoteActivity);
+        const worker = workerFixture(
+          holdEmptyClaims ? holdEmptyActivityClaimsUntilCommit(inner) : inner,
+          registry,
+          {
+            workerId: "chain-worker",
+            activityTaskQueue: "activities",
+            activityCompletionBatchSize: batch,
+            payloadCodec: "Json"
+          }
+        );
+        const client = new Client(inner, { namespace: namespace(), payloadCodec: "Json" });
+        const handle = await client.startWorkflow(
+          chainWorkflow,
+          workflowId("wf/chain"),
+          "workflows",
+          { sku: "sku-1" }
+        );
+
+        await expect(runWorkerUntilSettled(worker, handle, asleep)).resolves.toMatchObject({
+          errors: 0,
+          workflowTasks: 4,
+          activityTasks: 3
+        });
+        await expect(handle.result()).resolves.toEqual({ cents: 15 });
+      }
+    );
+
+    it.each([
+      { case: "a matching queue and name", queue: "activities", registered: true, claims: 2 },
+      { case: "another queue", queue: "elsewhere", registered: true, claims: 1 },
+      { case: "an unregistered activity", queue: "activities", registered: false, claims: 1 }
+    ])("wakes the activity loop by queue and name: $case", async ({ queue, registered, claims }) => {
+      const release = deferred<void>();
+      const scheduled = activity({
+        name: "loops.scheduled",
+        handler: async (_input: {}): Promise<{}> => {
+          await release.promise;
+          return {};
+        }
+      });
+      const scheduling = workflow({
+        name: "loops.scheduling",
+        version: 1,
+        handler: async (_input: {}): Promise<{}> =>
+          await callActivity(scheduled, {}, { taskQueue: queue })
+      });
+      const inner = NativeBackend.memory();
+      const calls: string[] = [];
+      const committed = deferred<void>();
+      const registry = new Registry().registerWorkflow(scheduling).registerActivity(quoteActivity);
+      if (registered) {
+        registry.registerActivity(scheduled);
+      }
+      const worker = workerFixture(recordBackendCalls(inner, calls), registry, {
+        workerId: "matching-worker",
+        activityTaskQueue: "activities",
+        payloadCodec: "Json",
+        onEvent: (event) => {
+          if (event.kind === "WorkflowTaskCommitted") {
+            committed.resolve();
+          }
+        }
+      });
+      await new Client(inner, { namespace: namespace(), payloadCodec: "Json" }).startWorkflow(
+        scheduling,
+        workflowId("wf/scheduling"),
+        "workflows",
+        {}
+      );
+      const controller = new AbortController();
+      const running = worker.run({ ...asleep, signal: controller.signal });
+      await committed.promise;
+      // Long enough for a woken loop to claim; the loops themselves sleep an hour.
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      expect(calls.filter((call) => call === "claimActivityTask")).toHaveLength(claims);
+      controller.abort();
+      release.resolve();
+      await running;
+    });
+
+    it("resumes a workflow whose activity failed", async () => {
+      const backend = NativeBackend.memory();
+      const registry = new Registry()
+        .registerWorkflow(catchesFailureWorkflow)
+        .registerActivity(failingActivity);
+      const worker = workerFixture(backend, registry, {
+        workerId: "failure-worker",
+        activityTaskQueue: "activities",
+        payloadCodec: "Json"
+      });
+      const handle = await new Client(backend, {
+        namespace: namespace(),
+        payloadCodec: "Json"
+      }).startWorkflow(catchesFailureWorkflow, workflowId("wf/failure"), "workflows", {});
+
+      await expect(runWorkerUntilSettled(worker, handle, asleep)).resolves.toMatchObject({
+        errors: 0,
+        workflowTasks: 2
+      });
+    });
+
+    it("resumes workflows whose timers and timeouts a maintenance scan delivers", async () => {
+      const backend = NativeBackend.memory();
+      const registry = new Registry()
+        .registerWorkflow(timerWorkflow)
+        .registerWorkflow(catchesActivityTimeoutWorkflow)
+        .registerActivity(quoteActivity);
+      const client = new Client(backend, { namespace: namespace(), payloadCodec: "Json" });
+      const timedOut = await client.startWorkflow(
+        catchesActivityTimeoutWorkflow,
+        workflowId("wf/timeout"),
+        "workflows",
+        { sku: "sku-1" }
+      );
+      const setupWorker = workerFixture(backend, registry, {
+        workerId: "timeout-setup-worker",
+        payloadCodec: "Json"
+      });
+      await expect(setupWorker.runWorkflowTaskOnce()).resolves.toMatchObject({ kind: "Committed" });
+      await claimActivity(backend, "stalled-activity-worker", {
+        activityNames: [quoteActivity.name]
+      });
+      const slept = await client.startWorkflow(
+        timerWorkflow,
+        workflowId("wf/timer"),
+        "workflows",
+        {}
+      );
+      const worker = workerFixture(backend, registry, {
+        workerId: "maintenance-worker",
+        activityTaskQueue: "activities",
+        payloadCodec: "Json"
+      });
+
+      await runWorkerUntilSettled(
+        worker,
+        { result: () => Promise.all([timedOut.result(), slept.result()]) },
+        { ...asleep, maintenanceIntervalMs: 5 }
+      );
+      await expect(timedOut.result()).resolves.toMatchObject({ errorType: "ActivityTimedOut" });
+      await expect(slept.result()).resolves.toEqual({ fired: true });
+    });
+
+    it("resumes the accepted neighbors of a stale batched completion", async () => {
+      const inner = NativeBackend.memory();
+      const registry = new Registry().registerWorkflow(quoteWorkflow).registerActivity(quoteActivity);
+      const client = new Client(inner, { namespace: namespace(), payloadCodec: "Json" });
+      const setupWorker = workerFixture(inner, registry, {
+        workerId: "stale-setup-worker",
+        payloadCodec: "Json"
+      });
+      const start = (sku: string) =>
+        client.startWorkflow(quoteWorkflow, workflowId(`wf/stale-${sku}`), "workflows", { sku });
+      const handles = [await start("a"), await start("bb")];
+      await expect(setupWorker.runWorkflowTaskOnce()).resolves.toMatchObject({ kind: "Committed" });
+      await expect(setupWorker.runWorkflowTaskOnce()).resolves.toMatchObject({ kind: "Committed" });
+      const worker = workerFixture(reportFirstCompletionStale(inner), registry, {
+        workerId: "stale-worker",
+        activityTaskQueue: "activities",
+        activityCompletionBatchSize: 2,
+        payloadCodec: "Json"
+      });
+
+      await expect(
+        runWorkerUntilSettled(worker, { result: () => Promise.any(handles.map((h) => h.result())) }, asleep)
+      ).resolves.toMatchObject({ errors: 1, workflowTasks: 1 });
+    });
+
+    it("lets an error backoff run its full length", async () => {
+      const inner = NativeBackend.memory();
+      const registry = new Registry().registerWorkflow(quoteWorkflow).registerActivity(quoteActivity);
+      await new Client(inner, { namespace: namespace(), payloadCodec: "Json" }).startWorkflow(
+        quoteWorkflow,
+        workflowId("wf/error-backoff"),
+        "workflows",
+        { sku: "sku-1" }
+      );
+      const setupWorker = workerFixture(inner, registry, {
+        workerId: "error-backoff-setup-worker",
+        payloadCodec: "Json"
+      });
+      await expect(setupWorker.runWorkflowTaskOnce()).resolves.toMatchObject({ kind: "Committed" });
+      const completed = deferred<void>();
+      const worker = workerFixture(
+        failBackendCall(inner, "claimWorkflowTask", new Error("workflow claim exploded")),
+        registry,
+        {
+          workerId: "error-backoff-worker",
+          activityTaskQueue: "activities",
+          payloadCodec: "Json",
+          onEvent: (event) => {
+            if (event.kind === "ActivityTaskCompleted") {
+              completed.resolve();
+            }
+          }
+        }
+      );
+      const controller = new AbortController();
+      const running = worker.run({ ...asleep, signal: controller.signal });
+      await completed.promise;
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      controller.abort();
+      await expect(running).resolves.toMatchObject({ errors: 1, activityTasks: 1 });
+    });
+  });
+
   it("keeps the one-shot drivers to a single sequential pass with no maintenance", async () => {
     const cases = [
       {
@@ -4233,6 +4478,60 @@ function failFirstWorkflowClaim(inner: DurableBackend): DurableBackend {
             throw new Error("transient claim failure");
           }
           return await target.claimWorkflowTask(...args);
+        };
+      }
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  }) as DurableBackend;
+}
+
+// Holds each empty activity claim's reply until the next workflow commit, so
+// the commit's wakeup arrives while the claim that missed it is in flight.
+function holdEmptyActivityClaimsUntilCommit(inner: DurableBackend): DurableBackend {
+  let nextCommit = deferred<void>();
+  const held = async <T>(claim: Promise<T>, empty: (claimed: T) => boolean): Promise<T> => {
+    const commit = nextCommit.promise;
+    const claimed = await claim;
+    if (empty(claimed)) {
+      await commit;
+    }
+    return claimed;
+  };
+  return new Proxy(inner, {
+    get(target, property, receiver) {
+      if (property === "claimActivityTask") {
+        return (...args: Parameters<DurableBackend["claimActivityTask"]>) =>
+          held(target.claimActivityTask(...args), (claimed) => claimed === null);
+      }
+      if (property === "claimActivityTasks" && target.claimActivityTasks !== undefined) {
+        const claimBatch = target.claimActivityTasks.bind(target);
+        return (...args: Parameters<typeof claimBatch>) =>
+          held(claimBatch(...args), (claimed) => claimed.length === 0);
+      }
+      if (property === "commitWorkflowTask") {
+        return async (...args: Parameters<DurableBackend["commitWorkflowTask"]>) => {
+          const tail = await target.commitWorkflowTask(...args);
+          const committed = nextCommit;
+          nextCommit = deferred<void>();
+          // After the worker has published this commit's activity.
+          setImmediate(() => committed.resolve());
+          return tail;
+        };
+      }
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  }) as DurableBackend;
+}
+
+function reportFirstCompletionStale(inner: DurableBackend): DurableBackend {
+  return new Proxy(inner, {
+    get(target, property, receiver) {
+      if (property === "completeActivities") {
+        return async ({ completions }: Parameters<DurableBackend["completeActivities"]>[0]) => {
+          const { results } = await target.completeActivities({ completions: completions.slice(1) });
+          return { results: [{ kind: "StaleLease" }, ...results] };
         };
       }
       const value = Reflect.get(target, property, receiver);

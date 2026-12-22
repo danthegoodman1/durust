@@ -7,11 +7,12 @@ use crate::map_pages::{self, Output, Refill};
 use crate::payload::ManifestKind;
 use crate::provider_util::hydrate;
 use crate::provider_util::{
-    ActivityFailureDecision, TerminalCleanup, activity_claim_implicit_heartbeat_ms,
-    activity_failure_decision, activity_heartbeat_deadline_at_ms, activity_timeout_attribution,
-    activity_timeout_decision, child_terminal_event_data_and_reason,
-    child_terminal_map_item_outcome, claim_lease_until_ms, commit_has_workflow_visible_mutations,
-    payload_gc_cutoff_ms, post_commit_ready_reason, retry_visible_at_ms, timeout_message,
+    ActivityFailureDecision, Published, TerminalCleanup, WorkSignal,
+    activity_claim_implicit_heartbeat_ms, activity_failure_decision,
+    activity_heartbeat_deadline_at_ms, activity_timeout_attribution, activity_timeout_decision,
+    child_terminal_event_data_and_reason, child_terminal_map_item_outcome, claim_lease_until_ms,
+    commit_has_workflow_visible_mutations, payload_gc_cutoff_ms, post_commit_ready_reason,
+    published_by_commit, retry_visible_at_ms, timeout_message,
 };
 use crate::{
     ActivityId, ActivityMapInputManifest, ActivityMapInputPage, ActivityMapItem,
@@ -41,10 +42,8 @@ use std::time::Duration;
 pub struct MemoryBackend {
     state: Arc<Mutex<MemoryState>>,
     payload_config: PayloadStorageConfig,
-    // Signaled by every mutation that can create worker-visible work so
-    // `wait_for_ready` waiters wake immediately instead of sleeping out
-    // their `max_wait`.
-    work_notify: Arc<tokio::sync::Notify>,
+    // Published by every mutation that can create worker-visible work.
+    work: WorkSignal,
 }
 
 impl Default for MemoryBackend {
@@ -62,7 +61,7 @@ impl MemoryBackend {
         Self {
             state: Arc::new(Mutex::new(MemoryState::default())),
             payload_config,
-            work_notify: Arc::new(tokio::sync::Notify::new()),
+            work: WorkSignal::default(),
         }
     }
 
@@ -70,10 +69,6 @@ impl MemoryBackend {
         let committed = self.state.lock().expect("memory backend mutex poisoned");
         let staged = committed.clone();
         MemoryTransaction { committed, staged }
-    }
-
-    fn notify_work(&self) {
-        self.work_notify.notify_waiters();
     }
 
     pub fn payload_blob_count(&self) -> usize {
@@ -94,7 +89,7 @@ impl MemoryBackend {
             }
         };
         if moved {
-            self.notify_work();
+            self.work.publish(Published::Both);
         }
     }
 
@@ -138,7 +133,7 @@ impl MemoryBackend {
             );
         }
         // Delayed releases and due timers may have become visible.
-        self.notify_work();
+        self.work.publish(Published::Both);
     }
 
     /// Shared body of [`DurableBackend::stream_history`] and
@@ -885,7 +880,7 @@ impl DurableBackend for MemoryBackend {
         );
 
         state.commit();
-        self.notify_work();
+        self.work.publish(Published::Workflow);
         Box::pin(ready(Ok(StartWorkflowOutcome::Started { run_id })))
     }
 
@@ -931,7 +926,7 @@ impl DurableBackend for MemoryBackend {
         }
 
         state.commit();
-        self.notify_work();
+        self.work.publish(Published::Workflow);
         Box::pin(ready(Ok(CancelWorkflowOutcome::Cancelled {
             run_id,
             event_id,
@@ -1055,6 +1050,7 @@ impl DurableBackend for MemoryBackend {
         claim: WorkflowTaskClaim,
         batch: WorkflowTaskCommit,
     ) -> BoxFuture<'static, Result<EventId>> {
+        let published = published_by_commit(&batch);
         let mut state = self.transaction();
         {
             let Some(run) = state.runs.get(&claim.run_id) else {
@@ -1456,7 +1452,7 @@ impl DurableBackend for MemoryBackend {
             .unwrap_or_else(|| map_tail_event_id.unwrap_or(next_event_id));
 
         state.commit();
-        self.notify_work();
+        self.work.publish(published);
         Box::pin(ready(Ok(new_tail_event_id)))
     }
 
@@ -1490,8 +1486,9 @@ impl DurableBackend for MemoryBackend {
             state.remove_task(&claim.run_id);
         }
         drop(state);
-        if became_ready {
-            self.notify_work();
+        // A delayed release is claimable only once its backoff passes.
+        if became_ready && release.delay.is_zero() {
+            self.work.publish(Published::Workflow);
         }
         Box::pin(ready(Ok(())))
     }
@@ -1557,7 +1554,7 @@ impl DurableBackend for MemoryBackend {
             state.wake(&run_id, WorkflowTaskReason::SignalReceived);
         }
         state.commit();
-        self.notify_work();
+        self.work.publish(Published::Workflow);
         Box::pin(ready(Ok(SignalWorkflowOutcome::Accepted)))
     }
 
@@ -1643,7 +1640,7 @@ impl DurableBackend for MemoryBackend {
         // Guarded so idle maintenance passes do not wake other waiters and
         // spin them against each other.
         if fired > 0 {
-            self.notify_work();
+            self.work.publish(Published::Workflow);
         }
         Box::pin(ready(Ok(FireDueTimersOutcome { fired })))
     }
@@ -1679,20 +1676,15 @@ impl DurableBackend for MemoryBackend {
 
         state.commit();
         if timed_out > 0 {
-            self.notify_work();
+            self.work.publish(Published::Both);
         }
         Box::pin(ready(Ok(TimeoutDueActivitiesOutcome { timed_out })))
     }
 
     fn wait_for_ready(&self, req: crate::WaitForReadyRequest) -> BoxFuture<'static, Result<()>> {
-        let notify = Arc::clone(&self.work_notify);
+        let work = self.work.clone();
         Box::pin(async move {
-            // Race the notification against the bounded sleep: a mutation
-            // that lands between the caller's last claim check and this
-            // registration is missed, so the sleep caps the staleness.
-            let notified = std::pin::pin!(notify.notified());
-            let sleep = std::pin::pin!(tokio::time::sleep(req.max_wait));
-            futures::future::select(notified, sleep).await;
+            work.wait(req).await;
             Ok(())
         })
     }
@@ -1833,7 +1825,7 @@ impl DurableBackend for MemoryBackend {
             };
             state.finish_activity(&req.claim.activity_id);
             state.commit();
-            self.notify_work();
+            self.work.publish(Published::Both);
             return Box::pin(ready(Ok(outcome)));
         }
         // Validate the run before touching the record or payload store so a
@@ -1870,7 +1862,7 @@ impl DurableBackend for MemoryBackend {
         state.wake(&task.run_id, WorkflowTaskReason::ActivityCompleted);
 
         state.commit();
-        self.notify_work();
+        self.work.publish(Published::Both);
         Box::pin(ready(Ok(CompleteActivityOutcome::Completed { event_id })))
     }
 
@@ -1927,7 +1919,7 @@ impl DurableBackend for MemoryBackend {
                 state.finish_activity(&req.claim.activity_id);
             }
             state.commit();
-            self.notify_work();
+            self.work.publish(Published::Both);
             return Box::pin(ready(Ok(outcome)));
         }
 
@@ -1949,7 +1941,7 @@ impl DurableBackend for MemoryBackend {
             record.heartbeat_deadline_at = None;
             record.implicit_heartbeat_ms = None;
             state.commit();
-            self.notify_work();
+            self.work.publish(Published::Both);
             return Box::pin(ready(Ok(FailActivityOutcome::RetryScheduled {
                 next_attempt,
                 ready_at: visible_at.map(TimestampMs).unwrap_or(now),
@@ -1989,7 +1981,7 @@ impl DurableBackend for MemoryBackend {
         state.wake(&task.run_id, WorkflowTaskReason::ActivityFailed);
 
         state.commit();
-        self.notify_work();
+        self.work.publish(Published::Both);
         Box::pin(ready(Ok(FailActivityOutcome::Failed { event_id })))
     }
 
@@ -2006,7 +1998,7 @@ impl DurableBackend for MemoryBackend {
             Ok(DispatchChildWorkflowStartsOutcome { dispatched })
         })();
         if matches!(&result, Ok(outcome) if outcome.dispatched > 0) {
-            self.notify_work();
+            self.work.publish(Published::Workflow);
         }
         Box::pin(ready(result))
     }
