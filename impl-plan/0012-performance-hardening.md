@@ -72,9 +72,11 @@ Implemented:
   benchmark. This is the first reusable reporting primitive for the phase 0012
   regression gate.
 - [Worker loop wakeups](evidence/0012-worker-wakeups.md) measure the time
-  from entering Rust `Worker::run` to the final workflow commit for a chain
-  of three activities. The Criterion group covers SQLite and Postgres with
-  the default polling intervals and a single worker serving both queues.
+  from entering `Worker.run` to the final workflow commit for a chain of
+  three activities in Rust and TypeScript, and from a client's start call to
+  completion on a parked Rust worker. The Criterion groups cover SQLite and
+  Postgres with the default polling intervals and a single worker serving both
+  queues.
 - [Batched commits under pool pressure](evidence/0012-batch-progress.md)
   cover pending preparations that hold connections while a ready task
   needs one to commit. The tests cover blocked commits and claim releases.

@@ -220,8 +220,12 @@ for (;;) {
 const result = await handle.result();
 ```
 
-Production workers should run the worker loop and provider-specific maintenance
-continuously. The examples package keeps the loop explicit so tests remain
+Production workers should call `worker.run({ signal })`, which drives the
+workflow, activity and maintenance loops until the signal aborts. A commit that
+schedules work for this worker's activity queue and registered activities ends
+the activity loop's idle sleep, and an activity outcome, fired timer or timeout
+ends the workflow loop's. Client starts, signals and other workers' work are
+found by polling, at most `maxIdleBackoffMs` later. The examples package keeps the loop explicit so tests remain
 deterministic and small.
 
 ## Durable Manifest

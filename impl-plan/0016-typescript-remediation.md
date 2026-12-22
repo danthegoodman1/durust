@@ -118,7 +118,9 @@ Status ledger:
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
 | Incomplete | Work | Terminal operational-row cleanup (rows flagged forever; SQLite rewrites full history JSON per commit) | Growth/perf; mirror Rust Phase 6E when scheduled. |
-| Incomplete | Work | Concurrent activity execution + push wakeups in Worker.run() | Latency/throughput; mirror Rust Phase 7. |
+| Complete | Work | Wakeups between the loops of Worker.run() | `worker.test.ts`, `wakeups between loops`; measurements in [0012 worker wakeups](evidence/0012-worker-wakeups.md). |
+| Incomplete | Work | Provider wakeups in Worker.run() | The native binding does not expose `wait_for_ready`, so client starts and other workers' work wait for the poll, up to `maxIdleBackoffMs`. |
+| Incomplete | Work | Concurrent activity execution in Worker.run() | Throughput; mirror Rust Phase 7. |
 | Incomplete | Work | Parent-close cancel scans all open workflows with per-row history rehydration | O(open workflows) per terminal commit; needs an index. |
 | Incomplete | Work | Postgres claim-path lease reclaim never persists the retry and head-of-line blocks | `claimActivityTask` recomputes `readyAtMs = now + delay` per poll so nonzero backoff never elapses through the claim path (the `timeoutDueActivities` sweep rescues it), and the `limit 1` select lets one backoff-pending expired row block claimable siblings. Liveness, not correctness. Needs: persist the restored retry state + skip-and-backfill in the select. |
 | Incomplete | Work | Exhausted-attempts lease reclaim can exceed maxAttempts | When retry-after-timeout returns null at max attempts, all three backends leave the expired row claimable at the same attempt; an aggressive claimer re-stamps the implicit heartbeat deadline and starves the sweep's terminal `ActivityTimedOut`, duplicating work past `maxAttempts`. Rust reclaims only through the timeout scan (terminal-fails on exhaustion). Pre-existing, not a Phase 1 regression. Needs: scan-only reclaim or terminal-fail in the claim path + conformance case. |
