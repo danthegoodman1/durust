@@ -319,6 +319,10 @@ export class Worker {
   readonly #workflowHistoryCache = new Map<string, WorkflowHistoryCacheEntry>();
   #workflowHistoryCacheRetainedBytes = 0;
   readonly #workflowExecutionCache = new Map<string, WorkflowExecutionCacheEntry>();
+  // Wakeups between this worker's own loops. They only prompt a fresh claim:
+  // work other workers publish is found by polling.
+  readonly #workflowReady = new LoopSignal();
+  readonly #activityReady = new LoopSignal();
 
   constructor(options: WorkerOptions) {
     this.#backend = options.backend;
@@ -464,7 +468,7 @@ export class Worker {
     config: ResolvedRunConfig,
     options: WorkerRunOptions
   ): Promise<void> {
-    await this.#runTaskLoop(stats, signal, config, options, true, async () => {
+    await this.#runTaskLoop(stats, signal, config, options, true, this.#workflowReady, async () => {
       const workflow = await this.#runWorkflowTaskOnce(signal);
       if (workflow.kind === "NoTask") {
         return false;
@@ -481,7 +485,7 @@ export class Worker {
     config: ResolvedRunConfig,
     options: WorkerRunOptions
   ): Promise<void> {
-    await this.#runTaskLoop(stats, signal, config, options, false, async () => {
+    await this.#runTaskLoop(stats, signal, config, options, false, this.#activityReady, async () => {
       const activityTasks = await this.#runActivityTasksForLoop(signal);
       if (activityTasks === 0) {
         return false;
@@ -496,6 +500,8 @@ export class Worker {
    * back off separately when the step throws. Each loop instance owns its own
    * backoff state, so one stage's error budget cannot stop the other stage.
    *
+   * `ready` ends the idle sleep early. The error backoff runs its full length.
+   *
    * A loop that keeps making progress never reaches its idle sleep, so it also
    * yields the event loop every `PROGRESS_YIELD_PASSES` productive passes.
    * Without that, a saturated loop starves its peers outright on any backend
@@ -507,6 +513,7 @@ export class Worker {
     config: ResolvedRunConfig,
     options: WorkerRunOptions,
     countsIterations: boolean,
+    ready: LoopSignal,
     step: () => Promise<boolean>
   ): Promise<void> {
     let idleBackoffMs = config.initialIdleBackoffMs;
@@ -522,6 +529,9 @@ export class Worker {
       if (countsIterations) {
         stats.iterations = iterations;
       }
+      // Read before claiming, so work published while an empty claim is in
+      // flight still ends the sleep that follows it.
+      const seen = ready.publications;
       try {
         const madeProgress = await step();
         errorBackoffMs = config.initialErrorBackoffMs;
@@ -540,7 +550,7 @@ export class Worker {
         passesSinceYield = 0;
         stats.idleSleeps += 1;
         this.#metrics.idleSleeps += 1;
-        if ((await sleepWithAbort(idleBackoffMs, signal)) === "aborted") {
+        if ((await ready.wait(seen, idleBackoffMs, signal)) === "aborted") {
           break;
         }
         idleBackoffMs = nextBackoff(idleBackoffMs, config.maxIdleBackoffMs);
@@ -624,6 +634,7 @@ export class Worker {
       limit: config.timerMaintenanceLimit
     });
     if (timers.fired > 0) {
+      this.#workflowReady.publish();
       stats.timersFired += timers.fired;
       this.#metrics.timersFired += timers.fired;
       await this.#emit({ kind: "TimersFired", fired: timers.fired });
@@ -768,6 +779,9 @@ export class Worker {
     }
     {
       prepared.execution.markCommitted(newTailEventId);
+      if (!prepared.execution.closed && this.#schedulesActivityHere(prepared.commit)) {
+        this.#activityReady.publish();
+      }
       this.#updateWorkflowExecutionCacheAfterCommit(
         prepared,
         newTailEventId,
@@ -792,6 +806,24 @@ export class Worker {
       localActivityTasks
     });
     return { kind: "Committed", runId: claimed.runId, newTailEventId, localActivityTasks };
+  }
+
+  /** Whether this worker's activity loop can claim something `commit` scheduled. */
+  #schedulesActivityHere(commit: WorkflowTaskCommit): boolean {
+    if (this.#activityTaskQueue === null) {
+      return false;
+    }
+    const queue = String(this.#activityTaskQueue);
+    const claimable = (task: {
+      readonly taskQueue: TaskQueue | string;
+      readonly activityName: ActivityName | string;
+    }): boolean =>
+      String(task.taskQueue) === queue &&
+      this.#registry.activity(String(task.activityName)) !== undefined;
+    return (
+      (commit.scheduleActivities?.some(claimable) ?? false) ||
+      (commit.scheduleActivityMaps?.some(claimable) ?? false)
+    );
   }
 
   async #releaseFailedWorkflowTask(
@@ -892,6 +924,9 @@ export class Worker {
       return { kind: "Batched" };
     }
     const outcome = await this.#backend.completeActivity({ claim: claimed.claim, result });
+    if (outcome.kind === "Completed") {
+      this.#workflowReady.publish();
+    }
     this.#metrics.activityTaskCompletions += 1;
     await this.#emit({
       kind: "ActivityTaskCompleted",
@@ -911,6 +946,9 @@ export class Worker {
       claim: claimed.claim,
       failure: durableFailureFromUnknown(error)
     });
+    if (outcome.kind === "Failed") {
+      this.#workflowReady.publish();
+    }
     this.#metrics.activityTaskFailures += 1;
     await this.#emit({
       kind: "ActivityTaskFailed",
@@ -941,6 +979,10 @@ export class Worker {
       limit: Math.max(1, Math.trunc(limit))
     });
     if (outcome.timedOut > 0) {
+      // A timed-out attempt either resumes its workflow or becomes claimable
+      // again.
+      this.#workflowReady.publish();
+      this.#activityReady.publish();
       await this.#emit({ kind: "ActivityTasksTimedOut", timedOut: outcome.timedOut });
     }
     return outcome;
@@ -1605,6 +1647,10 @@ export class Worker {
       return;
     }
     const outcome = await this.#backend.completeActivities({ completions });
+    // One stale item must not delay the workflows its neighbors resumed.
+    if (outcome.results.some((result) => result.kind === "Completed")) {
+      this.#workflowReady.publish();
+    }
     const accepted = outcome.results.filter(completedBatchItemAccepted).length;
     this.#metrics.activityCompletionBatches += 1;
     this.#metrics.activityCompletionBatchItems += completions.length;
@@ -1827,6 +1873,53 @@ async function yieldToEventLoop(): Promise<void> {
   await new Promise<void>((resolve) => {
     setImmediate(resolve);
   });
+}
+
+/**
+ * Lets one of a worker's loops end another's idle sleep. Publications coalesce
+ * into a count, so a burst costs the sleeping loop one extra claim.
+ */
+class LoopSignal {
+  #publications = 0;
+  readonly #sleepers = new Set<() => void>();
+
+  get publications(): number {
+    return this.#publications;
+  }
+
+  publish(): void {
+    this.#publications += 1;
+    for (const wake of this.#sleepers) {
+      wake();
+    }
+  }
+
+  /**
+   * Sleeps for `delayMs`, or until a publication later than `seen` or an abort.
+   *
+   * Every return crosses a macrotask. Two loops that kept waking each other on
+   * the microtask queue would starve every timer in the process.
+   */
+  async wait(
+    seen: number,
+    delayMs: number,
+    signal: AbortSignal
+  ): Promise<"elapsed" | "aborted"> {
+    if (this.#publications === seen && delayMs > 0 && !signal.aborted) {
+      await new Promise<void>((resolve) => {
+        const wake = (): void => {
+          clearTimeout(timeout);
+          signal.removeEventListener("abort", wake);
+          this.#sleepers.delete(wake);
+          resolve();
+        };
+        const timeout = setTimeout(wake, delayMs);
+        signal.addEventListener("abort", wake, { once: true });
+        this.#sleepers.add(wake);
+      });
+    }
+    return await sleepWithAbort(0, signal);
+  }
 }
 
 /**
