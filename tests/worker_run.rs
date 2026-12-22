@@ -809,8 +809,7 @@ fn readme_shaped_worker_run_completes_workflow_on_sqlite() {
             .register_activity(wr_double)
             .max_cached_workflows(10_000)
             .max_concurrent_activities(8)
-            // SQLite only sleeps in wait_for_ready. The worker must wake
-            // itself after committing the activity result.
+            // Only a publication can end a wait this long.
             .idle_wait(Duration::from_secs(3600))
             .build();
         let shutdown = worker.shutdown_handle();
@@ -922,14 +921,25 @@ fn parked_activity_does_not_block_fast_activity_completions() {
     });
 }
 
-// Memory backend push wakeups: `run()` parks in `wait_for_ready` with an
-// idle wait far longer than the test timeout, so the workflow can only
-// complete (and shutdown can only be prompt) if `start_workflow` and
-// `shutdown` actually notify the parked waiter.
+// Push wakeups: `run()` parks in `wait_for_ready` with an idle wait far
+// longer than the test timeout, so the workflow can only complete (and
+// shutdown can only be prompt) if `start_workflow` and `shutdown` actually
+// notify the parked waiter.
 #[test]
 fn memory_wait_for_ready_wakes_parked_run_on_new_workflow() {
+    new_workflow_wakes_parked_run(MemoryBackend::new());
+}
+
+#[test]
+fn sqlite_wait_for_ready_wakes_parked_run_on_new_workflow() {
+    let dir = tempfile::tempdir().unwrap();
+    new_workflow_wakes_parked_run(
+        SqliteBackend::open(dir.path().join("worker-wake.sqlite3")).unwrap(),
+    );
+}
+
+fn new_workflow_wakes_parked_run<B: DurableBackend>(backend: B) {
     block_on_tokio(async {
-        let backend = MemoryBackend::new();
         let client = durust::Client::new(backend.clone());
 
         let mut worker = Worker::builder(backend.clone())
@@ -1711,14 +1721,15 @@ fn panicking_activity_fails_its_task_and_the_retry_policy_completes_the_run() {
     });
 }
 
-// SQLite keeps the default `wait_for_ready` (a bounded sleep): work started
-// while `run()` is parked still completes after the sleep expires.
+// Work started through a separately opened handle, as another process would,
+// publishes nothing to a parked `run()`. The bounded wait must find it.
 #[test]
-fn sqlite_run_completes_work_via_default_sleep_wait() {
+fn sqlite_run_finds_another_handles_work_when_its_wait_elapses() {
     block_on_tokio(async {
         let dir = tempfile::tempdir().unwrap();
-        let backend = SqliteBackend::open(dir.path().join("worker-sleep.sqlite3")).unwrap();
-        let client = durust::Client::new(backend.clone());
+        let path = dir.path().join("worker-sleep.sqlite3");
+        let backend = SqliteBackend::open(&path).unwrap();
+        let client = durust::Client::new(SqliteBackend::open(&path).unwrap());
 
         let mut worker = Worker::builder(backend.clone())
             .worker_id("sleep-worker")
@@ -1729,8 +1740,8 @@ fn sqlite_run_completes_work_via_default_sleep_wait() {
         let shutdown = worker.shutdown_handle();
 
         let (run_result, ()) = futures::future::join(worker.run(), async {
-            // Park the loop first so completion must come from a wake out of
-            // the default sleep, not from the initial pass.
+            // Park the loop first so completion must come from the elapsed
+            // wait, not from the initial pass.
             for _ in 0..10 {
                 tokio::task::yield_now().await;
             }

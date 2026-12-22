@@ -6,15 +6,16 @@ use crate::map_engine::{
 use crate::map_pages::{self, Output, Page, Refill};
 use crate::payload::{ManifestKind, ManifestWalk, PayloadSlot};
 use crate::provider_util::{
-    ActivityFailureDecision, TerminalCleanup, activity_claim_implicit_heartbeat_ms,
-    activity_failure_decision, activity_heartbeat_deadline_at_ms, activity_timeout_at_ms_from,
-    activity_timeout_attribution, activity_timeout_decision, child_terminal_event_data_and_reason,
+    ActivityFailureDecision, Published, TerminalCleanup, WorkSignal,
+    activity_claim_implicit_heartbeat_ms, activity_failure_decision,
+    activity_heartbeat_deadline_at_ms, activity_timeout_at_ms_from, activity_timeout_attribution,
+    activity_timeout_decision, child_terminal_event_data_and_reason,
     child_terminal_map_item_outcome, claim_lease_until_ms, codec_from_str, codec_to_str,
     commit_has_workflow_visible_mutations, compression_from_str, compression_to_str,
     decode_encryption_metadata, duration_millis_i64, encode_encryption_metadata, event_type_to_str,
     marker_kind_from_str, marker_kind_to_str, parent_close_policy_to_str, payload_gc_cutoff_ms,
-    post_commit_ready_reason, ready_at_ms_for_delay, reason_from_str, reason_to_str,
-    retry_visible_at_ms, timeout_message, unix_epoch_millis, wait_kind_to_str,
+    post_commit_ready_reason, published_by_commit, ready_at_ms_for_delay, reason_from_str,
+    reason_to_str, retry_visible_at_ms, timeout_message, unix_epoch_millis, wait_kind_to_str,
 };
 use crate::{
     ActivityFailed, ActivityHeartbeatOutcome, ActivityHeartbeatRequest, ActivityId,
@@ -305,6 +306,7 @@ pub struct PostgresBackend {
     lock_timeout: Duration,
     claim_history_prefetch: bool,
     clock: crate::ProviderClock,
+    work: WorkSignal,
 }
 
 impl PostgresBackend {
@@ -357,6 +359,7 @@ impl PostgresBackend {
             lock_timeout: config.lock_timeout,
             claim_history_prefetch: config.claim_history_prefetch,
             clock: config.clock,
+            work: WorkSignal::default(),
         };
         let empty_map_repair_done = backend.migrate().await?;
         if !empty_map_repair_done {
@@ -1167,7 +1170,11 @@ impl DurableBackend for PostgresBackend {
         req: StartWorkflowRequest,
     ) -> BoxFuture<'static, Result<StartWorkflowOutcome>> {
         let backend = self.clone();
-        Box::pin(async move { backend.start_workflow_inner(req).await })
+        Box::pin(async move {
+            let result = backend.start_workflow_inner(req).await;
+            backend.work.publish_outcome(&result);
+            result
+        })
     }
 
     fn cancel_workflow(
@@ -1175,7 +1182,11 @@ impl DurableBackend for PostgresBackend {
         req: CancelWorkflowRequest,
     ) -> BoxFuture<'static, Result<CancelWorkflowOutcome>> {
         let backend = self.clone();
-        Box::pin(async move { backend.cancel_workflow_inner(req).await })
+        Box::pin(async move {
+            let result = backend.cancel_workflow_inner(req).await;
+            backend.work.publish_outcome(&result);
+            result
+        })
     }
 
     fn current_time(&self) -> BoxFuture<'static, Result<TimestampMs>> {
@@ -1251,7 +1262,14 @@ impl DurableBackend for PostgresBackend {
         batch: WorkflowTaskCommit,
     ) -> BoxFuture<'static, Result<EventId>> {
         let backend = self.clone();
-        Box::pin(async move { backend.commit_workflow_task_inner(claim, batch).await })
+        Box::pin(async move {
+            let published = published_by_commit(&batch);
+            let result = backend.commit_workflow_task_inner(claim, batch).await;
+            if result.is_ok() {
+                backend.work.publish(published);
+            }
+            result
+        })
     }
 
     fn commit_workflow_tasks(
@@ -1259,7 +1277,20 @@ impl DurableBackend for PostgresBackend {
         batch: crate::WorkflowTaskCommitBatch,
     ) -> BoxFuture<'static, Result<Vec<crate::WorkflowTaskCommitBatchResult>>> {
         let backend = self.clone();
-        Box::pin(async move { backend.commit_workflow_tasks_inner(batch).await })
+        Box::pin(async move {
+            let published = batch
+                .commits
+                .iter()
+                .map(|item| published_by_commit(&item.commit))
+                .collect::<Vec<_>>();
+            let results = backend.commit_workflow_tasks_inner(batch).await?;
+            for (item, published) in results.iter().zip(published) {
+                if item.result.is_ok() {
+                    backend.work.publish(published);
+                }
+            }
+            Ok(results)
+        })
     }
 
     fn release_workflow_task(
@@ -1268,7 +1299,23 @@ impl DurableBackend for PostgresBackend {
         release: crate::WorkflowTaskRelease,
     ) -> BoxFuture<'static, Result<()>> {
         let backend = self.clone();
-        Box::pin(async move { backend.release_workflow_task_inner(claim, release).await })
+        Box::pin(async move {
+            // A delayed release is claimable only once its backoff passes.
+            let claimable_now = release.delay.is_zero();
+            backend.release_workflow_task_inner(claim, release).await?;
+            if claimable_now {
+                backend.work.publish(Published::Workflow);
+            }
+            Ok(())
+        })
+    }
+
+    fn wait_for_ready(&self, req: crate::WaitForReadyRequest) -> BoxFuture<'static, Result<()>> {
+        let work = self.work.clone();
+        Box::pin(async move {
+            work.wait(req).await;
+            Ok(())
+        })
     }
 
     fn signal_workflow(
@@ -1276,7 +1323,11 @@ impl DurableBackend for PostgresBackend {
         req: SignalWorkflowRequest,
     ) -> BoxFuture<'static, Result<SignalWorkflowOutcome>> {
         let backend = self.clone();
-        Box::pin(async move { backend.signal_workflow_inner(req).await })
+        Box::pin(async move {
+            let result = backend.signal_workflow_inner(req).await;
+            backend.work.publish_outcome(&result);
+            result
+        })
     }
 
     fn read_signal_inbox(
@@ -1300,7 +1351,11 @@ impl DurableBackend for PostgresBackend {
         req: FireDueTimersRequest,
     ) -> BoxFuture<'static, Result<FireDueTimersOutcome>> {
         let backend = self.clone();
-        Box::pin(async move { backend.fire_due_timers_inner(req).await })
+        Box::pin(async move {
+            let result = backend.fire_due_timers_inner(req).await;
+            backend.work.publish_outcome(&result);
+            result
+        })
     }
 
     fn timeout_due_activities(
@@ -1308,7 +1363,11 @@ impl DurableBackend for PostgresBackend {
         req: TimeoutDueActivitiesRequest,
     ) -> BoxFuture<'static, Result<TimeoutDueActivitiesOutcome>> {
         let backend = self.clone();
-        Box::pin(async move { backend.timeout_due_activities_inner(req).await })
+        Box::pin(async move {
+            let result = backend.timeout_due_activities_inner(req).await;
+            backend.work.publish_outcome(&result);
+            result
+        })
     }
 
     fn run_due_maintenance(
@@ -1316,7 +1375,11 @@ impl DurableBackend for PostgresBackend {
         req: RunDueMaintenanceRequest,
     ) -> BoxFuture<'static, Result<RunDueMaintenanceOutcome>> {
         let backend = self.clone();
-        Box::pin(async move { backend.run_due_maintenance_inner(req).await })
+        Box::pin(async move {
+            let result = backend.run_due_maintenance_inner(req).await;
+            backend.work.publish_outcome(&result);
+            result
+        })
     }
 
     fn claim_activity_task(
@@ -1350,7 +1413,11 @@ impl DurableBackend for PostgresBackend {
         req: CompleteActivityRequest,
     ) -> BoxFuture<'static, Result<CompleteActivityOutcome>> {
         let backend = self.clone();
-        Box::pin(async move { backend.complete_activity_inner(req).await })
+        Box::pin(async move {
+            let result = backend.complete_activity_inner(req).await;
+            backend.work.publish_outcome(&result);
+            result
+        })
     }
 
     fn complete_activity_tasks(
@@ -1358,7 +1425,11 @@ impl DurableBackend for PostgresBackend {
         req: CompleteActivityTasksRequest,
     ) -> BoxFuture<'static, Result<Vec<CompleteActivityTaskBatchResult>>> {
         let backend = self.clone();
-        Box::pin(async move { backend.complete_activity_tasks_inner(req).await })
+        Box::pin(async move {
+            let result = backend.complete_activity_tasks_inner(req).await;
+            backend.work.publish_outcome(&result);
+            result
+        })
     }
 
     fn fail_activity(
@@ -1366,7 +1437,11 @@ impl DurableBackend for PostgresBackend {
         req: FailActivityRequest,
     ) -> BoxFuture<'static, Result<FailActivityOutcome>> {
         let backend = self.clone();
-        Box::pin(async move { backend.fail_activity_inner(req).await })
+        Box::pin(async move {
+            let result = backend.fail_activity_inner(req).await;
+            backend.work.publish_outcome(&result);
+            result
+        })
     }
 
     fn dispatch_child_workflow_starts(
