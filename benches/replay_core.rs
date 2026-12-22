@@ -501,6 +501,80 @@ fn worker_run_parked_start(c: &mut Criterion) {
     group.finish();
 }
 
+// Time for one worker to drain 64 waiting one-activity workflows. Width sets
+// the worker's concurrency and every batch limit, so 32 shows what the provider
+// saves by sharing a transaction. Starting the workflows is untimed.
+async fn measure_backlog<B: DurableBackend>(backend: &B, width: usize) -> Duration {
+    const WORKFLOWS: u64 = 64;
+    let client = Client::new(backend.clone());
+    for i in 0..WORKFLOWS {
+        client
+            .start_workflow::<double_plus_one>(format!("backlog/{i}"), "workflows", bench_input(i))
+            .await
+            .unwrap();
+    }
+    let committed = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let observed = committed.clone();
+    let mut worker = Worker::builder(backend.clone())
+        .workflow_task_queue("workflows")
+        .activity_task_queue("activities")
+        .register_workflow(double_plus_one)
+        .register_activity(double)
+        .max_concurrent_workflow_tasks(width)
+        .workflow_task_prefetch_limit(width)
+        .workflow_task_commit_batch_size(width)
+        .activity_task_batch_size(width)
+        .max_concurrent_activities(width)
+        .activity_completion_batch_size(width)
+        .on_event(move |event| {
+            if let durust::WorkerEvent::WorkflowTaskCommitted { .. } = event {
+                observed.add_permits(1);
+            }
+        })
+        .build();
+    let shutdown = worker.shutdown_handle();
+    let start = Instant::now();
+    let (result, elapsed) = futures::future::join(worker.run(), async {
+        let commits = 2 * WORKFLOWS as u32;
+        tokio::time::timeout(Duration::from_secs(60), committed.acquire_many(commits))
+            .await
+            .expect("backlog stalled")
+            .unwrap()
+            .forget();
+        let elapsed = start.elapsed();
+        shutdown.shutdown();
+        elapsed
+    })
+    .await;
+    result.unwrap();
+    assert_eq!(worker.metrics().activity_tasks_completed, WORKFLOWS);
+    elapsed
+}
+
+fn worker_run_backlog(c: &mut Criterion) {
+    let mut group = c.benchmark_group("worker_run_backlog");
+    group.sample_size(10);
+    group.sampling_mode(criterion::SamplingMode::Flat);
+    group.throughput(Throughput::Elements(64));
+    for width in [1, 32] {
+        group.bench_function(format!("sqlite/{width}"), |b| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            b.iter_custom(|iterations| {
+                (0..iterations)
+                    .map(|_| {
+                        let (_dir, backend) = sqlite_backend();
+                        runtime.block_on(measure_backlog(&backend, width))
+                    })
+                    .sum()
+            });
+        });
+    }
+    group.finish();
+}
+
 fn workflow_task_claim(c: &mut Criterion) {
     c.bench_function("workflow_task_claim_memory", |b| {
         b.iter_batched(
@@ -4191,6 +4265,7 @@ criterion_group!(
     paged_map_refill,
     worker_run_activity_chain,
     worker_run_parked_start,
+    worker_run_backlog,
     workflow_task_schedule,
     workflow_task_claim,
     sqlite_claim_backlog,

@@ -14111,150 +14111,181 @@ fn payload_backend_forwards_shard_filtered_batch_claims_to_postgres() {
     ));
 }
 
-// One batch, two items on the scalar path: the second item fails after the
-// applier has written its history row, and the savepoint must take that row
-// back while the first item commits.
+// One batch of three commits. The middle one fails after its history row is
+// written, and must take that row back without disturbing its neighbors.
+async fn batch_commit_rolls_back_a_failed_item_and_keeps_its_neighbors<B>(
+    backend: &B,
+) -> Vec<durust::RunId>
+where
+    B: DurableBackend,
+{
+    let client = Client::new(backend.clone());
+    let mut runs = Vec::new();
+    for i in 0..3 {
+        let id = format!("wf/savepoint-{i}");
+        runs.push(
+            client
+                .start_workflow::<workflow>(id, "savepoint-workflows", input(i))
+                .await
+                .unwrap(),
+        );
+    }
+    let claimed = backend
+        .claim_workflow_tasks(
+            WorkerId::new("savepoint"),
+            ClaimWorkflowTasksOptions {
+                claim: workflow_claim_opts("savepoint-workflows"),
+                limit: 3,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        claimed.iter().map(|task| &task.run_id).collect::<Vec<_>>(),
+        runs.iter().collect::<Vec<_>>()
+    );
+
+    let map_command = durust::provider::command_id(&runs[1], 1);
+    let manifest = durust::provider::encode_activity_map_input_manifest(Vec::new(), 1).unwrap();
+    let activity_name = ActivityName::new("conformance.echo");
+    let task_queue = TaskQueue::new("savepoint-activities");
+    let failing = WorkflowTaskCommit {
+        append_events: vec![durust::provider::NewHistoryEvent::new(
+            HistoryEventData::ActivityMapScheduled(durust::provider::ActivityMapScheduled {
+                command_id: map_command.clone(),
+                activity_name: activity_name.clone(),
+                task_queue: task_queue.clone(),
+                retry_policy: durust::RetryPolicy::none(),
+                start_to_close_timeout: None,
+                heartbeat_timeout: None,
+                input_manifest: manifest.clone(),
+                result_manifest_name: "empty".to_owned(),
+                max_in_flight: 0,
+                fingerprint: durust::provider::activity_map_fingerprint(
+                    activity_name.clone(),
+                    durust::payload_digest(&manifest),
+                    "empty".to_owned(),
+                    0,
+                    "sha256:test-options".to_owned(),
+                ),
+            }),
+        )],
+        schedule_activity_maps: vec![ActivityMapTask {
+            map_command_id: map_command,
+            activity_name,
+            task_queue,
+            retry_policy: durust::RetryPolicy::none(),
+            start_to_close_timeout: None,
+            heartbeat_timeout: None,
+            input_manifest: manifest,
+            result_manifest_name: "empty".to_owned(),
+            max_in_flight: 0,
+        }],
+        ..WorkflowTaskCommit::default()
+    };
+
+    let commits = claimed
+        .into_iter()
+        .zip([
+            savepoint_timer_commit(&runs[0]),
+            failing,
+            savepoint_timer_commit(&runs[2]),
+        ])
+        .map(|(task, commit)| durust::provider::WorkflowTaskCommitInput {
+            claim: task.claim,
+            commit,
+        })
+        .collect();
+    let results = backend
+        .commit_workflow_tasks(durust::provider::WorkflowTaskCommitBatch { commits })
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].result.as_ref().unwrap(), &EventId(2));
+    let err = results[1].result.as_ref().unwrap_err();
+    assert!(
+        !matches!(err, durust::Error::Backend(_)),
+        "a map with max_in_flight 0 is the item's own error, not the batch's: {err:?}"
+    );
+    assert_eq!(results[2].result.as_ref().unwrap(), &EventId(2));
+    assert_only_the_failed_item_rolled_back(backend, &runs).await;
+    runs
+}
+
+fn savepoint_timer_commit(run_id: &durust::RunId) -> WorkflowTaskCommit {
+    let fire_at = durust::TimestampMs(1_000);
+    let command_id = durust::provider::command_id(run_id, 1);
+    WorkflowTaskCommit {
+        append_events: vec![durust::provider::NewHistoryEvent::new(
+            HistoryEventData::TimerStarted(durust::provider::TimerStarted {
+                command_id: command_id.clone(),
+                fire_at,
+                fingerprint: durust::provider::timer_fingerprint("sleep_until", fire_at),
+            }),
+        )],
+        upsert_waits: vec![durust::provider::WaitRecord {
+            wait_id: durust::WaitId::new(format!("{run_id}:1:timer")),
+            run_id: run_id.clone(),
+            command_id,
+            kind: durust::provider::WaitKind::Timer,
+            key: "timer".to_owned(),
+            ready_at: Some(fire_at),
+        }],
+        ..WorkflowTaskCommit::default()
+    }
+}
+
+async fn assert_only_the_failed_item_rolled_back<B>(backend: &B, runs: &[durust::RunId])
+where
+    B: DurableBackend,
+{
+    use durust::provider::HistoryEventType::{TimerStarted, WorkflowStarted};
+    let expected = [
+        vec![WorkflowStarted, TimerStarted],
+        vec![WorkflowStarted],
+        vec![WorkflowStarted, TimerStarted],
+    ];
+    for (run_id, expected) in runs.iter().zip(expected) {
+        let history = stream_history(backend, run_id.clone()).await;
+        assert_eq!(
+            history
+                .iter()
+                .map(|event| event.event_type())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn memory_batch_commit_rolls_back_a_failed_item_and_keeps_its_neighbors() {
+    futures::executor::block_on(async {
+        let backend = MemoryBackend::new();
+        batch_commit_rolls_back_a_failed_item_and_keeps_its_neighbors(&backend).await;
+    });
+}
+
+#[test]
+fn sqlite_batch_commit_rolls_back_a_failed_item_and_keeps_its_neighbors_after_reopen() {
+    futures::executor::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("batch-savepoint.sqlite3");
+        let backend = SqliteBackend::open(&path).unwrap();
+        let runs = batch_commit_rolls_back_a_failed_item_and_keeps_its_neighbors(&backend).await;
+        drop(backend);
+        let reopened = SqliteBackend::open(&path).unwrap();
+        assert_only_the_failed_item_rolled_back(&reopened, &runs).await;
+    });
+}
+
 #[cfg(feature = "postgres")]
 #[test]
-fn postgres_batch_commit_rolls_back_a_failed_item_and_keeps_its_neighbor() {
+fn postgres_batch_commit_rolls_back_a_failed_item_and_keeps_its_neighbors_when_configured() {
     block_on_tokio(with_postgres(
         "Postgres batch commit item savepoint",
         "batch_savepoint",
         |backend| async move {
-            let client = Client::new(backend.clone());
-            let run_a = client
-                .start_workflow::<workflow>("wf/savepoint-a", "savepoint-workflows", input(1))
-                .await
-                .unwrap();
-            let run_b = client
-                .start_workflow::<workflow>("wf/savepoint-b", "savepoint-workflows", input(2))
-                .await
-                .unwrap();
-            let mut claimed = backend
-                .claim_workflow_tasks(
-                    WorkerId::new("savepoint"),
-                    ClaimWorkflowTasksOptions {
-                        claim: workflow_claim_opts("savepoint-workflows"),
-                        limit: 2,
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(claimed.len(), 2);
-            let second = claimed.remove(1);
-            let first = claimed.remove(0);
-            assert_eq!(first.run_id, run_a);
-            assert_eq!(second.run_id, run_b);
-
-            let fire_at = durust::TimestampMs(1_000);
-            let timer_command = durust::provider::command_id(&run_a, 1);
-            let valid = WorkflowTaskCommit {
-                append_events: vec![durust::provider::NewHistoryEvent::new(
-                    HistoryEventData::TimerStarted(durust::provider::TimerStarted {
-                        command_id: timer_command.clone(),
-                        fire_at,
-                        fingerprint: durust::provider::timer_fingerprint("sleep_until", fire_at),
-                    }),
-                )],
-                upsert_waits: vec![durust::provider::WaitRecord {
-                    wait_id: durust::WaitId::new(format!(
-                        "{}:{}:timer",
-                        timer_command.run_id, timer_command.seq.0
-                    )),
-                    run_id: run_a.clone(),
-                    command_id: timer_command,
-                    kind: durust::provider::WaitKind::Timer,
-                    key: "timer".to_owned(),
-                    ready_at: Some(fire_at),
-                }],
-                ..WorkflowTaskCommit::default()
-            };
-
-            let map_command = durust::provider::command_id(&run_b, 1);
-            let manifest =
-                durust::provider::encode_activity_map_input_manifest(Vec::new(), 1).unwrap();
-            let activity_name = ActivityName::new("conformance.echo");
-            let task_queue = TaskQueue::new("savepoint-activities");
-            let failing = WorkflowTaskCommit {
-                append_events: vec![durust::provider::NewHistoryEvent::new(
-                    HistoryEventData::ActivityMapScheduled(
-                        durust::provider::ActivityMapScheduled {
-                            command_id: map_command.clone(),
-                            activity_name: activity_name.clone(),
-                            task_queue: task_queue.clone(),
-                            retry_policy: durust::RetryPolicy::none(),
-                            start_to_close_timeout: None,
-                            heartbeat_timeout: None,
-                            input_manifest: manifest.clone(),
-                            result_manifest_name: "empty".to_owned(),
-                            max_in_flight: 0,
-                            fingerprint: durust::provider::activity_map_fingerprint(
-                                activity_name.clone(),
-                                durust::payload_digest(&manifest),
-                                "empty".to_owned(),
-                                0,
-                                "sha256:test-options".to_owned(),
-                            ),
-                        },
-                    ),
-                )],
-                schedule_activity_maps: vec![ActivityMapTask {
-                    map_command_id: map_command,
-                    activity_name,
-                    task_queue,
-                    retry_policy: durust::RetryPolicy::none(),
-                    start_to_close_timeout: None,
-                    heartbeat_timeout: None,
-                    input_manifest: manifest,
-                    result_manifest_name: "empty".to_owned(),
-                    max_in_flight: 0,
-                }],
-                ..WorkflowTaskCommit::default()
-            };
-
-            let results = backend
-                .commit_workflow_tasks(durust::provider::WorkflowTaskCommitBatch {
-                    commits: vec![
-                        durust::provider::WorkflowTaskCommitInput {
-                            claim: first.claim,
-                            commit: valid,
-                        },
-                        durust::provider::WorkflowTaskCommitInput {
-                            claim: second.claim,
-                            commit: failing,
-                        },
-                    ],
-                })
-                .await
-                .unwrap();
-            assert_eq!(results.len(), 2);
-            assert_eq!(results[0].result.as_ref().unwrap(), &EventId(2));
-            let err = results[1].result.as_ref().unwrap_err();
-            assert!(
-                !matches!(err, durust::Error::Backend(_)),
-                "a map with max_in_flight 0 is the item's own error, not the batch's: {err:?}"
-            );
-
-            assert_eq!(
-                stream_history(&backend, run_a)
-                    .await
-                    .iter()
-                    .map(|event| event.event_type())
-                    .collect::<Vec<_>>(),
-                vec![
-                    durust::provider::HistoryEventType::WorkflowStarted,
-                    durust::provider::HistoryEventType::TimerStarted,
-                ]
-            );
-            assert_eq!(
-                stream_history(&backend, run_b)
-                    .await
-                    .iter()
-                    .map(|event| event.event_type())
-                    .collect::<Vec<_>>(),
-                vec![durust::provider::HistoryEventType::WorkflowStarted],
-                "the failed item's history row must roll back with the item"
-            );
+            batch_commit_rolls_back_a_failed_item_and_keeps_its_neighbors(&backend).await;
         },
     ));
 }

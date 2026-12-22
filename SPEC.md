@@ -1809,10 +1809,12 @@ pub struct ClaimActivityOptions {
 The provider should match both queue and registered type/name. If no matching task exists, it returns `Ok(None)`. A task for an unregistered type must remain claimable by another worker that advertises the matching capability.
 
 Batch claim and batch commit methods are a provider-neutral optimization
-surface. Memory and SQLite may implement them by looping over the one-at-a-time
-methods. Postgres and other shard-native or log-backed provider layouts should
-use them to reduce durable round trips while preserving the same lease fencing,
-event ordering, and conflict semantics as individual calls.
+surface. Memory may implement them by looping over the one-at-a-time methods.
+SQLite runs each batch in one transaction, so a batch costs one fsync, with a
+savepoint per item. Postgres and other shard-native or log-backed provider
+layouts should use them to reduce durable round trips. Every implementation
+preserves the lease fencing, event ordering, and conflict semantics of
+individual calls.
 Providers may internally bulk-apply eligible batch items, such as non-terminal
 single-run workflow commits that only append ordinary workflow-local events and
 update provider-owned wait/activity/query indexes. Items that require broader
